@@ -7,8 +7,7 @@
 #include <testing.hpp>
 #include "dft/energy.hpp"
 #include "hamiltonian/hamiltonian.hpp"
-#include "geometry/force.hpp"
-#include "geometry/stress.hpp"
+#include "core/json.hpp"
 
 using namespace sirius;
 
