@@ -204,12 +204,16 @@ class Hamiltonian0
     add_o1mt_to_apw(Atom const& atom__, lapw_radial_basis_t const& rb__, int num_gkvec__,
                     mdarray<std::complex<T>, 2>& alm__) const; // TODO: documentation
 
-    /// Apply muffin-tin part of magnetic filed to the wave-functions.
     void
-    apply_bmt(wf::Wave_functions<T>& psi__, std::vector<wf::Wave_functions<T>>& bpsi__) const;
+    apply_bmt(wf::Wave_functions<T>& psi__, std::vector<wf::Wave_functions<T>>& bpsi__) const
+    {
+        apply_bmt(psi__, bpsi__[0], bpsi__.size() == 3 ? &bpsi__[2] : nullptr);
+    }
 
+    /// Apply the muffin-tin magnetic field, optionally including the transverse component.
     void
-    apply_bz_mt(wf::Wave_functions<T> const& psi__, wf::Wave_functions<T>& bzpsi__) const;
+    apply_bmt(wf::Wave_functions<T> const& psi__, wf::Wave_functions<T>& bzpsi__,
+              wf::Wave_functions<T>* bxypsi__ = nullptr) const;
 
     /// Apply SO correction to the first-variational LAPW wave-functions.
     /** Raising and lowering operators:
@@ -238,9 +242,12 @@ class Hamiltonian_k
     /** In general case it is a k-dependent matrix */
     std::shared_ptr<U_operator<T>> u_op_;
 
-    struct matrix_only_t {};
+    struct matrix_only_t
+    {
+    };
     Hamiltonian_k(Hamiltonian0<T> const& H0__, K_point<T>& kp__, matrix_only_t)
-        : H0_(H0__), kp_(kp__)
+        : H0_(H0__)
+        , kp_(kp__)
     {
     }
 

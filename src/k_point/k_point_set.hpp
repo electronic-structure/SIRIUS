@@ -184,6 +184,11 @@ class K_point_set
         return lapw_fft_batch_size_;
     }
 
+    /// Process independent local k-points. The callback index is relative to first__.
+    void
+    for_each_local_kpoint(int first__, int count__, int workers__,
+                          std::function<void(int, K_point<double>&)> const& visit__) const;
+
     // Each transform in a batch has exclusive access to its SpFFT grid during visit.
     void
     for_each_lapw_fft(int first__, int count__,

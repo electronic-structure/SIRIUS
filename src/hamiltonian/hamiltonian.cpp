@@ -674,7 +674,8 @@ Hamiltonian0<T>::add_o1mt_to_apw(Atom const& atom__, lapw_radial_basis_t const& 
 
 template <typename T>
 void
-Hamiltonian0<T>::apply_bz_mt(wf::Wave_functions<T> const& psi__, wf::Wave_functions<T>& bzpsi__) const
+Hamiltonian0<T>::apply_bmt(wf::Wave_functions<T> const& psi__, wf::Wave_functions<T>& bzpsi__,
+                           wf::Wave_functions<T>* bxypsi__) const
 {
     for (auto it : psi__.spl_num_atoms()) {
         auto ia           = it.i;
@@ -690,31 +691,15 @@ Hamiltonian0<T>::apply_bz_mt(wf::Wave_functions<T> const& psi__, wf::Wave_functi
                       &psi__.mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), psi__.ld(),
                       &la::constant<std::complex<T>>::zero(),
                       &bzpsi__.mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), bzpsi__.ld());
-    }
-}
-
-template <typename T>
-void
-Hamiltonian0<T>::apply_bmt(wf::Wave_functions<T>& psi__, std::vector<wf::Wave_functions<T>>& bpsi__) const
-{
-    apply_bz_mt(psi__, bpsi__[0]);
-    if (bpsi__.size() != 3) {
-        return;
-    }
-    for (auto it : psi__.spl_num_atoms()) {
-        auto ia           = it.i;
-        auto& atom        = unit_cell_.atom(ia);
-        int mt_basis_size = atom.type().mt_basis_size();
-
-        auto const& zm = hmt_[ia];
-
-        /* compute bwf = (B_x - iB_y)|wf_j> */
-        la::wrap(la::lib_t::blas)
-                .gemm('N', 'N', mt_basis_size, ctx_.num_fv_states(), mt_basis_size,
-                      &la::constant<std::complex<T>>::one(), zm.at(memory_t::host, 0, 0, 2), zm.ld(),
-                      &psi__.mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), psi__.ld(),
-                      &la::constant<std::complex<T>>::zero(),
-                      &bpsi__[2].mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), bpsi__[2].ld());
+        if (bxypsi__) {
+            /* compute bwf = (B_x - iB_y)|wf_j> */
+            la::wrap(la::lib_t::blas)
+                    .gemm('N', 'N', mt_basis_size, ctx_.num_fv_states(), mt_basis_size,
+                          &la::constant<std::complex<T>>::one(), zm.at(memory_t::host, 0, 0, 2), zm.ld(),
+                          &psi__.mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), psi__.ld(),
+                          &la::constant<std::complex<T>>::zero(),
+                          &bxypsi__->mt_coeffs(0, it.li, wf::spin_index(0), wf::band_index(0)), bxypsi__->ld());
+        }
     }
 }
 

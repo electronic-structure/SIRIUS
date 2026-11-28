@@ -824,21 +824,25 @@ add_k_point_contribution_rg_noncollinear(fft::spfft_transform_type<T>& fft__, T 
 }
 
 template <typename T>
-void
-Density::add_k_point_contribution_rg(K_point<T>* kp__, std::array<wf::Wave_functions_fft<T>, 2> const& wf_fft__)
+static void
+prepare_density_fft(K_point<T>& kp, std::array<wf::Wave_functions_fft<T>, 2>& wf_fft)
 {
-    PROFILE("sirius::Density::add_k_point_contribution_rg");
+    // On a single band rank these are views of the existing wave-function columns.
+    for (int spin = 0; spin < kp.ctx().num_spins(); spin++) {
+        wf_fft[spin] =
+                wf::Wave_functions_fft<T>(kp.gkvec_fft_sptr(), kp.spinor_wave_functions(), wf::spin_index(spin),
+                                          wf::band_range(0, kp.num_occupied_bands(spin)), wf::shuffle_to::fft_layout);
+    }
+}
 
-    double omega = unit_cell_.omega();
-
-    auto& fft = ctx_.spfft_coarse<T>();
-
-    /* local number of real-space points */
-    int nr = fft.local_slice_size();
-
-    /* get preallocated memory */
-    mdarray<T, 2> density_rg({nr, ctx_.num_mag_dims() + 1}, get_memory_pool(memory_t::host),
-                             mdarray_label("density_rg"));
+template <typename T>
+static void
+generate_k_point_density_rg(K_point<T> const& kp, fft::spfft_transform_type<T>& fft,
+                            std::array<wf::Wave_functions_fft<T>, 2> const& wf_fft, matrix<T>& density_rg)
+{
+    auto const& ctx = kp.ctx();
+    int nr          = fft.local_slice_size();
+    double omega    = ctx.unit_cell().omega();
     density_rg.zero();
 
     if (fft.processing_unit() == SPFFT_PU_GPU) {
@@ -846,23 +850,15 @@ Density::add_k_point_contribution_rg(K_point<T>* kp__, std::array<wf::Wave_funct
     }
 
     /* non-magnetic or collinear case */
-    if (ctx_.num_mag_dims() != 3) {
-        /* loop over pure spinor components */
-        for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
-            /* where fft-transformed wave-functions are stored */
-            auto wf_mem = wf_fft__[ispn].on_device() ? memory_t::device : memory_t::host;
-            /* local number of bands for a fft-distribution */
-            int nbnd = wf_fft__[ispn].num_wf_local();
-            for (int i = 0; i < nbnd; i++) {
-                auto j = wf_fft__[ispn].spl_num_wf().global_index(i);
-                T w    = kp__->band_occupancy(j, ispn) * kp__->weight() / omega;
-
-                auto inp_wf = wf_fft__[ispn].pw_coeffs_spfft(wf_mem, wf::band_index(i));
-
-                add_k_point_contribution_rg_collinear(kp__->spfft_transform(), ispn, w, inp_wf, nr, ctx_.gamma_point(),
-                                                      density_rg);
+    if (ctx.num_mag_dims() != 3) {
+        for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
+            auto mem = wf_fft[ispn].on_device() ? memory_t::device : memory_t::host;
+            for (auto band : wf_fft[ispn].spl_num_wf()) {
+                T w        = kp.band_occupancy(band.i, ispn) * kp.weight() / omega;
+                auto input = wf_fft[ispn].pw_coeffs_spfft(mem, wf::band_index(band.li));
+                add_k_point_contribution_rg_collinear(fft, ispn, w, input, nr, ctx.gamma_point(), density_rg);
             }
-        } // ispn
+        }
     } else { /* non-collinear case */
         /* allocate on CPU or GPU */
         mdarray<std::complex<T>, 1> psi_r_up({nr}, get_memory_pool(memory_t::host));
@@ -870,53 +866,59 @@ Density::add_k_point_contribution_rg(K_point<T>* kp__, std::array<wf::Wave_funct
             psi_r_up.allocate(get_memory_pool(memory_t::device));
         }
 
-        RTE_ASSERT(wf_fft__[0].num_wf_local() == wf_fft__[1].num_wf_local());
+        RTE_ASSERT(wf_fft[0].num_wf_local() == wf_fft[1].num_wf_local());
 
-        int nbnd = wf_fft__[0].num_wf_local();
-        for (int i = 0; i < nbnd; i++) {
-            auto j = wf_fft__[0].spl_num_wf().global_index(i);
-            T w    = kp__->band_occupancy(j, 0) * kp__->weight() / omega;
-
-            auto wf_mem_up = wf_fft__[0].on_device() ? memory_t::device : memory_t::host;
-            auto wf_mem_dn = wf_fft__[1].on_device() ? memory_t::device : memory_t::host;
-
-            /* up- and dn- components */
-            auto inp_wf_up = wf_fft__[0].pw_coeffs_spfft(wf_mem_up, wf::band_index(i));
-            auto inp_wf_dn = wf_fft__[1].pw_coeffs_spfft(wf_mem_dn, wf::band_index(i));
-
-            add_k_point_contribution_rg_noncollinear(kp__->spfft_transform(), w, inp_wf_up, inp_wf_dn, nr, psi_r_up,
-                                                     density_rg);
+        auto mem_up = wf_fft[0].on_device() ? memory_t::device : memory_t::host;
+        auto mem_dn = wf_fft[1].on_device() ? memory_t::device : memory_t::host;
+        for (auto band : wf_fft[0].spl_num_wf()) {
+            T w            = kp.band_occupancy(band.i, 0) * kp.weight() / omega;
+            auto inp_wf_up = wf_fft[0].pw_coeffs_spfft(mem_up, wf::band_index(band.li));
+            auto inp_wf_dn = wf_fft[1].pw_coeffs_spfft(mem_dn, wf::band_index(band.li));
+            add_k_point_contribution_rg_noncollinear(fft, w, inp_wf_up, inp_wf_dn, nr, psi_r_up, density_rg);
         }
     }
 
     if (fft.processing_unit() == SPFFT_PU_GPU) {
         density_rg.copy_to(memory_t::host);
     }
+}
 
-    /* switch from real density matrix to density and magnetization */
-    switch (ctx_.num_mag_dims()) {
-        case 3: {
-            #pragma omp parallel for
-            for (int ir = 0; ir < nr; ir++) {
-                rho_mag_coarse_[2]->value(ir) += density_rg(ir, 2); // Mx
-                rho_mag_coarse_[3]->value(ir) += density_rg(ir, 3); // My
-            }
-        }
-        case 1: {
-            #pragma omp parallel for
-            for (int ir = 0; ir < nr; ir++) {
-                rho_mag_coarse_[0]->value(ir) += (density_rg(ir, 0) + density_rg(ir, 1)); // rho
-                rho_mag_coarse_[1]->value(ir) += (density_rg(ir, 0) - density_rg(ir, 1)); // Mz
-            }
-            break;
-        }
-        case 0: {
-            #pragma omp parallel for
-            for (int ir = 0; ir < nr; ir++) {
-                rho_mag_coarse_[0]->value(ir) += density_rg(ir, 0); // rho
+// Assign each grid point to one thread and accumulate the k-points in their original order.
+template <typename T>
+static void
+add_density_rg(matrix<T> const* densities, int count,
+               std::array<std::unique_ptr<Smooth_periodic_function<double>>, 4>& rho_mag)
+{
+    int nr         = densities[0].size(0);
+    int components = densities[0].size(1);
+    #pragma omp parallel for
+    for (int ir = 0; ir < nr; ir++) {
+        for (int i = 0; i < count; i++) {
+            auto const& d = densities[i];
+            if (components == 1) {
+                rho_mag[0]->value(ir) += d(ir, 0);
+            } else {
+                rho_mag[0]->value(ir) += d(ir, 0) + d(ir, 1);
+                rho_mag[1]->value(ir) += d(ir, 0) - d(ir, 1);
+                if (components == 4) {
+                    rho_mag[2]->value(ir) += d(ir, 2);
+                    rho_mag[3]->value(ir) += d(ir, 3);
+                }
             }
         }
     }
+}
+
+template <typename T>
+void
+Density::add_k_point_contribution_rg(K_point<T>* kp__, std::array<wf::Wave_functions_fft<T>, 2> const& wf_fft__)
+{
+    PROFILE("sirius::Density::add_k_point_contribution_rg");
+    auto& fft = kp__->spfft_transform();
+    matrix<T> density({fft.local_slice_size(), ctx_.num_mag_dims() + 1}, get_memory_pool(memory_t::host),
+                      mdarray_label("density_rg"));
+    generate_k_point_density_rg(*kp__, fft, wf_fft__, density);
+    add_density_rg(&density, 1, rho_mag_coarse_);
 }
 
 template <typename T>
@@ -1498,7 +1500,6 @@ add_local_lapw_density_rg(K_point_set const& ks, Simulation_context const& ctx,
     }
     PROFILE("sirius::Density::add_k_point_contribution_rg|k_points");
     auto const& split = ks.spl_num_kpoints();
-    auto const omega  = ctx.unit_cell().omega();
     int nr            = ctx.fft_coarse_grid().num_points();
     int spins         = ctx.num_spins();
     std::vector<matrix<double>> density;
@@ -1508,29 +1509,11 @@ add_local_lapw_density_rg(K_point_set const& ks, Simulation_context const& ctx,
     for (int first = 0; first < split.local_size(); first += workers) {
         int count = std::min(workers, split.local_size() - first);
         ks.for_each_lapw_fft(first, count, [&](int i, K_point<double>& kp, spfft::Transform& fft) {
-            density[i].zero();
-            for (int spin = 0; spin < spins; spin++) {
-                int nb = kp.num_occupied_bands(spin);
-                for (int j = 0; j < nb; j++) {
-                    double w = kp.band_occupancy(j, spin) * kp.weight() / omega;
-                    auto p = kp.spinor_wave_functions().at(memory_t::host, 0, wf::spin_index(spin), wf::band_index(j));
-                    add_k_point_contribution_rg_collinear(fft, spin, w, reinterpret_cast<double const*>(p), nr, false,
-                                                          density[i]);
-                }
-            }
+            std::array<wf::Wave_functions_fft<double>, 2> wf_fft;
+            prepare_density_fft(kp, wf_fft);
+            generate_k_point_density_rg(kp, fft, wf_fft, density[i]);
         });
-        // Assign a grid point to one thread and add k-points in their original order.
-        #pragma omp parallel for
-        for (int ir = 0; ir < nr; ir++) {
-            for (int i = 0; i < count; i++) {
-                if (spins == 2) {
-                    rho_mag[0]->value(ir) += density[i](ir, 0) + density[i](ir, 1);
-                    rho_mag[1]->value(ir) += density[i](ir, 0) - density[i](ir, 1);
-                } else {
-                    rho_mag[0]->value(ir) += density[i](ir, 0);
-                }
-            }
-        }
+        add_density_rg(density.data(), count, rho_mag);
     }
     return true;
 #else
@@ -1598,26 +1581,15 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
     /* start the main loop over k-points */
     for (auto it : ks__.spl_num_kpoints()) {
         auto kp = ks__.get<T>(it.i);
-        if (local_rg) {
-            add_k_point_contribution_dm_fplapw<T>(ctx_, *kp, *density_matrix_);
-            continue;
-        }
 
         std::array<wf::Wave_functions_fft<T>, 2> wf_fft;
-
         std::vector<wf::device_memory_guard> mg;
-
-        mg.emplace_back(kp->spinor_wave_functions().memory_guard(mem, wf::copy_to::device));
-        if (ctx_.hubbard_correction()) {
-            mg.emplace_back(kp->hubbard_wave_functions_S().memory_guard(mem, wf::copy_to::device));
-        }
-
-        for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
-            int nbnd = kp->num_occupied_bands(ispn);
-            /* swap wave functions for the FFT transformation */
-            wf_fft[ispn] =
-                    wf::Wave_functions_fft<T>(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(ispn),
-                                              wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
+        if (!local_rg) {
+            mg.emplace_back(kp->spinor_wave_functions().memory_guard(mem, wf::copy_to::device));
+            if (ctx_.hubbard_correction()) {
+                mg.emplace_back(kp->hubbard_wave_functions_S().memory_guard(mem, wf::copy_to::device));
+            }
+            prepare_density_fft(*kp, wf_fft);
         }
 
         if (ctx_.full_potential()) {
@@ -1634,7 +1606,9 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
         }
 
         /* add contribution from regular space grid */
-        add_k_point_contribution_rg(kp, wf_fft);
+        if (!local_rg) {
+            add_k_point_contribution_rg(kp, wf_fft);
+        }
     }
 
     for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ia++) {

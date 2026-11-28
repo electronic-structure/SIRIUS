@@ -318,30 +318,21 @@ class Eigensolver_lapack : public Eigensolver
         explicit gvx_workspace(ftn_int matrix_size__)
         {
             auto& mph = get_memory_pool(memory_t::host);
-            abs_tol = 2 * linalg_base::dlamch('S');
-            w = mph.get_unique_ptr<real_type<T>>(matrix_size__);
-            ifail = mph.get_unique_ptr<ftn_int>(matrix_size__);
-            int nb;
-            int lrwork = 0; // only required in complex
-            if (std::is_same<T, double>::value) {
-                nb     = linalg_base::ilaenv(1, "DSYTRD", "U", matrix_size__, 0, 0, 0);
-                lwork  = (nb + 3) * matrix_size__ + 1024;
-            } else if (std::is_same<T, std::complex<double>>::value) {
-                nb     = linalg_base::ilaenv(1, "ZHETRD", "U", matrix_size__, 0, 0, 0);
-                lwork  = (nb + 1) * matrix_size__;
-                lrwork = 7 * matrix_size__;
-            } else if (std::is_same<T, float>::value) {
-                nb     = linalg_base::ilaenv(1, "SSYTRD", "U", matrix_size__, 0, 0, 0);
-                lwork  = (nb + 3) * matrix_size__ + 1024;
-            } else if (std::is_same<T, std::complex<float>>::value) {
-                nb     = linalg_base::ilaenv(1, "CHETRD", "U", matrix_size__, 0, 0, 0);
-                lwork  = (nb + 1) * matrix_size__;
-                lrwork = 7 * matrix_size__;
+            abs_tol   = 2 * linalg_base::dlamch('S');
+            w         = mph.get_unique_ptr<real_type<T>>(matrix_size__);
+            ifail     = mph.get_unique_ptr<ftn_int>(matrix_size__);
+            if constexpr (is_real_v<T>) {
+                auto trd = std::is_same_v<T, double> ? "DSYTRD" : "SSYTRD";
+                int nb   = linalg_base::ilaenv(1, trd, "U", matrix_size__, 0, 0, 0);
+                lwork    = (nb + 3) * matrix_size__ + 1024;
+            } else {
+                auto trd = std::is_same_v<real_type<T>, double> ? "ZHETRD" : "CHETRD";
+                int nb   = linalg_base::ilaenv(1, trd, "U", matrix_size__, 0, 0, 0);
+                lwork    = (nb + 1) * matrix_size__;
             }
-
             work  = mph.get_unique_ptr<T>(lwork);
             iwork = mph.get_unique_ptr<ftn_int>(5 * matrix_size__);
-            rwork = mph.get_unique_ptr<real_type<T>>(lrwork); // only required in complex
+            rwork = mph.get_unique_ptr<real_type<T>>(is_real_v<T> ? 0 : 7 * matrix_size__);
         }
     };
 
@@ -372,39 +363,25 @@ class Eigensolver_lapack : public Eigensolver
         ftn_int ione{1};
         ftn_int m{0};
 
-        if (std::is_same<T, double>::value) {
-            FORTRAN(dsygvx)
-            (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<double*>(A__.at(memory_t::host)), &lda,
-             reinterpret_cast<double*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<double*>(&vl),
-             reinterpret_cast<double*>(&vu), &ione, &nev__, reinterpret_cast<double*>(&ws__.abs_tol), &m,
-             reinterpret_cast<double*>(ws__.w.get()), reinterpret_cast<double*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<double*>(ws__.work.get()), &ws__.lwork, ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1,
-             (ftn_int)1);
-        } else if (std::is_same<T, std::complex<double>>::value) {
-            FORTRAN(zhegvx)
-            (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<std::complex<double>*>(A__.at(memory_t::host)),
-             &lda, reinterpret_cast<std::complex<double>*>(B__.at(memory_t::host)), &ldb,
-             reinterpret_cast<double*>(&vl), reinterpret_cast<double*>(&vu), &ione, &nev__,
-             reinterpret_cast<double*>(&ws__.abs_tol), &m, reinterpret_cast<double*>(ws__.w.get()),
-             reinterpret_cast<std::complex<double>*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<std::complex<double>*>(ws__.work.get()), &ws__.lwork, reinterpret_cast<double*>(ws__.rwork.get()),
-             ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
-        } else if (std::is_same<T, float>::value) {
-            FORTRAN(ssygvx)
-            (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<float*>(A__.at(memory_t::host)), &lda,
-             reinterpret_cast<float*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<float*>(&vl),
-             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&ws__.abs_tol), &m,
-             reinterpret_cast<float*>(ws__.w.get()), reinterpret_cast<float*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<float*>(ws__.work.get()), &ws__.lwork, ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1,
-             (ftn_int)1);
-        } else if (std::is_same<T, std::complex<float>>::value) {
-            FORTRAN(chegvx)
-            (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<std::complex<float>*>(A__.at(memory_t::host)), &lda,
-             reinterpret_cast<std::complex<float>*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<float*>(&vl),
-             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&ws__.abs_tol), &m,
-             reinterpret_cast<float*>(ws__.w.get()), reinterpret_cast<std::complex<float>*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<std::complex<float>*>(ws__.work.get()), &ws__.lwork, reinterpret_cast<float*>(ws__.rwork.get()),
-             ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
+        auto a = A__.at(memory_t::host);
+        auto b = B__.at(memory_t::host);
+        auto z = Z__.at(memory_t::host);
+        if constexpr (std::is_same_v<T, double>) {
+            FORTRAN(dsygvx)(&ione, "V", "I", "U", &matrix_size__, a, &lda, b, &ldb, &vl, &vu, &ione, &nev__,
+                            &ws__.abs_tol, &m, ws__.w.get(), z, &ldz, ws__.work.get(), &ws__.lwork, ws__.iwork.get(),
+                            ws__.ifail.get(), &info, 1, 1, 1);
+        } else if constexpr (std::is_same_v<T, float>) {
+            FORTRAN(ssygvx)(&ione, "V", "I", "U", &matrix_size__, a, &lda, b, &ldb, &vl, &vu, &ione, &nev__,
+                            &ws__.abs_tol, &m, ws__.w.get(), z, &ldz, ws__.work.get(), &ws__.lwork, ws__.iwork.get(),
+                            ws__.ifail.get(), &info, 1, 1, 1);
+        } else if constexpr (std::is_same_v<T, std::complex<double>>) {
+            FORTRAN(zhegvx)(&ione, "V", "I", "U", &matrix_size__, a, &lda, b, &ldb, &vl, &vu, &ione, &nev__,
+                            &ws__.abs_tol, &m, ws__.w.get(), z, &ldz, ws__.work.get(), &ws__.lwork, ws__.rwork.get(),
+                            ws__.iwork.get(), ws__.ifail.get(), &info, 1, 1, 1);
+        } else {
+            FORTRAN(chegvx)(&ione, "V", "I", "U", &matrix_size__, a, &lda, b, &ldb, &vl, &vu, &ione, &nev__,
+                            &ws__.abs_tol, &m, ws__.w.get(), z, &ldz, ws__.work.get(), &ws__.lwork, ws__.rwork.get(),
+                            ws__.iwork.get(), ws__.ifail.get(), &info, 1, 1, 1);
         }
 
         if (m != nev__) {

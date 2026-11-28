@@ -49,22 +49,20 @@ K_point_set::prepare_lapw_ffts(int batch_size__)
 }
 
 void
-K_point_set::for_each_lapw_fft(int first__, int count__,
-                               std::function<void(int, K_point<double>&, spfft::Transform&)> const& visit__) const
+K_point_set::for_each_local_kpoint(int first__, int count__, int workers__,
+                                   std::function<void(int, K_point<double>&)> const& visit__) const
 {
-    RTE_ASSERT(count__ <= lapw_fft_batch_size_);
     std::vector<std::exception_ptr> errors(count__);
-    #pragma omp parallel num_threads(count__)
+    #pragma omp parallel num_threads(workers__)
     {
 #ifdef _OPENMP
         omp_set_num_threads(1);
 #endif
-        #pragma omp for
+        #pragma omp for schedule(dynamic, 1)
         for (int i = 0; i < count__; i++) {
             try {
-                int ikloc = first__ + i;
-                auto ik   = spl_num_kpoints_.global_index(kp_index_t::local(ikloc));
-                visit__(i, *get<double>(ik), lapw_ffts_[ikloc]);
+                auto ik = spl_num_kpoints(kp_index_t::local(first__ + i));
+                visit__(i, *get<double>(ik));
             } catch (...) {
                 errors[i] = std::current_exception();
             }
@@ -75,6 +73,15 @@ K_point_set::for_each_lapw_fft(int first__, int count__,
             std::rethrow_exception(error);
         }
     }
+}
+
+void
+K_point_set::for_each_lapw_fft(int first__, int count__,
+                               std::function<void(int, K_point<double>&, spfft::Transform&)> const& visit__) const
+{
+    RTE_ASSERT(count__ <= lapw_fft_batch_size_);
+    for_each_local_kpoint(first__, count__, count__,
+                          [&](int i, K_point<double>& kp) { visit__(i, kp, lapw_ffts_[first__ + i]); });
 }
 
 template <typename T, sync_band_t what>
@@ -90,38 +97,22 @@ K_point_set::sync_band()
                             mdarray_label("K_point_set::sync_band.data"));
     data.zero();
 
+    auto band_data = [&](int ik) {
+        auto kp = get<T>(ik);
+        return (what == sync_band_t::energy ? kp->band_energies_ : kp->band_occupancies_).at(memory_t::host);
+    };
     int nb = ctx_.num_bands() * ctx_.num_spinors();
     #pragma omp parallel for
     for (int i = 0; i < spl_num_kpoints_.local_size(); i++) {
-        auto ik = spl_num_kpoints_.global_index(kp_index_t::local(i));
-        auto kp = this->get<T>(ik);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&kp->band_energies_(0, 0), &kp->band_energies_(0, 0) + nb, &data(0, 0, ik));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&kp->band_occupancies_(0, 0), &kp->band_occupancies_(0, 0) + nb, &data(0, 0, ik));
-                break;
-            }
-        }
+        auto ik = spl_num_kpoints(kp_index_t::local(i));
+        std::copy_n(band_data(ik), nb, &data(0, 0, ik));
     }
 
     comm().allreduce(data.at(memory_t::host), static_cast<int>(data.size()));
 
     #pragma omp parallel for
     for (int ik = 0; ik < num_kpoints(); ik++) {
-        auto kp = this->get<T>(ik);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_energies_(0, 0));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_occupancies_(0, 0));
-                break;
-            }
-        }
+        std::copy_n(&data(0, 0, ik), nb, band_data(ik));
     }
 }
 

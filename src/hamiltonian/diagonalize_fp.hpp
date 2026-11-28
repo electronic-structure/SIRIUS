@@ -151,7 +151,6 @@ solve_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__)
         kp__.fv_eigen_vectors().deallocate(memory_t::device);
     }
     kp__.set_fv_eigen_values(&eval[0]);
-
 }
 
 inline void
