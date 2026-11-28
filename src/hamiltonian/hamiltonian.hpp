@@ -208,6 +208,9 @@ class Hamiltonian0
     void
     apply_bmt(wf::Wave_functions<T>& psi__, std::vector<wf::Wave_functions<T>>& bpsi__) const;
 
+    void
+    apply_bz_mt(wf::Wave_functions<T> const& psi__, wf::Wave_functions<T>& bzpsi__) const;
+
     /// Apply SO correction to the first-variational LAPW wave-functions.
     /** Raising and lowering operators:
      *  \f[

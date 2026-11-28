@@ -21,8 +21,11 @@
 
 namespace sirius {
 
-bool
+int
 solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__);
+
+bool
+finish_lapw_kpoints(Hamiltonian0<double> const& H0, K_point_set& kset, int workers);
 
 struct diagonalize_result_t
 {
@@ -59,19 +62,23 @@ diagonalize(Hamiltonian0<T> const& H0__, K_point_set& kset__, double itsol_tol__
 
     int num_dav_iter{0};
     bool converged{true};
-    bool fv_solved{false};
+    int fv_workers{0};
+    int num_local = kset__.spl_num_kpoints().local_size();
     if constexpr (std::is_same_v<T, double>) {
         if (ctx.full_potential() && itso.type() == "exact" && ctx.cfg().control().use_second_variation()) {
-            fv_solved = solve_fv_kpoints(H0__, kset__);
+            fv_workers = solve_fv_kpoints(H0__, kset__);
+            if (fv_workers && finish_lapw_kpoints(H0__, kset__, fv_workers)) {
+                num_local = 0;
+            }
         }
     }
     /* solve secular equation and generate wave functions */
-    for (auto it : kset__.spl_num_kpoints()) {
-        auto kp = kset__.get<T>(it.i);
+    for (int i = 0; i < num_local; i++) {
+        auto kp = kset__.get<T>(kset__.spl_num_kpoints(kp_index_t::local(i)));
 
         auto Hk = H0__(*kp);
         if (ctx.full_potential()) {
-            diagonalize_fp<T>(Hk, *kp, itsol_tol__, fv_solved);
+            diagonalize_fp<T>(Hk, *kp, itsol_tol__, fv_workers != 0);
         } else {
             if (itso.type() == "exact") {
                 if (ctx.gamma_point() || ctx.num_mag_dims() == 3) {

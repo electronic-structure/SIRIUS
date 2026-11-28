@@ -1485,6 +1485,59 @@ Density::augment()
     }
 }
 
+// With the whole FFT grid on one band rank the wave-function columns are already in FFT order.
+static bool
+add_local_lapw_density_rg(K_point_set const& ks, Simulation_context const& ctx,
+                          std::array<std::unique_ptr<Smooth_periodic_function<double>>, 4>& rho_mag)
+{
+#if defined(_OPENMP)
+    int workers = std::min(ks.lapw_fft_batch_size(), omp_get_max_threads());
+    if (workers < 2 || omp_in_parallel() || ctx.num_mag_dims() == 3 || ctx.gamma_point() ||
+        ctx.cfg().control().verification() || env::print_checksum()) {
+        return false;
+    }
+    PROFILE("sirius::Density::add_k_point_contribution_rg|k_points");
+    auto const& split = ks.spl_num_kpoints();
+    auto const omega  = ctx.unit_cell().omega();
+    int nr            = ctx.fft_coarse_grid().num_points();
+    int spins         = ctx.num_spins();
+    std::vector<matrix<double>> density;
+    for (int i = 0; i < workers; i++) {
+        density.emplace_back(std::array<index_range, 2>{nr, spins});
+    }
+    for (int first = 0; first < split.local_size(); first += workers) {
+        int count = std::min(workers, split.local_size() - first);
+        ks.for_each_lapw_fft(first, count, [&](int i, K_point<double>& kp, spfft::Transform& fft) {
+            density[i].zero();
+            for (int spin = 0; spin < spins; spin++) {
+                int nb = kp.num_occupied_bands(spin);
+                for (int j = 0; j < nb; j++) {
+                    double w = kp.band_occupancy(j, spin) * kp.weight() / omega;
+                    auto p = kp.spinor_wave_functions().at(memory_t::host, 0, wf::spin_index(spin), wf::band_index(j));
+                    add_k_point_contribution_rg_collinear(fft, spin, w, reinterpret_cast<double const*>(p), nr, false,
+                                                          density[i]);
+                }
+            }
+        });
+        // Assign a grid point to one thread and add k-points in their original order.
+        #pragma omp parallel for
+        for (int ir = 0; ir < nr; ir++) {
+            for (int i = 0; i < count; i++) {
+                if (spins == 2) {
+                    rho_mag[0]->value(ir) += density[i](ir, 0) + density[i](ir, 1);
+                    rho_mag[1]->value(ir) += density[i](ir, 0) - density[i](ir, 1);
+                } else {
+                    rho_mag[0]->value(ir) += density[i](ir, 0);
+                }
+            }
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 template <typename T>
 void
 Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__)
@@ -1538,9 +1591,17 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
 
     auto mem = ctx_.processing_unit() == device_t::CPU ? memory_t::host : memory_t::device;
 
+    bool local_rg{false};
+    if constexpr (std::is_same_v<T, double>) {
+        local_rg = ctx_.full_potential() && add_local_lapw_density_rg(ks__, ctx_, rho_mag_coarse_);
+    }
     /* start the main loop over k-points */
     for (auto it : ks__.spl_num_kpoints()) {
         auto kp = ks__.get<T>(it.i);
+        if (local_rg) {
+            add_k_point_contribution_dm_fplapw<T>(ctx_, *kp, *density_matrix_);
+            continue;
+        }
 
         std::array<wf::Wave_functions_fft<T>, 2> wf_fft;
 

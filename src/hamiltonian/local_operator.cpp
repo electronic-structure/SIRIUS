@@ -674,6 +674,21 @@ Local_operator<T>::apply_fplapw(fft::spfft_transform_type<T>& spfftk__, std::sha
     }
 }
 
+template <typename T>
+void
+Local_operator<T>::apply_bz_local(fft::spfft_transform_type<T>& fft__, wf::Wave_functions<T> const& psi__,
+                                  wf::Wave_functions<T>& bzpsi__) const
+{
+    auto buf = fft__.space_domain_data(SPFFT_PU_HOST);
+    auto s   = wf::spin_index(0);
+    for (int i = 0; i < psi__.num_wf().get(); i++) {
+        auto b = wf::band_index(i);
+        fft__.backward(reinterpret_cast<T const*>(psi__.at(memory_t::host, 0, s, b)), SPFFT_PU_HOST);
+        mul_by_veff<T>(fft__, buf, veff_vec_, v_local_index_t::v1, buf);
+        fft__.forward(SPFFT_PU_HOST, reinterpret_cast<T*>(bzpsi__.at(memory_t::host, 0, s, b)), SPFFT_FULL_SCALING);
+    }
+}
+
 // instantiate for supported precision
 template class Local_operator<double>;
 #ifdef SIRIUS_USE_FP32

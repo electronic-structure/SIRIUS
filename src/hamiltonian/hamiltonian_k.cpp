@@ -13,6 +13,7 @@
 
 #include "context/simulation_context.hpp"
 #include "hamiltonian/hamiltonian.hpp"
+#include "hamiltonian/diagonalize_fp.hpp"
 #include "hamiltonian/local_operator.hpp"
 #include "hamiltonian/non_local_operator.hpp"
 #include "potential/potential.hpp"
@@ -1583,7 +1584,7 @@ Hamiltonian_k<float>::get_h_o_diag_lapw<2>() const;
 template std::pair<mdarray<float, 2>, mdarray<float, 2>>
 Hamiltonian_k<float>::get_h_o_diag_lapw<3>() const;
 #endif
-bool
+int
 solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__)
 {
 #if defined(_OPENMP)
@@ -1594,7 +1595,7 @@ solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__)
         ctx.comm_band().size() != 1 || ctx.gen_evp_solver().type() != la::ev_solver_t::lapack ||
         ctx.cfg().control().verification() || env::print_checksum() || env::print_performance() ||
         env::print_memory_usage()) {
-        return false;
+        return 0;
     }
     int n{0};
     for (auto it : split) {
@@ -1610,7 +1611,7 @@ solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__)
     size_t bytes     = sizeof(std::complex<double>) * (2 * matrix_size + apw_size);
     workers          = static_cast<int>(std::min<size_t>(workers, budget / bytes));
     if (workers < 2) {
-        return false;
+        return 0;
     }
 
     PROFILE("sirius::diagonalize_fp_fv_exact|k_points");
@@ -1660,6 +1661,152 @@ solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__)
     for (auto const& error : errors) {
         if (error) {
             std::rethrow_exception(error);
+        }
+    }
+    return workers;
+#else
+    return 0;
+#endif
+}
+
+namespace {
+
+using complex_t = std::complex<double>;
+
+// On a single band rank the AW product can go straight into each atom's muffin-tin block.
+void
+generate_local_lapw_states(K_point<double>& kp, LAPW_radial_basis const& basis, complex_t* scratch)
+{
+    auto const& evec = kp.fv_eigen_vectors_slab();
+    auto& psi        = kp.fv_states();
+    auto s           = wf::spin_index(0);
+    auto b0          = wf::band_index(0);
+    int ng           = kp.num_gkvec();
+    int nfv          = psi.num_wf().get();
+
+    for (int j = 0; j < nfv; j++) {
+        auto b = wf::band_index(j);
+        std::copy_n(evec.at(memory_t::host, 0, s, b), ng, psi.at(memory_t::host, 0, s, b));
+    }
+    for (auto it : psi.spl_num_atoms()) {
+        auto const& atom = kp.ctx().unit_cell().atom(it.i);
+        int naw          = atom.mt_aw_basis_size();
+        if (naw) {
+            matrix<complex_t> alm({ng, naw}, scratch);
+            kp.alm_coeffs_loc().generate<true>(atom, alm, basis.radial_basis(it.i));
+            la::wrap(la::lib_t::blas)
+                    .gemm('C', 'N', naw, nfv, ng, &la::constant<complex_t>::one(), scratch, ng,
+                          evec.at(memory_t::host, 0, s, b0), evec.ld(), &la::constant<complex_t>::zero(),
+                          &psi.mt_coeffs(0, it.li, s, b0), psi.ld());
+        }
+        int nlo = atom.mt_lo_basis_size();
+        if (nlo) {
+            for (int j = 0; j < nfv; j++) {
+                auto b = wf::band_index(j);
+                std::copy_n(&evec.mt_coeffs(0, it.li, s, b), nlo, &psi.mt_coeffs(naw, it.li, s, b));
+            }
+        }
+    }
+}
+
+} // namespace
+
+// The FV batch has already established that the band communicator is local and the CPU path is active.
+bool
+finish_lapw_kpoints(Hamiltonian0<double> const& H0, K_point_set& kset, int workers)
+{
+#if defined(_OPENMP)
+    auto& ctx     = H0.ctx();
+    bool magnetic = ctx.need_sv();
+    if (ctx.comm_fft_coarse().size() != 1 || ctx.gamma_point() ||
+        (magnetic && (ctx.num_mag_dims() != 1 || ctx.so_correction() || ctx.hubbard_correction() ||
+                      ctx.std_evp_solver().type() != la::ev_solver_t::lapack))) {
+        return false;
+    }
+
+    auto const& split = kset.spl_num_kpoints();
+    int ngmax{0};
+    for (auto it : split) {
+        auto& kp = *kset.get<double>(it.i);
+        if (kp.gkvec().reduced() || kp.gkvec_fft().count() != kp.num_gkvec()) {
+            return false;
+        }
+        ngmax = std::max(ngmax, kp.num_gkvec());
+    }
+    int nfv          = ctx.num_fv_states();
+    auto const& grid = ctx.fft_coarse_grid();
+    size_t alm_size  = size_t(ngmax) * ctx.unit_cell().max_mt_aw_basis_size();
+    size_t grid_size = size_t(grid[0]) * grid[1] * grid[2];
+    size_t words     = alm_size + 5 * grid_size + size_t(nfv) * nfv;
+    size_t available = get_available_memory();
+    size_t budget    = available ? available / mpi::num_ranks_per_node() / 2 : size_t(256) << 20;
+    workers = static_cast<int>(std::min<size_t>(workers, budget / (sizeof(complex_t) * std::max<size_t>(1, words))));
+    if (workers < 2) {
+        return false;
+    }
+
+    PROFILE("sirius::lapw_wave_functions_and_sv|k_points");
+    kset.prepare_lapw_ffts(workers);
+    std::vector<complex_t> alm(workers * alm_size);
+    std::vector<matrix<complex_t>> projected;
+    la::dmatrix<complex_t> h;
+    std::vector<double> eval(nfv);
+    if (magnetic) {
+        h = la::dmatrix<complex_t>(nfv, nfv);
+        for (int i = 0; i < workers; i++) {
+            projected.emplace_back(std::array<index_range, 2>{nfv, nfv});
+        }
+    }
+
+    for (int first = 0; first < split.local_size(); first += workers) {
+        int count = std::min(workers, split.local_size() - first);
+        std::vector<K_point<double>*> points;
+        for (int i = 0; i < count; i++) {
+            auto& kp = *kset.get<double>(split.global_index(kp_index_t::local(first + i)));
+            points.push_back(&kp);
+            // Redistribution and IORA normalization use the calling thread and the original FFT.
+            finish_fp_fv_exact(H0(kp), kp);
+        }
+        kset.for_each_lapw_fft(first, count, [&](int i, K_point<double>& kp, spfft::Transform& fft) {
+            generate_local_lapw_states(kp, H0.lapw_basis(), alm.data() + i * alm_size);
+            if (magnetic) {
+                auto& psi = kp.fv_states();
+                // The first spinor component is available as scratch until the final rotation.
+                auto& bzpsi = kp.spinor_wave_functions();
+                H0.local_op().apply_bz_local(fft, psi, bzpsi);
+                H0.apply_bz_mt(psi, bzpsi);
+                auto s = wf::spin_index(0);
+                auto b = wf::band_index(0);
+                la::wrap(la::lib_t::blas)
+                        .gemm('C', 'N', nfv, nfv, psi.ld(), &la::constant<complex_t>::one(),
+                              psi.at(memory_t::host, 0, s, b), psi.ld(), bzpsi.at(memory_t::host, 0, s, b), bzpsi.ld(),
+                              &la::constant<complex_t>::zero(), projected[i].at(memory_t::host), nfv);
+            }
+        });
+        for (int i = 0; i < count; i++) {
+            auto& kp = *points[i];
+            if (magnetic) {
+                ctx.num_loc_op_applied(nfv);
+                for (int spin = 0; spin < 2; spin++) {
+                    // Both spin channels use the same projected Bz with opposite signs.
+                    double sign = spin ? -1.0 : 1.0;
+                    for (int j = 0; j < nfv; j++) {
+                        for (int l = 0; l < nfv; l++) {
+                            h(l, j) = sign * projected[i](l, j);
+                        }
+                        h(j, j) += kp.fv_eigen_value(j);
+                    }
+                    if (ctx.std_evp_solver().solve(nfv, nfv, h, eval.data(), kp.sv_eigen_vectors(spin))) {
+                        RTE_THROW("error in second-variational eigenvalue problem");
+                    }
+                    for (int j = 0; j < nfv; j++) {
+                        kp.band_energy(j, spin, eval[j]);
+                    }
+                }
+            } else {
+                kp.bypass_sv();
+            }
+            kp.generate_spinor_wave_functions();
         }
     }
     return true;
