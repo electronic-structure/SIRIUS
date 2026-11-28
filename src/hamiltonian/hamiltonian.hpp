@@ -235,6 +235,16 @@ class Hamiltonian_k
     /** In general case it is a k-dependent matrix */
     std::shared_ptr<U_operator<T>> u_op_;
 
+    struct matrix_only_t {};
+    Hamiltonian_k(Hamiltonian0<T> const& H0__, K_point<T>& kp__, matrix_only_t)
+        : H0_(H0__), kp_(kp__)
+    {
+    }
+
+    void
+    set_fv_h_o_mt(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__,
+                  std::complex<T>* scratch__) const;
+
     /// Copy constructor is forbidden.
     Hamiltonian_k(Hamiltonian_k<T> const& src__) = delete;
 
@@ -244,6 +254,11 @@ class Hamiltonian_k
 
   public:
     Hamiltonian_k(Hamiltonian0<T> const& H0__, K_point<T>& kp__);
+
+    /// Assemble a local first-variational matrix using private APW storage, without preparing an FFT.
+    static void
+    set_fv_h_o_local(Hamiltonian0<T> const& H0__, K_point<T>& kp__, la::dmatrix<std::complex<T>>& h__,
+                     la::dmatrix<std::complex<T>>& o__, std::complex<T>* scratch__);
 
     Hamiltonian_k(Hamiltonian_k<T>&& src__);
 

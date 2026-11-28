@@ -78,16 +78,14 @@ normalize_for_iora(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__)
 }
 
 inline void
-diagonalize_fp_fv_exact(Hamiltonian_k<float> const&, K_point<float>&)
+diagonalize_fp_fv_exact(Hamiltonian_k<float> const&, K_point<float>&, bool = false)
 {
     RTE_THROW("not implemented");
 }
 
 inline void
-diagonalize_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__)
+solve_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__)
 {
-    PROFILE("sirius::diagonalize_fp_fv_exact");
-
     auto& ctx = Hk__.H0().ctx();
 
     /* total eigen-value problem size */
@@ -154,10 +152,18 @@ diagonalize_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__
     }
     kp__.set_fv_eigen_values(&eval[0]);
 
+}
+
+inline void
+finish_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__)
+{
+    auto& ctx = Hk__.H0().ctx();
+    auto pcs  = env::print_checksum();
+    int ngklo = kp__.gklo_basis_size();
     {
         rte::ostream out(kp__.out(5), std::string(__func__));
         for (int i = 0; i < ctx.num_fv_states(); i++) {
-            out << "eval[" << i << "]=" << eval[i] << std::endl;
+            out << "eval[" << i << "]=" << kp__.fv_eigen_value(i) << std::endl;
         }
     }
 
@@ -247,6 +253,18 @@ diagonalize_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__
     //        WARNING(s);
     //    }
     //}
+}
+
+inline void
+diagonalize_fp_fv_exact(Hamiltonian_k<double> const& Hk__, K_point<double>& kp__, bool fv_solved__ = false)
+{
+    if (fv_solved__) {
+        finish_fp_fv_exact(Hk__, kp__);
+        return;
+    }
+    PROFILE("sirius::diagonalize_fp_fv_exact");
+    solve_fp_fv_exact(Hk__, kp__);
+    finish_fp_fv_exact(Hk__, kp__);
 }
 
 inline void
@@ -565,7 +583,7 @@ diagonalize_fp_single_variation(Hamiltonian_k<T> const& Hk__, K_point<T>& kp__)
 /// Diagonalize a full-potential LAPW Hamiltonian.
 template <typename T>
 inline void
-diagonalize_fp(Hamiltonian_k<T> const& Hk__, K_point<T>& kp__, double itsol_tol__)
+diagonalize_fp(Hamiltonian_k<T> const& Hk__, K_point<T>& kp__, double itsol_tol__, bool fv_solved__ = false)
 {
     auto& ctx = Hk__.H0().ctx();
     print_memory_usage(ctx.out(), FILE_LINE);
@@ -573,7 +591,7 @@ diagonalize_fp(Hamiltonian_k<T> const& Hk__, K_point<T>& kp__, double itsol_tol_
         /* solve non-magnetic Hamiltonian (so-called first variation) */
         auto& itso = ctx.cfg().iterative_solver();
         if (itso.type() == "exact") {
-            diagonalize_fp_fv_exact(Hk__, kp__);
+            diagonalize_fp_fv_exact(Hk__, kp__, fv_solved__);
         } else if (itso.type() == "davidson") {
             /* generate Alm coefficients once */
             if (kp__.alm_coeffs_loc().all_atoms()) {

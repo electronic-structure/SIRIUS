@@ -304,11 +304,61 @@ class Eigensolver_lapack : public Eigensolver
         return solve_(matrix_size__, nev__, A__, B__, eval__, Z__);
     }
 
+    template <typename T>
+    struct gvx_workspace
+    {
+        template <typename U>
+        using ptr = std::unique_ptr<U, std::function<void(void*)>>;
+        ptr<T> work;
+        ptr<real_type<T>> w, rwork;
+        ptr<ftn_int> ifail, iwork;
+        ftn_int lwork;
+        real_type<T> abs_tol;
+
+        explicit gvx_workspace(ftn_int matrix_size__)
+        {
+            auto& mph = get_memory_pool(memory_t::host);
+            abs_tol = 2 * linalg_base::dlamch('S');
+            w = mph.get_unique_ptr<real_type<T>>(matrix_size__);
+            ifail = mph.get_unique_ptr<ftn_int>(matrix_size__);
+            int nb;
+            int lrwork = 0; // only required in complex
+            if (std::is_same<T, double>::value) {
+                nb     = linalg_base::ilaenv(1, "DSYTRD", "U", matrix_size__, 0, 0, 0);
+                lwork  = (nb + 3) * matrix_size__ + 1024;
+            } else if (std::is_same<T, std::complex<double>>::value) {
+                nb     = linalg_base::ilaenv(1, "ZHETRD", "U", matrix_size__, 0, 0, 0);
+                lwork  = (nb + 1) * matrix_size__;
+                lrwork = 7 * matrix_size__;
+            } else if (std::is_same<T, float>::value) {
+                nb     = linalg_base::ilaenv(1, "SSYTRD", "U", matrix_size__, 0, 0, 0);
+                lwork  = (nb + 3) * matrix_size__ + 1024;
+            } else if (std::is_same<T, std::complex<float>>::value) {
+                nb     = linalg_base::ilaenv(1, "CHETRD", "U", matrix_size__, 0, 0, 0);
+                lwork  = (nb + 1) * matrix_size__;
+                lrwork = 7 * matrix_size__;
+            }
+
+            work  = mph.get_unique_ptr<T>(lwork);
+            iwork = mph.get_unique_ptr<ftn_int>(5 * matrix_size__);
+            rwork = mph.get_unique_ptr<real_type<T>>(lrwork); // only required in complex
+        }
+    };
+
     /// Solve a generalized eigen-value problem for N lowest eigen-pairs.
     template <typename T>
     int
     solve_(ftn_int matrix_size__, ftn_int nev__, dmatrix<T>& A__, dmatrix<T>& B__, real_type<T>* eval__,
            dmatrix<T>& Z__)
+    {
+        gvx_workspace<T> ws(matrix_size__);
+        return solve_(matrix_size__, nev__, A__, B__, eval__, Z__, ws);
+    }
+
+    template <typename T>
+    static int
+    solve_(ftn_int matrix_size__, ftn_int nev__, dmatrix<T>& A__, dmatrix<T>& B__, real_type<T>* eval__,
+           dmatrix<T>& Z__, gvx_workspace<T>& ws__)
     {
         ftn_int info;
 
@@ -316,77 +366,45 @@ class Eigensolver_lapack : public Eigensolver
         ftn_int ldb = B__.ld();
         ftn_int ldz = Z__.ld();
 
-        real_type<T> abs_tol = 2 * linalg_base::dlamch('S');
         real_type<T> vl{0};
         real_type<T> vu{0};
 
         ftn_int ione{1};
         ftn_int m{0};
 
-        auto& mph = get_memory_pool(memory_t::host);
-
-        auto w     = mph.get_unique_ptr<real_type<T>>(matrix_size__);
-        auto ifail = mph.get_unique_ptr<ftn_int>(matrix_size__);
-
-        int nb, lwork, liwork;
-        int lrwork = 0; // only required in complex
-        if (std::is_same<T, double>::value) {
-            nb     = linalg_base::ilaenv(1, "DSYTRD", "U", matrix_size__, 0, 0, 0);
-            lwork  = (nb + 3) * matrix_size__ + 1024;
-            liwork = 5 * matrix_size__;
-        } else if (std::is_same<T, std::complex<double>>::value) {
-            nb     = linalg_base::ilaenv(1, "ZHETRD", "U", matrix_size__, 0, 0, 0);
-            lwork  = (nb + 1) * matrix_size__;
-            lrwork = 7 * matrix_size__;
-            liwork = 5 * matrix_size__;
-        } else if (std::is_same<T, float>::value) {
-            nb     = linalg_base::ilaenv(1, "SSYTRD", "U", matrix_size__, 0, 0, 0);
-            lwork  = (nb + 3) * matrix_size__ + 1024;
-            liwork = 5 * matrix_size__;
-        } else if (std::is_same<T, std::complex<float>>::value) {
-            nb     = linalg_base::ilaenv(1, "CHETRD", "U", matrix_size__, 0, 0, 0);
-            lwork  = (nb + 1) * matrix_size__;
-            lrwork = 7 * matrix_size__;
-            liwork = 5 * matrix_size__;
-        }
-
-        auto work  = mph.get_unique_ptr<T>(lwork);
-        auto iwork = mph.get_unique_ptr<ftn_int>(liwork);
-        auto rwork = mph.get_unique_ptr<real_type<T>>(lrwork); // only required in complex
-
         if (std::is_same<T, double>::value) {
             FORTRAN(dsygvx)
             (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<double*>(A__.at(memory_t::host)), &lda,
              reinterpret_cast<double*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<double*>(&vl),
-             reinterpret_cast<double*>(&vu), &ione, &nev__, reinterpret_cast<double*>(&abs_tol), &m,
-             reinterpret_cast<double*>(w.get()), reinterpret_cast<double*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<double*>(work.get()), &lwork, iwork.get(), ifail.get(), &info, (ftn_int)1, (ftn_int)1,
+             reinterpret_cast<double*>(&vu), &ione, &nev__, reinterpret_cast<double*>(&ws__.abs_tol), &m,
+             reinterpret_cast<double*>(ws__.w.get()), reinterpret_cast<double*>(Z__.at(memory_t::host)), &ldz,
+             reinterpret_cast<double*>(ws__.work.get()), &ws__.lwork, ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1,
              (ftn_int)1);
         } else if (std::is_same<T, std::complex<double>>::value) {
             FORTRAN(zhegvx)
             (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<std::complex<double>*>(A__.at(memory_t::host)),
              &lda, reinterpret_cast<std::complex<double>*>(B__.at(memory_t::host)), &ldb,
              reinterpret_cast<double*>(&vl), reinterpret_cast<double*>(&vu), &ione, &nev__,
-             reinterpret_cast<double*>(&abs_tol), &m, reinterpret_cast<double*>(w.get()),
+             reinterpret_cast<double*>(&ws__.abs_tol), &m, reinterpret_cast<double*>(ws__.w.get()),
              reinterpret_cast<std::complex<double>*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<std::complex<double>*>(work.get()), &lwork, reinterpret_cast<double*>(rwork.get()),
-             iwork.get(), ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
+             reinterpret_cast<std::complex<double>*>(ws__.work.get()), &ws__.lwork, reinterpret_cast<double*>(ws__.rwork.get()),
+             ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
         } else if (std::is_same<T, float>::value) {
             FORTRAN(ssygvx)
             (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<float*>(A__.at(memory_t::host)), &lda,
              reinterpret_cast<float*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<float*>(&vl),
-             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&abs_tol), &m,
-             reinterpret_cast<float*>(w.get()), reinterpret_cast<float*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<float*>(work.get()), &lwork, iwork.get(), ifail.get(), &info, (ftn_int)1, (ftn_int)1,
+             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&ws__.abs_tol), &m,
+             reinterpret_cast<float*>(ws__.w.get()), reinterpret_cast<float*>(Z__.at(memory_t::host)), &ldz,
+             reinterpret_cast<float*>(ws__.work.get()), &ws__.lwork, ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1,
              (ftn_int)1);
         } else if (std::is_same<T, std::complex<float>>::value) {
             FORTRAN(chegvx)
             (&ione, "V", "I", "U", &matrix_size__, reinterpret_cast<std::complex<float>*>(A__.at(memory_t::host)), &lda,
              reinterpret_cast<std::complex<float>*>(B__.at(memory_t::host)), &ldb, reinterpret_cast<float*>(&vl),
-             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&abs_tol), &m,
-             reinterpret_cast<float*>(w.get()), reinterpret_cast<std::complex<float>*>(Z__.at(memory_t::host)), &ldz,
-             reinterpret_cast<std::complex<float>*>(work.get()), &lwork, reinterpret_cast<float*>(rwork.get()),
-             iwork.get(), ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
+             reinterpret_cast<float*>(&vu), &ione, &nev__, reinterpret_cast<float*>(&ws__.abs_tol), &m,
+             reinterpret_cast<float*>(ws__.w.get()), reinterpret_cast<std::complex<float>*>(Z__.at(memory_t::host)), &ldz,
+             reinterpret_cast<std::complex<float>*>(ws__.work.get()), &ws__.lwork, reinterpret_cast<float*>(ws__.rwork.get()),
+             ws__.iwork.get(), ws__.ifail.get(), &info, (ftn_int)1, (ftn_int)1, (ftn_int)1);
         }
 
         if (m != nev__) {
@@ -399,7 +417,7 @@ class Eigensolver_lapack : public Eigensolver
         }
 
         if (!info) {
-            std::copy(w.get(), w.get() + nev__, eval__);
+            std::copy(ws__.w.get(), ws__.w.get() + nev__, eval__);
         }
 
         return info;

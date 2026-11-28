@@ -21,6 +21,9 @@
 
 namespace sirius {
 
+bool
+solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__);
+
 struct diagonalize_result_t
 {
     davidson_result_t davidson_result;
@@ -56,13 +59,19 @@ diagonalize(Hamiltonian0<T> const& H0__, K_point_set& kset__, double itsol_tol__
 
     int num_dav_iter{0};
     bool converged{true};
+    bool fv_solved{false};
+    if constexpr (std::is_same_v<T, double>) {
+        if (ctx.full_potential() && itso.type() == "exact" && ctx.cfg().control().use_second_variation()) {
+            fv_solved = solve_fv_kpoints(H0__, kset__);
+        }
+    }
     /* solve secular equation and generate wave functions */
     for (auto it : kset__.spl_num_kpoints()) {
         auto kp = kset__.get<T>(it.i);
 
         auto Hk = H0__(*kp);
         if (ctx.full_potential()) {
-            diagonalize_fp<T>(Hk, *kp, itsol_tol__);
+            diagonalize_fp<T>(Hk, *kp, itsol_tol__, fv_solved);
         } else {
             if (itso.type() == "exact") {
                 if (ctx.gamma_point() || ctx.num_mag_dims() == 3) {
