@@ -391,6 +391,25 @@ class Spline : public Radial_grid<U>
         return values;
     }
 
+    /// Weights whose dot product with nodal samples gives interpolate().integrate(0).
+    /** The weights depend only on the grid and can be reused for any samples on it. */
+    std::vector<T>
+    integration_weights() const
+    {
+        int n = this->num_points();
+        mdarray<T, 2> moments({n, 4});
+        moments.zero();
+        for (int i = 0; i < n - 1; i++) {
+            U h     = this->dx(i);
+            U power = h;
+            for (int k = 0; k < 4; k++) {
+                moments(i, k) = power / (k + 1);
+                power *= h;
+            }
+        }
+        return interpolation_adjoint(moments);
+    }
+
     /// Integrate spline with r^m prefactor.
     /**
     Derivation for r^2 prefactor is based on the following Mathematica notebook:

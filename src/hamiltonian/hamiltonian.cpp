@@ -59,18 +59,7 @@ generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
     //if (type__.parameters().cfg().settings().simple_lapw_ri()) {
     if (true) {
         auto const& grid = type__.radial_grid();
-        // integrate(0) weights the k-th spline coefficient on a segment of width h by h^(k+1)/(k+1).
-        mdarray<double, 2> moments({nmtp, 4});
-        moments.zero();
-        for (int ir = 0; ir < nmtp - 1; ir++) {
-            double h  = grid.dx(ir);
-            double hk = h;
-            for (int k = 0; k < 4; k++) {
-                moments(ir, k) = hk / (k + 1);
-                hk *= h;
-            }
-        }
-        auto weights = Spline<double>(grid).interpolation_adjoint(moments);
+        auto weights     = Spline<double>(grid).integration_weights();
         // The interpolated nodal product includes the radial volume factor.
         for (int ir = 0; ir < nmtp; ir++) {
             weights[ir] *= grid.x(ir) * grid.x(ir);
