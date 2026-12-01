@@ -13,13 +13,16 @@
 
 #include "context/simulation_context.hpp"
 #include "hamiltonian/hamiltonian.hpp"
+#include "hamiltonian/diagonalize_fp.hpp"
 #include "hamiltonian/local_operator.hpp"
 #include "hamiltonian/non_local_operator.hpp"
 #include "potential/potential.hpp"
 #include "core/wf/wave_functions.hpp"
 #include "core/omp.hpp"
 #include "core/profiler.hpp"
+#include "core/la/eigenproblem.hpp"
 #include "k_point/k_point.hpp"
+#include "k_point/k_point_set.hpp"
 #include "lapw/generate_alm_block.hpp"
 
 namespace sirius {
@@ -49,8 +52,7 @@ accumulate_pw_diag(mdarray<T, 2>& diag__, matrix<std::complex<T>> const& beta_gk
 
 template <typename T>
 Hamiltonian_k<T>::Hamiltonian_k(Hamiltonian0<T> const& H0__, K_point<T>& kp__)
-    : H0_(H0__)
-    , kp_(kp__)
+    : Hamiltonian_k(H0__, kp__, matrix_only_t{})
 {
     PROFILE("sirius::Hamiltonian_k");
     H0_.local_op().prepare_k(kp_.gkvec_fft());
@@ -348,137 +350,114 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
 {
     PROFILE("sirius::Hamiltonian_k::set_fv_h_o");
 
-    /* alias to unit cell */
-    auto& uc = H0_.ctx().unit_cell();
-    /* alias to k-point */
-    /* split atoms in blocks */
-    int num_atoms_in_block = 2 * omp_get_max_threads();
-    int nblk               = uc.num_atoms() / num_atoms_in_block + std::min(1, uc.num_atoms() % num_atoms_in_block);
-
-    // TODO: use new way to split in blocks
-    //        for (auto na : split_in_blocks(ctx.unit_cell().num_atoms(), 64)) {
-    // TODO: use generate_alm_block()
-
-    /* maximum number of apw coefficients in the block of atoms */
-    int max_mt_aw = std::min(uc.num_atoms(), num_atoms_in_block) * uc.max_mt_aw_basis_size();
-    /* current processing unit */
-    auto pu = H0_.ctx().processing_unit();
-
-    auto la  = la::lib_t::none;
-    auto mt  = memory_t::none;
-    auto mt1 = memory_t::none;
-    switch (pu) {
-        case device_t::CPU: {
-            la  = la::lib_t::blas;
-            mt  = memory_t::host;
-            mt1 = memory_t::host;
-            break;
-        }
-        case device_t::GPU: {
-            la  = la::lib_t::spla;
-            mt  = memory_t::host_pinned;
-            mt1 = memory_t::device;
-            break;
-        }
+    set_fv_h_o_mt(ispn__, h__, o__, nullptr);
+    {
+        PROFILE("sirius::Hamiltonian_k::set_fv_h_o_it");
+        set_fv_h_o_it(ispn__, h__, o__);
     }
+    {
+        PROFILE("sirius::Hamiltonian_k::set_fv_h_o_lo_lo");
+        set_fv_h_o_lo_lo(ispn__, h__, o__);
+    }
+}
 
-    mdarray<std::complex<T>, 2> alm_row({kp_.num_gkvec_row(), max_mt_aw}, get_memory_pool(mt));
-    mdarray<std::complex<T>, 2> alm_col({kp_.num_gkvec_col(), max_mt_aw}, get_memory_pool(mt));
-    mdarray<std::complex<T>, 2> halm_col({kp_.num_gkvec_col(), max_mt_aw}, get_memory_pool(mt));
+template <typename T>
+void
+Hamiltonian_k<T>::set_fv_h_o_local(Hamiltonian0<T> const& H0__, K_point<T>& kp__, la::dmatrix<std::complex<T>>& h__,
+                                   la::dmatrix<std::complex<T>>& o__, std::complex<T>* scratch__)
+{
+    Hamiltonian_k hk(H0__, kp__, matrix_only_t{});
+    hk.set_fv_h_o_mt(0, h__, o__, scratch__);
+    hk.set_fv_h_o_it(0, h__, o__);
+    hk.set_fv_h_o_lo_lo(0, h__, o__);
+}
 
-    print_memory_usage(H0_.ctx().out(), FILE_LINE);
+template <typename T>
+void
+Hamiltonian_k<T>::set_fv_h_o_mt(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__,
+                                std::complex<T>* scratch__) const
+{
+    auto const& uc         = H0_.ctx().unit_cell();
+    bool local             = scratch__ != nullptr;
+    bool gpu               = H0_.ctx().processing_unit() == device_t::GPU;
+    auto backend           = gpu ? la::lib_t::spla : la::lib_t::blas;
+    auto host_mem          = gpu ? memory_t::host_pinned : memory_t::host;
+    auto alm_mem           = gpu ? memory_t::device : memory_t::host;
+    int num_atoms_in_block = local ? 2 : 2 * omp_get_max_threads();
+    int max_mt_aw          = std::min(uc.num_atoms(), num_atoms_in_block) * uc.max_mt_aw_basis_size();
 
+    auto make_alm = [&](int ng) {
+        if (local) {
+            auto ptr = scratch__;
+            scratch__ += static_cast<size_t>(ng) * max_mt_aw;
+            return matrix<std::complex<T>>({ng, max_mt_aw}, ptr);
+        }
+        return matrix<std::complex<T>>({ng, max_mt_aw}, get_memory_pool(host_mem));
+    };
+    auto alm_row  = make_alm(kp_.num_gkvec_row());
+    auto alm_col  = make_alm(kp_.num_gkvec_col());
+    auto halm_col = make_alm(kp_.num_gkvec_col());
+    if (!local) {
+        print_memory_usage(H0_.ctx().out(), FILE_LINE);
+    }
     h__.zero();
     o__.zero();
-    switch (pu) {
-        case device_t::GPU: {
-            alm_row.allocate(get_memory_pool(memory_t::device));
-            alm_col.allocate(get_memory_pool(memory_t::device));
-            halm_col.allocate(get_memory_pool(memory_t::device));
-            break;
-        }
-        case device_t::CPU: {
-            break;
-        }
+    if (gpu) {
+        auto& pool = get_memory_pool(memory_t::device);
+        alm_row.allocate(pool);
+        alm_col.allocate(pool);
+        halm_col.allocate(pool);
     }
 
     /* offsets for matching coefficients of individual atoms in the AW block */
     std::vector<int> offsets(uc.num_atoms());
 
-    PROFILE_START("sirius::Hamiltonian_k::set_fv_h_o|zgemm");
+    if (!local) {
+        PROFILE_START("sirius::Hamiltonian_k::set_fv_h_o|zgemm");
+    }
     const auto t1 = time_now();
-    /* loop over blocks of atoms */
-    for (int iblk = 0; iblk < nblk; iblk++) {
-        /* number of matching AW coefficients in the block */
+    for (int ia_begin = 0; ia_begin < uc.num_atoms(); ia_begin += num_atoms_in_block) {
+        int ia_end = std::min(uc.num_atoms(), ia_begin + num_atoms_in_block);
         int num_mt_aw{0};
-        int ia_begin = iblk * num_atoms_in_block;
-        int ia_end   = std::min(uc.num_atoms(), (iblk + 1) * num_atoms_in_block);
         for (int ia = ia_begin; ia < ia_end; ia++) {
             offsets[ia] = num_mt_aw;
             num_mt_aw += uc.atom(ia).type().mt_aw_basis_size();
         }
 
-        if (env::print_checksum()) {
+        if (!local && env::print_checksum()) {
             alm_row.zero();
             alm_col.zero();
             halm_col.zero();
         }
 
-        #pragma omp parallel
+        #pragma omp parallel if (!local)
         {
             int tid = omp_get_thread_num();
             #pragma omp for
             for (int ia = ia_begin; ia < ia_end; ia++) {
-                auto& atom = uc.atom(ia);
-                auto& type = atom.type();
-                int naw    = type.mt_aw_basis_size();
-
-                auto const& rb = this->H0().lapw_basis().radial_basis(atom_index_t::global(ia));
-
-                mdarray<std::complex<T>, 2> alm_row_atom;
-                mdarray<std::complex<T>, 2> alm_col_atom;
-                mdarray<std::complex<T>, 2> halm_col_atom;
-
-                switch (pu) {
-                    case device_t::CPU: {
-                        alm_row_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_row(), naw},
-                                                                   alm_row.at(memory_t::host, 0, offsets[ia]));
-
-                        alm_col_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_col(), naw},
-                                                                   alm_col.at(memory_t::host, 0, offsets[ia]));
-
-                        halm_col_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_col(), naw},
-                                                                    halm_col.at(memory_t::host, 0, offsets[ia]));
-                        break;
-                    }
-                    case device_t::GPU: {
-                        alm_row_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_row(), naw},
-                                                                   alm_row.at(memory_t::host, 0, offsets[ia]),
-                                                                   alm_row.at(memory_t::device, 0, offsets[ia]));
-
-                        alm_col_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_col(), naw},
-                                                                   alm_col.at(memory_t::host, 0, offsets[ia]),
-                                                                   alm_col.at(memory_t::device, 0, offsets[ia]));
-
-                        halm_col_atom = mdarray<std::complex<T>, 2>({kp_.num_gkvec_col(), naw},
-                                                                    halm_col.at(memory_t::host, 0, offsets[ia]),
-                                                                    halm_col.at(memory_t::device, 0, offsets[ia]));
-                        break;
-                    }
-                }
+                auto const& atom = uc.atom(ia);
+                auto const& rb   = H0_.lapw_basis().radial_basis(atom_index_t::global(ia));
+                auto atom_block  = [&](matrix<std::complex<T>>& alm) {
+                    auto device_ptr = gpu ? alm.at(memory_t::device, 0, offsets[ia]) : nullptr;
+                    return matrix<std::complex<T>>({alm.ld(), atom.mt_aw_basis_size()},
+                                                   alm.at(memory_t::host, 0, offsets[ia]), device_ptr);
+                };
+                auto alm_row_atom  = atom_block(alm_row);
+                auto alm_col_atom  = atom_block(alm_col);
+                auto halm_col_atom = atom_block(halm_col);
 
                 kp_.alm_coeffs_col().template generate<false>(atom, alm_col_atom, rb);
 
                 /* can't copy alm to device now as it might be modified by the iora */
 
                 H0_.apply_hmt_to_apw(device_t::CPU, ia, ispn__, kp_.num_gkvec_col(), alm_col_atom, halm_col_atom);
-                if (pu == device_t::GPU) {
+                if (gpu) {
                     halm_col_atom.copy_to(memory_t::device, acc::stream_id(tid));
                 }
 
                 /* generate conjugated matching coefficients */
                 kp_.alm_coeffs_row().template generate<true>(atom, alm_row_atom, rb);
-                if (pu == device_t::GPU) {
+                if (gpu) {
                     alm_row_atom.copy_to(memory_t::device, acc::stream_id(tid));
                 }
 
@@ -492,15 +471,16 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
                     H0_.add_o1mt_to_apw(atom, rb, kp_.num_gkvec_col(), alm_col_atom);
                 }
 
-                if (pu == device_t::GPU) {
+                if (gpu) {
                     alm_col_atom.copy_to(memory_t::device, acc::stream_id(tid));
                 }
             }
-            acc::sync_stream(acc::stream_id(tid));
+            if (gpu) {
+                acc::sync_stream(acc::stream_id(tid));
+            }
         }
-        // acc::sync_stream(stream_id(omp_get_max_threads()));
 
-        if (env::print_checksum()) {
+        if (!local && env::print_checksum()) {
             auto z1 = alm_row.checksum();
             auto z2 = alm_col.checksum();
             auto z3 = halm_col.checksum();
@@ -509,13 +489,15 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
             print_checksum("halm_col", z3, H0_.ctx().out());
         }
 
-        la::wrap(la).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
-                          &la::constant<std::complex<T>>::one(), alm_row.at(mt1), alm_row.ld(), alm_col.at(mt1),
-                          alm_col.ld(), &la::constant<std::complex<T>>::one(), o__.at(mt), o__.ld());
+        la::wrap(backend).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
+                               &la::constant<std::complex<T>>::one(), alm_row.at(alm_mem), alm_row.ld(),
+                               alm_col.at(alm_mem), alm_col.ld(), &la::constant<std::complex<T>>::one(),
+                               o__.at(host_mem), o__.ld());
 
-        la::wrap(la).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
-                          &la::constant<std::complex<T>>::one(), alm_row.at(mt1), alm_row.ld(), halm_col.at(mt1),
-                          halm_col.ld(), &la::constant<std::complex<T>>::one(), h__.at(mt), h__.ld());
+        la::wrap(backend).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
+                               &la::constant<std::complex<T>>::one(), alm_row.at(alm_mem), alm_row.ld(),
+                               halm_col.at(alm_mem), halm_col.ld(), &la::constant<std::complex<T>>::one(),
+                               h__.at(host_mem), h__.ld());
     }
 
     // TODO: fix the logic of matrices setup
@@ -529,27 +511,15 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
     //     acc::copyout(o__.at(memory_t::host), o__.ld(), o__.at(memory_t::device), o__.ld(), kp.num_gkvec_row(),
     //         kp.num_gkvec_col());
     // }
-    PROFILE_STOP("sirius::Hamiltonian_k::set_fv_h_o|zgemm");
-    if (env::print_performance()) {
+    if (!local) {
+        PROFILE_STOP("sirius::Hamiltonian_k::set_fv_h_o|zgemm");
+    }
+    if (!local && env::print_performance()) {
         auto tval = time_interval(t1);
         RTE_OUT(kp_.out(0)) << "effective zgemm performance: "
                             << 2 * 8e-9 * std::pow(kp_.num_gkvec(), 2) * uc.mt_aw_basis_size() / tval << " GFlop/s"
                             << std::endl;
     }
-
-    /* add interstitial contributon */
-    set_fv_h_o_it(ispn__, h__, o__);
-
-    /* setup lo-lo block */
-    set_fv_h_o_lo_lo(ispn__, h__, o__);
-
-    /*  copy back to GPU */ // TODO: optimize the copies
-    // if (pu == device_t::GPU) {
-    //     acc::copyin(h__.at(memory_t::device), h__.ld(), h__.at(memory_t::host), h__.ld(), kp.gklo_basis_size_row(),
-    //         kp.gklo_basis_size_col());
-    //     acc::copyin(o__.at(memory_t::device), o__.ld(), o__.at(memory_t::host), o__.ld(), kp.gklo_basis_size_row(),
-    //         kp.gklo_basis_size_col());
-    // }
 }
 
 /* alm_row comes in already conjugated */
@@ -645,8 +615,6 @@ void
 Hamiltonian_k<T>::set_fv_h_o_lo_lo(int ispn__, la::dmatrix<std::complex<T>>& h__,
                                    la::dmatrix<std::complex<T>>& o__) const
 {
-    PROFILE("sirius::Hamiltonian_k::set_fv_h_o_lo_lo");
-
     auto& kp = this->kp_;
 
     /* lo-lo block */
@@ -693,8 +661,6 @@ template <typename T>
 void
 Hamiltonian_k<T>::set_fv_h_o_it(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const
 {
-    PROFILE("sirius::Hamiltonian_k::set_fv_h_o_it");
-
     double sq_alpha_half = 0.5 * std::pow(speed_of_light, -2);
 
     auto& kp = this->kp_;
@@ -1549,4 +1515,246 @@ Hamiltonian_k<float>::get_h_o_diag_lapw<2>() const;
 template std::pair<mdarray<float, 2>, mdarray<float, 2>>
 Hamiltonian_k<float>::get_h_o_diag_lapw<3>() const;
 #endif
+
+#ifdef _OPENMP
+namespace {
+
+using complex_t = std::complex<double>;
+
+// Leave room on each rank for the rest of the SCF calculation.
+int
+limit_lapw_workers(int workers, size_t bytes_per_worker)
+{
+    size_t available = get_available_memory();
+    size_t budget    = available ? available / mpi::num_ranks_per_node() / 2 : size_t(256) << 20;
+    return static_cast<int>(std::min<size_t>(workers, budget / std::max<size_t>(1, bytes_per_worker)));
+}
+
+int
+solve_fv_kpoints(Hamiltonian0<double> const& H0__, K_point_set& kset__)
+{
+    auto& ctx         = H0__.ctx();
+    auto const& split = kset__.spl_num_kpoints();
+    int workers       = std::min(omp_get_max_threads(), split.local_size());
+    if (workers < 2 || omp_in_parallel() || ctx.processing_unit() != device_t::CPU || ctx.comm_band().size() != 1 ||
+        ctx.gen_evp_solver().type() != la::ev_solver_t::lapack || ctx.cfg().control().verification() ||
+        env::print_checksum() || env::print_performance() || env::print_memory_usage()) {
+        return 0;
+    }
+    int n{0};
+    for (auto it : split) {
+        n = std::max(n, kset__.get<double>(it.i)->gklo_basis_size());
+    }
+    auto const& uc     = ctx.unit_cell();
+    size_t naw         = std::min(2, uc.num_atoms()) * uc.max_mt_aw_basis_size();
+    size_t apw_size    = 3 * size_t(n) * naw;
+    size_t matrix_size = size_t(n) * n;
+    workers            = limit_lapw_workers(workers, sizeof(complex_t) * (2 * matrix_size + apw_size));
+    if (workers < 2) {
+        return 0;
+    }
+
+    PROFILE("sirius::diagonalize_fp_fv_exact|k_points");
+    struct workspace
+    {
+        la::dmatrix<std::complex<double>> h, o;
+        std::vector<std::complex<double>> apw;
+        std::vector<double> eval;
+        la::Eigensolver_lapack::gvx_workspace<std::complex<double>> lapack;
+
+        workspace(int n__, size_t apw_size__, int nev__)
+            : h(n__, n__)
+            , o(n__, n__)
+            , apw(apw_size__)
+            , eval(nev__)
+            , lapack(n__)
+        {
+        }
+    };
+    // dmatrix constructs an SPLA distribution. Allocate and destroy all workspaces on the MPI calling thread.
+    std::vector<workspace> work;
+    work.reserve(workers);
+    for (int i = 0; i < workers; ++i) {
+        work.emplace_back(n, apw_size, ctx.num_fv_states());
+    }
+    kset__.for_each_local_kpoint(0, split.local_size(), workers, [&](int, K_point<double>& kp) {
+        auto& ws = work[omp_get_thread_num()];
+        Hamiltonian_k<double>::set_fv_h_o_local(H0__, kp, ws.h, ws.o, ws.apw.data());
+        if (la::Eigensolver_lapack::solve_(kp.gklo_basis_size(), ctx.num_fv_states(), ws.h, ws.o, ws.eval.data(),
+                                           kp.fv_eigen_vectors(), ws.lapack)) {
+            RTE_THROW("error in generalized eigen-value problem");
+        }
+        kp.set_fv_eigen_values(ws.eval.data());
+    });
+    return workers;
+}
+
+// On a single band rank the AW product can go straight into each atom's muffin-tin block.
+void
+generate_local_lapw_states(K_point<double>& kp, LAPW_radial_basis const& basis, complex_t* scratch)
+{
+    auto const& evec = kp.fv_eigen_vectors_slab();
+    auto& psi        = kp.fv_states();
+    auto s           = wf::spin_index(0);
+    auto b0          = wf::band_index(0);
+    int ng           = kp.num_gkvec();
+    int nfv          = psi.num_wf().get();
+
+    for (int j = 0; j < nfv; j++) {
+        auto b = wf::band_index(j);
+        std::copy_n(evec.at(memory_t::host, 0, s, b), ng, psi.at(memory_t::host, 0, s, b));
+    }
+    for (auto it : psi.spl_num_atoms()) {
+        auto const& atom = kp.ctx().unit_cell().atom(it.i);
+        int naw          = atom.mt_aw_basis_size();
+        if (naw) {
+            matrix<complex_t> alm({ng, naw}, scratch);
+            kp.alm_coeffs_loc().generate<true>(atom, alm, basis.radial_basis(it.i));
+            la::wrap(la::lib_t::blas)
+                    .gemm('C', 'N', naw, nfv, ng, &la::constant<complex_t>::one(), scratch, ng,
+                          evec.at(memory_t::host, 0, s, b0), evec.ld(), &la::constant<complex_t>::zero(),
+                          &psi.mt_coeffs(0, it.li, s, b0), psi.ld());
+        }
+        int nlo = atom.mt_lo_basis_size();
+        if (nlo) {
+            for (int j = 0; j < nfv; j++) {
+                auto b = wf::band_index(j);
+                std::copy_n(&evec.mt_coeffs(0, it.li, s, b), nlo, &psi.mt_coeffs(naw, it.li, s, b));
+            }
+        }
+    }
+}
+
+// The FV batch has already established that the band communicator is local and the CPU path is active.
+bool
+finish_lapw_kpoints(Hamiltonian0<double> const& H0, K_point_set& kset, int workers)
+{
+    auto& ctx     = H0.ctx();
+    bool magnetic = ctx.need_sv();
+    if (ctx.comm_fft_coarse().size() != 1 || ctx.gamma_point() ||
+        (magnetic && (ctx.num_mag_dims() != 1 || ctx.so_correction() || ctx.hubbard_correction() ||
+                      ctx.std_evp_solver().type() != la::ev_solver_t::lapack))) {
+        return false;
+    }
+
+    auto const& split = kset.spl_num_kpoints();
+    int ngmax{0};
+    for (auto it : split) {
+        auto& kp = *kset.get<double>(it.i);
+        if (kp.gkvec().reduced() || kp.gkvec_fft().count() != kp.num_gkvec()) {
+            return false;
+        }
+        ngmax = std::max(ngmax, kp.num_gkvec());
+    }
+    int nfv          = ctx.num_fv_states();
+    auto const& grid = ctx.fft_coarse_grid();
+    size_t alm_size  = size_t(ngmax) * ctx.unit_cell().max_mt_aw_basis_size();
+    size_t grid_size = size_t(grid[0]) * grid[1] * grid[2];
+    size_t words     = alm_size + 5 * grid_size + size_t(nfv) * nfv;
+    workers          = limit_lapw_workers(workers, sizeof(complex_t) * words);
+    if (workers < 2) {
+        return false;
+    }
+
+    PROFILE("sirius::lapw_wave_functions_and_sv|k_points");
+    kset.prepare_lapw_ffts(workers);
+    std::vector<complex_t> alm(workers * alm_size);
+    std::vector<matrix<complex_t>> projected;
+    la::dmatrix<complex_t> h;
+    std::vector<double> eval(nfv);
+    if (magnetic) {
+        h = la::dmatrix<complex_t>(nfv, nfv);
+        for (int i = 0; i < workers; i++) {
+            projected.emplace_back(std::array<index_range, 2>{nfv, nfv});
+        }
+    }
+
+    for (int first = 0; first < split.local_size(); first += workers) {
+        int count  = std::min(workers, split.local_size() - first);
+        auto point = [&](int i) -> K_point<double>& {
+            return *kset.get<double>(kset.spl_num_kpoints(kp_index_t::local(first + i)));
+        };
+        for (int i = 0; i < count; i++) {
+            auto& kp = point(i);
+            // Redistribution and IORA normalization use the calling thread and the original FFT.
+            finish_fp_fv_exact(H0(kp), kp);
+        }
+        kset.for_each_lapw_fft(first, count, [&](int i, K_point<double>& kp, spfft::Transform& fft) {
+            generate_local_lapw_states(kp, H0.lapw_basis(), alm.data() + i * alm_size);
+            if (magnetic) {
+                auto& psi = kp.fv_states();
+                // The first spinor component is available as scratch until the final rotation.
+                auto& bzpsi = kp.spinor_wave_functions();
+                H0.local_op().apply_bz_local(fft, psi, bzpsi);
+                H0.apply_bmt(psi, bzpsi);
+                auto s = wf::spin_index(0);
+                auto b = wf::band_index(0);
+                la::wrap(la::lib_t::blas)
+                        .gemm('C', 'N', nfv, nfv, psi.ld(), &la::constant<complex_t>::one(),
+                              psi.at(memory_t::host, 0, s, b), psi.ld(), bzpsi.at(memory_t::host, 0, s, b), bzpsi.ld(),
+                              &la::constant<complex_t>::zero(), projected[i].at(memory_t::host), nfv);
+            }
+        });
+        for (int i = 0; i < count; i++) {
+            auto& kp = point(i);
+            if (magnetic) {
+                ctx.num_loc_op_applied(nfv);
+                for (int spin = 0; spin < 2; spin++) {
+                    // Both spin channels use the same projected Bz with opposite signs.
+                    double sign = spin ? -1.0 : 1.0;
+                    for (int j = 0; j < nfv; j++) {
+                        for (int l = 0; l < nfv; l++) {
+                            h(l, j) = sign * projected[i](l, j);
+                        }
+                        h(j, j) += kp.fv_eigen_value(j);
+                    }
+                    if (ctx.std_evp_solver().solve(nfv, nfv, h, eval.data(), kp.sv_eigen_vectors(spin))) {
+                        RTE_THROW("error in second-variational eigenvalue problem");
+                    }
+                    for (int j = 0; j < nfv; j++) {
+                        kp.band_energy(j, spin, eval[j]);
+                    }
+                }
+            } else {
+                kp.bypass_sv();
+            }
+            kp.generate_spinor_wave_functions();
+        }
+    }
+    return true;
+}
+
+} // namespace
+#endif
+
+template <typename T>
+void
+diagonalize_fp_kpoints(Hamiltonian0<T> const& H0__, K_point_set& kset__, double itsol_tol__)
+{
+    bool fv_solved{false};
+#ifdef _OPENMP
+    if constexpr (std::is_same_v<T, double>) {
+        auto const& cfg = H0__.ctx().cfg();
+        if (cfg.iterative_solver().type() == "exact" && cfg.control().use_second_variation()) {
+            int workers = solve_fv_kpoints(H0__, kset__);
+            if (workers && finish_lapw_kpoints(H0__, kset__, workers)) {
+                return;
+            }
+            fv_solved = workers != 0;
+        }
+    }
+#endif
+    for (auto it : kset__.spl_num_kpoints()) {
+        auto& kp = *kset__.get<T>(it.i);
+        diagonalize_fp(H0__(kp), kp, itsol_tol__, fv_solved);
+    }
+}
+
+template void
+diagonalize_fp_kpoints(Hamiltonian0<double> const&, K_point_set&, double);
+#ifdef SIRIUS_USE_FP32
+template void
+diagonalize_fp_kpoints(Hamiltonian0<float> const&, K_point_set&, double);
+#endif
+
 } // namespace sirius

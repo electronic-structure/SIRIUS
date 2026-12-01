@@ -14,6 +14,7 @@
 #ifndef __K_POINT_SET_HPP__
 #define __K_POINT_SET_HPP__
 
+#include <functional>
 #include "k_point.hpp"
 #include <array>
 
@@ -51,6 +52,10 @@ class K_point_set
     /// List of k-points in fp32 type, most calculation and assertion in this class only rely on fp64 type kpoints_
     std::vector<std::unique_ptr<K_point<float>>> kpoints_float_;
 #endif
+
+    // Consecutive local k-points use different FFT grids within each batch.
+    int lapw_fft_batch_size_{0};
+    mutable std::vector<spfft::Transform> lapw_ffts_;
 
     /// Split index of k-points.
     splindex_chunk<kp_index_t> spl_num_kpoints_;
@@ -170,10 +175,31 @@ class K_point_set
         return ctx_.comm_k();
     }
 
+    void
+    prepare_lapw_ffts(int batch_size__);
+
+    int
+    lapw_fft_batch_size() const
+    {
+        return lapw_fft_batch_size_;
+    }
+
+    /// Process independent local k-points. The callback index is relative to first__.
+    void
+    for_each_local_kpoint(int first__, int count__, int workers__,
+                          std::function<void(int, K_point<double>&)> const& visit__) const;
+
+    // Each transform in a batch has exclusive access to its SpFFT grid during visit.
+    void
+    for_each_lapw_fft(int first__, int count__,
+                      std::function<void(int, K_point<double>&, spfft::Transform&)> const& visit__) const;
+
     /// Update k-points after moving atoms or changing the lattice vectors.
     void
     update()
     {
+        lapw_ffts_.clear();
+        lapw_fft_batch_size_ = 0;
         /* update k-points */
         for (auto it : spl_num_kpoints_) {
             kpoints_[it.i]->update();

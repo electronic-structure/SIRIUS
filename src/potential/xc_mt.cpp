@@ -21,6 +21,25 @@
 
 namespace sirius {
 
+// Use the existing atom team for independent ranges of Libxc grid points.
+template <typename F>
+static void
+xc_mt_grid_blocks(int num_points, F const& evaluate)
+{
+    int workers = std::min(num_points, omp_get_num_threads());
+    if (workers <= 1) {
+        evaluate(0, num_points);
+        return;
+    }
+    #pragma omp taskloop grainsize(1) default(shared)
+    for (int i = 0; i < workers; i++) {
+        splindex_block<> points(num_points, n_blocks(workers), block_id(i));
+        if (points.local_size()) {
+            evaluate(points.global_offset(), points.local_size());
+        }
+    }
+}
+
 void
 xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vector<XC_functional> const& xc_func__,
                   Flm const& rho_lm__, Ftp& rho_tp__, Flm& vxc_lm__, Flm& exc_lm__, bool use_lapl__)
@@ -68,19 +87,17 @@ xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vec
         if (ixc.is_vdw() || (!ixc.is_lda() && !ixc.is_gga())) {
             continue;
         }
-        /* if this is an LDA functional */
-        if (ixc.is_lda()) {
-            ixc.get_lda(sht__.num_points() * rgrid__.num_points(), rho_tp__.at(memory_t::host),
-                        vxc_tp.at(memory_t::host), exc_tp.at(memory_t::host));
-        }
-        /* if this is a GGA functional */
+        xc_mt_grid_blocks(sht__.num_points() * rgrid__.num_points(), [&](int i, int n) {
+            if (ixc.is_lda()) {
+                ixc.get_lda(n, rho_tp__.at(memory_t::host) + i, vxc_tp.at(memory_t::host) + i,
+                            exc_tp.at(memory_t::host) + i);
+            } else {
+                ixc.get_gga(n, rho_tp__.at(memory_t::host) + i, grad_rho_grad_rho_tp.at(memory_t::host) + i,
+                            vxc_tp.at(memory_t::host) + i, vsigma_tp.at(memory_t::host) + i,
+                            exc_tp.at(memory_t::host) + i);
+            }
+        });
         if (ixc.is_gga()) {
-
-            /* compute vrho and vsigma */
-            ixc.get_gga(sht__.num_points() * rgrid__.num_points(), rho_tp__.at(memory_t::host),
-                        grad_rho_grad_rho_tp.at(memory_t::host), vxc_tp.at(memory_t::host),
-                        vsigma_tp.at(memory_t::host), exc_tp.at(memory_t::host));
-
             if (use_lapl__) {
                 vxc_tp -= 2.0 * vsigma_tp * lapl_rho_tp;
 
@@ -207,19 +224,22 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
         if (ixc.is_vdw() || (!ixc.is_lda() && !ixc.is_gga())) {
             continue;
         }
-        if (ixc.is_lda()) {
-            ixc.get_lda(sht__.num_points() * rgrid__.num_points(), rho_up_tp.at(memory_t::host),
-                        rho_dn_tp.at(memory_t::host), vxc_up_tp.at(memory_t::host), vxc_dn_tp.at(memory_t::host),
-                        exc_tp.at(memory_t::host));
-        }
+        xc_mt_grid_blocks(sht__.num_points() * rgrid__.num_points(), [&](int i, int n) {
+            if (ixc.is_lda()) {
+                ixc.get_lda(n, rho_up_tp.at(memory_t::host) + i, rho_dn_tp.at(memory_t::host) + i,
+                            vxc_up_tp.at(memory_t::host) + i, vxc_dn_tp.at(memory_t::host) + i,
+                            exc_tp.at(memory_t::host) + i);
+            } else {
+                ixc.get_gga(n, rho_up_tp.at(memory_t::host) + i, rho_dn_tp.at(memory_t::host) + i,
+                            grad_rho_up_grad_rho_up_tp.at(memory_t::host) + i,
+                            grad_rho_up_grad_rho_dn_tp.at(memory_t::host) + i,
+                            grad_rho_dn_grad_rho_dn_tp.at(memory_t::host) + i, vxc_up_tp.at(memory_t::host) + i,
+                            vxc_dn_tp.at(memory_t::host) + i, vsigma_uu_tp.at(memory_t::host) + i,
+                            vsigma_ud_tp.at(memory_t::host) + i, vsigma_dd_tp.at(memory_t::host) + i,
+                            exc_tp.at(memory_t::host) + i);
+            }
+        });
         if (ixc.is_gga()) {
-            /* get the vrho and vsigma */
-            ixc.get_gga(sht__.num_points() * rgrid__.num_points(), rho_up_tp.at(memory_t::host),
-                        rho_dn_tp.at(memory_t::host), grad_rho_up_grad_rho_up_tp.at(memory_t::host),
-                        grad_rho_up_grad_rho_dn_tp.at(memory_t::host), grad_rho_dn_grad_rho_dn_tp.at(memory_t::host),
-                        vxc_up_tp.at(memory_t::host), vxc_dn_tp.at(memory_t::host), vsigma_uu_tp.at(memory_t::host),
-                        vsigma_ud_tp.at(memory_t::host), vsigma_dd_tp.at(memory_t::host), exc_tp.at(memory_t::host));
-
             if (use_lapl__) {
                 vxc_up_tp -= 2.0 * vsigma_uu_tp * lapl_rho_up_tp + vsigma_ud_tp * lapl_rho_dn_tp;
                 vxc_dn_tp -= 2.0 * vsigma_dd_tp * lapl_rho_dn_tp + vsigma_ud_tp * lapl_rho_up_tp;

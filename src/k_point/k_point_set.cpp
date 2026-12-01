@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <exception>
 #include <optional>
 #include <fmt/format.h>
 #include <limits>
@@ -19,47 +20,99 @@
 
 namespace sirius {
 
+void
+K_point_set::prepare_lapw_ffts(int batch_size__)
+{
+    if (batch_size__ == lapw_fft_batch_size_) {
+        return;
+    }
+    PROFILE("sirius::K_point_set::prepare_lapw_ffts");
+    int max_columns{0};
+    for (auto it : spl_num_kpoints_) {
+        max_columns = std::max(max_columns, get<double>(it.i)->gkvec_fft().zcol_count());
+    }
+    auto const& dim = ctx_.fft_coarse_grid();
+    std::vector<spfft::Grid> grids;
+    for (int i = 0; i < batch_size__; i++) {
+        grids.emplace_back(dim[0], dim[1], dim[2], max_columns, SPFFT_PU_HOST, 1);
+    }
+    std::vector<spfft::Transform> transforms;
+    for (auto it : spl_num_kpoints_) {
+        auto const& gv = get<double>(it.i)->gkvec_fft();
+        transforms.push_back(grids[transforms.size() % batch_size__].create_transform(
+                SPFFT_PU_HOST, SPFFT_TRANS_C2C, dim[0], dim[1], dim[2], dim[2], gv.count(), SPFFT_INDEX_TRIPLETS,
+                gv.gvec_array().at(memory_t::host)));
+    }
+    // Transforms retain their grid. Publish the new plans only after all have been created.
+    lapw_ffts_           = std::move(transforms);
+    lapw_fft_batch_size_ = batch_size__;
+}
+
+void
+K_point_set::for_each_local_kpoint(int first__, int count__, int workers__,
+                                   std::function<void(int, K_point<double>&)> const& visit__) const
+{
+    std::vector<std::exception_ptr> errors(count__);
+    #pragma omp parallel num_threads(workers__)
+    {
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+        #pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < count__; i++) {
+            try {
+                auto ik = spl_num_kpoints(kp_index_t::local(first__ + i));
+                visit__(i, *get<double>(ik));
+            } catch (...) {
+                errors[i] = std::current_exception();
+            }
+        }
+    }
+    for (auto const& error : errors) {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+}
+
+void
+K_point_set::for_each_lapw_fft(int first__, int count__,
+                               std::function<void(int, K_point<double>&, spfft::Transform&)> const& visit__) const
+{
+    RTE_ASSERT(count__ <= lapw_fft_batch_size_);
+    for_each_local_kpoint(first__, count__, count__,
+                          [&](int i, K_point<double>& kp) { visit__(i, kp, lapw_ffts_[first__ + i]); });
+}
+
 template <typename T, sync_band_t what>
 void
 K_point_set::sync_band()
 {
     PROFILE("sirius::K_point_set::sync_band");
+    if (comm().size() == 1) {
+        return;
+    }
 
     mdarray<double, 3> data({ctx_.num_bands(), ctx_.num_spinors(), num_kpoints()}, get_memory_pool(memory_t::host),
                             mdarray_label("K_point_set::sync_band.data"));
     data.zero();
 
+    auto band_data = [&](int ik) {
+        auto kp = get<T>(ik);
+        return (what == sync_band_t::energy ? kp->band_energies_ : kp->band_occupancies_).at(memory_t::host);
+    };
     int nb = ctx_.num_bands() * ctx_.num_spinors();
-    #pragma omp parallel
-    for (auto it : spl_num_kpoints_) {
-        auto kp = this->get<T>(it.i);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&kp->band_energies_(0, 0), &kp->band_energies_(0, 0) + nb, &data(0, 0, it.i));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&kp->band_occupancies_(0, 0), &kp->band_occupancies_(0, 0) + nb, &data(0, 0, it.i));
-                break;
-            }
-        }
+    #pragma omp parallel for
+    for (int i = 0; i < spl_num_kpoints_.local_size(); i++) {
+        auto ik = spl_num_kpoints(kp_index_t::local(i));
+        std::copy_n(band_data(ik), nb, &data(0, 0, ik));
     }
 
     comm().allreduce(data.at(memory_t::host), static_cast<int>(data.size()));
 
     #pragma omp parallel for
     for (int ik = 0; ik < num_kpoints(); ik++) {
-        auto kp = this->get<T>(ik);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_energies_(0, 0));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_occupancies_(0, 0));
-                break;
-            }
-        }
+        std::copy_n(&data(0, 0, ik), nb, band_data(ik));
     }
 }
 

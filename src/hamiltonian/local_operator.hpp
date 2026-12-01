@@ -248,6 +248,11 @@ class Local_operator
     T v0_[2];
 
   public:
+    /// Apply the interstitial Bz field to rank-local LAPW bands using a private CPU FFT.
+    void
+    apply_bz_local(fft::spfft_transform_type<T>& fft__, wf::Wave_functions<T> const& psi__,
+                   wf::Wave_functions<T>& bzpsi__) const;
+
     /// Constructor.
     /** Prepares k-point independent part of the local potential. If potential is provided, it is mapped to the
      *  coarse FFT grid, otherwise the constant potential is assumed for the debug and benchmarking purposes.
