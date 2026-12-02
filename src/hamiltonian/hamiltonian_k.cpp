@@ -348,6 +348,21 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
 {
     PROFILE("sirius::Hamiltonian_k::set_fv_h_o");
 
+    set_fv_h_o_mt(ispn__, h__, o__);
+
+    /* add interstitial contribution */
+    set_fv_h_o_it(ispn__, h__, o__);
+
+    /* setup lo-lo block */
+    set_fv_h_o_lo_lo(ispn__, h__, o__);
+}
+
+template <typename T>
+void
+Hamiltonian_k<T>::set_fv_h_o_mt(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const
+{
+    PROFILE("sirius::Hamiltonian_k::set_fv_h_o_mt");
+
     auto const& uc         = H0_.ctx().unit_cell();
     bool gpu               = H0_.ctx().processing_unit() == device_t::GPU;
     auto backend           = gpu ? la::lib_t::spla : la::lib_t::blas;
@@ -476,12 +491,6 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
                             << 2 * 8e-9 * std::pow(kp_.num_gkvec(), 2) * uc.mt_aw_basis_size() / tval << " GFlop/s"
                             << std::endl;
     }
-
-    /* add interstitial contribution */
-    set_fv_h_o_it(ispn__, h__, o__);
-
-    /* setup lo-lo block */
-    set_fv_h_o_lo_lo(ispn__, h__, o__);
 }
 
 /* alm_row comes in already conjugated */

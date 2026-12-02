@@ -491,6 +491,11 @@ class Hamiltonian_k
     void
     set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const;
 
+    /// Set the muffin-tin contribution to the apw-apw, apw-lo and lo-apw blocks of Hamiltonian and overlap.
+    /** The matrices are zeroed first. */
+    void
+    set_fv_h_o_mt(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const;
+
     /// Add interstitial contribution to apw-apw block of Hamiltonian and overlap.
     void
     set_fv_h_o_it(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const;
