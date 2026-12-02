@@ -38,7 +38,7 @@ namespace sirius {
  */
 auto
 generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
-             std::vector<Spheric_function_set<double, atom_index_t>*> const& vns__, int ia__)
+             std::vector<Spheric_function_set<double, atom_index_t>*> const& vns__, int ia__, bool parallel_lm__)
 {
     int lmax_pot     = type__.parameters().lmax_pot();
     int lmmax        = sf::lmmax(lmax_pot);
@@ -74,7 +74,7 @@ generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
             return sum;
         };
 
-        #pragma omp parallel for
+        #pragma omp parallel for if (parallel_lm__)
         for (int lm = 0; lm < lmmax; lm++) {
             int l = l_by_lm[lm];
 
@@ -531,8 +531,11 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
 
         auto vns = potential__.mt_components();
         PROFILE_START("sirius::Hamiltonian0|mt");
-        #pragma omp parallel for
-        for (int ialoc = 0; ialoc < unit_cell_.spl_num_atoms().local_size(); ialoc++) {
+        int nat_loc = unit_cell_.spl_num_atoms().local_size();
+        // Small cells have more matrix columns and harmonics than local atoms.
+        bool parallel_atoms = nat_loc >= omp_get_max_threads();
+        #pragma omp parallel for if (parallel_atoms)
+        for (int ialoc = 0; ialoc < nat_loc; ialoc++) {
             auto aidx  = atom_index_t::local(ialoc);
             int ia     = unit_cell_.spl_num_atoms().global_index(aidx);
             auto& atom = ctx_.unit_cell().atom(ia);
@@ -540,11 +543,12 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
 
             auto const& rb = lapw_basis__->radial_basis(atom_index_t::global(ia));
 
-            auto h_L = generate_h_L(type, rb, vns, ia);
+            auto h_L = generate_h_L(type, rb, vns, ia, !parallel_atoms);
 
             int nmt = type.mt_basis_size();
 
             /* compute muffin-tin Hamiltonian */
+            #pragma omp parallel for if (!parallel_atoms)
             for (int j2 = 0; j2 < nmt; j2++) {
                 int lm2    = type.indexb(j2).lm;
                 int idxrf2 = type.indexb(j2).idxrf;
