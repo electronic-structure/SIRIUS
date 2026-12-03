@@ -82,7 +82,8 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
         return Bound_state(core_rel__, zn, level.n, level.l, level.k, rgrid, veff, enu);
     };
 
-    mdarray<double, 2> rho_t({rgrid.num_points(), atom_type__.num_atomic_levels()});
+    int const num_radial_points = rgrid.num_points();
+    mdarray<double, 2> rho_t({num_radial_points, atom_type__.num_atomic_levels()});
     rho_t.zero();
     std::exception_ptr eptr{nullptr};
     #pragma omp parallel for
@@ -93,7 +94,7 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
                 auto bs = find_bound_state(ist);
 
                 auto& rho = bs.rho();
-                for (int i = 0; i < rgrid.num_points(); i++) {
+                for (int i = 0; i < num_radial_points; i++) {
                     rho_t(i, ist) = atom_type__.atomic_level(ist).occupancy * rho(i) / fourpi;
                 }
 
