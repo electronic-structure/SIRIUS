@@ -15,6 +15,7 @@
 #define __POTENTIAL_HPP__
 
 #include "density/density.hpp"
+#include "function3d/lapw_xc_fields.hpp"
 #include "hubbard/hubbard.hpp"
 #include "unit_cell/basis_functions_index.hpp"
 #include "unit_cell/radial_functions_index.hpp"
@@ -61,6 +62,7 @@ class Potential : public Field4D
 
     bool external_xc_registered_{false};
     double external_xc_energy_{0};
+    std::shared_ptr<lapw_xc_field_adjoint_t const> lapw_xc_;
     std::vector<mdarray<double, 3>> external_projector_d_mtrx_;
     std::vector<mdarray<double, 3>> external_uspp_d_mtrx_;
     void
@@ -790,6 +792,15 @@ class Potential : public Field4D
         return bool(kinetic_potential_);
     }
 
+    auto const*
+    lapw_point_xc() const
+    {
+        return lapw_xc_.get();
+    }
+
+    lapw_xc_contractions_t
+    lapw_xc_contractions(Density const& density__) const;
+
     auto&
     kinetic_potential()
     {
@@ -811,6 +822,9 @@ class Potential : public Field4D
     double
     energy_vtau(Density const& density__) const
     {
+        if (lapw_xc_) {
+            return lapw_xc_contractions(density__).tau;
+        }
         double result{0};
         if (kinetic_potential_) {
             for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
@@ -839,7 +853,7 @@ class Potential : public Field4D
     double
     external_xc_background_contraction() const
     {
-        return external_xc_registered_
+        return external_xc_registered_ && !ctx_.full_potential()
                        ? ctx_.cfg().parameters().extra_charge() * xc_potential().integrate().total / unit_cell_.omega()
                        : 0;
     }
@@ -861,6 +875,9 @@ class Potential : public Field4D
     auto
     energy_vxc(Density const& density__) const
     {
+        if (lapw_xc_) {
+            return lapw_xc_contractions(density__).rho;
+        }
         return inner(density__.rho(), xc_potential()) - external_xc_background_contraction() +
                energy_external_augmentation(density__);
     }
@@ -997,6 +1014,7 @@ copy(Potential const& src__, Potential& dest__)
         RTE_THROW("cannot copy potentials with different external XC registration");
     }
     dest__.external_xc_energy_ = src__.external_xc_energy_;
+    dest__.lapw_xc_            = src__.lapw_xc_;
     for (int j = 0; j < src__.ctx().num_mag_dims() + 1; j++) {
         copy(src__.component(j).rg(), dest__.component(j).rg());
         if (src__.ctx().full_potential()) {

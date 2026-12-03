@@ -154,7 +154,7 @@ Local_operator<T>::Local_operator(Simulation_context const& ctx__, fft::spfft_tr
         }
     }
 
-    if (potential__.has_kinetic_potential()) {
+    if (potential__.has_kinetic_potential() && !ctx_.full_potential()) {
         // v_tau = dE_xc/dtau for each spin channel. Restrict it to the
         // orbital FFT grid using the adjoint of density-grid prolongation.
         for (int s = 0; s < ctx_.num_spins(); s++) {

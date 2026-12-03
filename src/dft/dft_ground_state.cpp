@@ -246,7 +246,7 @@ DFT_ground_state::find(double density_tol__, double energy_tol__, double iter_so
             ne_diff = kset_.find_band_occupancies<double>();
 
             auto vs = potential_.get_spherical_potential();
-            density_.generate_core_charge_density(vs);
+            density_.generate_core_charge_density(vs, potential_.lapw_point_xc() ? lapw_basis.get() : nullptr);
             /* generate new density from the occupied wave-functions */
             density_.generate<double>(kset_, lapw_basis.get(), ctx_.use_symmetry(), true, true);
         }
@@ -338,6 +338,9 @@ DFT_ground_state::find(double density_tol__, double energy_tol__, double iter_so
                 lapw_basis_new = potential_.create_lapw_basis();
                 lapw_basis     = lapw_basis_new;
             } catch (std::exception const& e) {
+                if (potential_.lapw_point_xc()) {
+                    throw;
+                }
                 RTE_OUT(ctx_.out()) << "LAPW basis is not updated\n";
             }
             lapw_basis->write_enu(ctx_.out(3));
