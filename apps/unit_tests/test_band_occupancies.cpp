@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <sirius.hpp>
+// #include <sirius.hpp>
 #include <testing.hpp>
+#include "k_point/k_point_set.hpp"
+#include "sirius_init.hpp"
+#include "testing_context.hpp"
 
 using namespace sirius;
 
