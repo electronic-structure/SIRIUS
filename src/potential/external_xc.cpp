@@ -7,8 +7,10 @@
 #include "density/paw_xc_reconstruction.hpp"
 #include "function3d/smooth_periodic_function_sampler.hpp"
 #include "radial/spline.hpp"
+#include "symmetry/xc_point_symmetry.hpp"
 #include <limits>
 #include <numeric>
+#include <optional>
 
 namespace sirius {
 
@@ -79,7 +81,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
                  ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx__.num_mag_dims() == 3 ||
                  ctx__.so_correction() || ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
                  ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty() ||
-                 (ctx__.cb().external_xc_points_ && ctx__.use_symmetry());
+                 (ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && ctx__.unit_cell().augment());
     int invalid_setup{0};
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
@@ -101,7 +103,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
     ctx__.comm().allreduce<int, mpi::op_t::max>(&invalid_setup, 1);
     if (failed) {
         RTE_THROW("external XC requires CPU scalar/collinear fp64 pseudopotential calculations without "
-                  "other XC functionals or potential callbacks; point quadratures require disabled symmetry");
+                  "other XC functionals or potential callbacks; augmented point quadratures require disabled symmetry");
     }
     if (invalid_setup) {
         RTE_THROW("external XC augmentation and frozen cores require a point quadrature and matching kinetic density "
@@ -325,8 +327,8 @@ Potential::xc_external(Density const& density__)
     auto& fft = ctx_.spfft<double>();
     int nr    = points ? static_cast<int>(coordinates.size()) : fft.local_slice_size();
     int ns    = ctx_.num_spins();
-    mdarray<double, 2> rho({nr, ns}), tau({nr, ns});
-    mdarray<double, 3> grad({nr, 3, ns});
+    xc_point_fields_t input(nr, ns);
+    auto& [rho, grad, tau] = input;
     xc_point_fields_t derivatives(nr, ns);
     auto& [vrho, vgrad, vtau] = derivatives;
     vrho.zero();
@@ -365,6 +367,11 @@ Potential::xc_external(Density const& density__)
     } else if (points) {
         add_core_fields(ctx_, coordinates, rho, grad, tau);
     }
+    std::optional<XC_point_symmetry> symmetry;
+    if (points && ctx_.use_symmetry()) {
+        symmetry.emplace(ctx_, *points);
+        input = symmetry->apply(input);
+    }
     xc_callback_input_t in{nr,
                            ns,
                            unit_cell_.omega() / ctx_.fft_grid().num_points(),
@@ -374,6 +381,9 @@ Potential::xc_external(Density const& density__)
                            points.get()};
     xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host)};
     evaluate(ctx_, in, out, ctx_.cb().external_xc_);
+    if (symmetry) {
+        derivatives = symmetry->apply(derivatives, true);
+    }
     external_xc_energy_ = out.energy;
     if (reconstruction) {
         external_projector_d_mtrx_ = reconstruction->projector_matrices(vrho, vgrad, vtau);
@@ -444,8 +454,8 @@ Potential::external_xc_geometry(Density const& density__) const
     Smooth_periodic_function_sampler sampler(ctx_.gvec(), points);
     auto fields = orbital_fields(ctx_, density__);
     int nr = static_cast<int>(points.size()), ns = ctx_.num_spins();
-    mdarray<double, 2> rho({nr, ns}), tau({nr, ns});
-    mdarray<double, 3> grad({nr, 3, ns});
+    xc_point_fields_t input(nr, ns);
+    auto& [rho, grad, tau] = input;
     xc_point_fields_t derivatives(nr, ns);
     auto& [vrho, vgrad, vtau] = derivatives;
     vrho.zero();
@@ -469,10 +479,21 @@ Potential::external_xc_geometry(Density const& density__) const
         add_core_fields(ctx_, points, rho, grad, tau);
     }
     xc_point_derivatives_t d(q);
+    std::optional<XC_point_symmetry> symmetry;
+    xc_point_fields_t raw(0, ns);
+    if (ctx_.use_symmetry()) {
+        symmetry.emplace(ctx_, q);
+        raw   = std::move(input);
+        input = symmetry->apply(raw);
+    }
     xc_callback_input_t in{nr, ns, 0, rho.at(memory_t::host), grad.at(memory_t::host), tau.at(memory_t::host), &q};
     xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host), &d};
     evaluate(ctx_, in, out, ctx_.cb().external_xc_geometry_);
     r3::matrix<double> lattice;
+    if (symmetry) {
+        lattice     = symmetry->geometry_adjoint(raw, derivatives);
+        derivatives = symmetry->apply(derivatives, true);
+    }
     for (int s = 0; s < ns; s++) {
         std::vector<std::array<double, 4>> dn(nr), dt(nr);
         for (int p = 0; p < nr; p++) {
