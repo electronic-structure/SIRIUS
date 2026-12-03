@@ -8,6 +8,7 @@
 #include "k_point/k_point_set.hpp"
 #include "sirius_init.hpp"
 #include "testing_context.hpp"
+#include "core/json.hpp"
 
 using namespace sirius;
 
