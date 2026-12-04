@@ -193,6 +193,9 @@ Stress::calc_stress_nonloc_aux()
 r3::matrix<double>
 Stress::calc_stress_total()
 {
+    if (ctx_.full_potential() && ctx_.cb().external_xc_) {
+        RTE_THROW("stress is not implemented for FP-LAPW point XC");
+    }
     if (ctx_.meta_gga() && !ctx_.cb().external_xc_) {
         RTE_THROW("meta-GGA cell derivatives are not connected to stress yet");
     }

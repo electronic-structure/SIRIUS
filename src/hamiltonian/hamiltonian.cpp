@@ -16,6 +16,7 @@
 #include "lapw/interstitial_functions.hpp"
 #include "local_operator.hpp"
 #include "hamiltonian.hpp"
+#include "lapw/kinetic_density.hpp"
 
 namespace sirius {
 
@@ -609,6 +610,22 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
                 }
             }
         }
+        if (auto* xc = potential__.lapw_point_xc()) {
+            for (auto it : unit_cell_.spl_num_atoms()) {
+                auto const& type = unit_cell_.atom(it.i).type();
+                auto const& rf   = lapw_basis().radial_basis(it.i).radial_functions_;
+                auto op = lapw_kinetic_density_operator(type.radial_grid(), type.indexb(), rf, ctx_.lmax_rho());
+                for (int s = 0; s < ctx_.num_spins(); ++s) {
+                    auto const& fields = xc->local[it.i];
+                    auto h             = op.matrix_elements_from_derivatives(fields[1][s], &fields[0][s], &rf);
+                    for (int j = 0; j < type.mt_basis_size(); j++) {
+                        for (int i = 0; i < type.mt_basis_size(); i++) {
+                            hmt_[it.i](i, j, s) += static_cast<std::complex<T>>(h(i, j));
+                        }
+                    }
+                }
+            }
+        }
         PROFILE_STOP("sirius::Hamiltonian0|mt");
 
         for (int ia = 0; ia < unit_cell_.num_atoms(); ia++) {
@@ -864,6 +881,18 @@ Hamiltonian0<T>::generate_pw_coefs(Potential const& potential__)
             }
             default: {
                 break;
+            }
+        }
+    }
+    if (auto* xc = potential__.lapw_point_xc()) {
+        // These covectors already contain only interstitial targets.
+        vtau_pw_ = mdarray<std::complex<T>, 2>({ctx_.gvec().num_gvec(), ctx_.num_spins()});
+        for (int s = 0; s < ctx_.num_spins(); s++) {
+            auto v = xc->rho[s].gather_f_pw();
+            auto t = xc->tau[s].gather_f_pw();
+            for (int ig = 0; ig < ctx_.gvec().num_gvec(); ig++) {
+                veff_pw_(ig, s) += static_cast<std::complex<T>>(v[ig]);
+                vtau_pw_(ig, s) = static_cast<std::complex<T>>(t[ig]);
             }
         }
     }

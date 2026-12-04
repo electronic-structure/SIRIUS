@@ -9,6 +9,7 @@
 #include <sirius.hpp>
 #include <testing.hpp>
 #include "core/wf/kinetic_density_operator.hpp"
+#include "lapw/kinetic_density.hpp"
 
 using namespace sirius;
 
@@ -291,10 +292,60 @@ test_density_copy()
 }
 
 int
+test_lapw_valence_tau()
+{
+    auto grid = Radial_grid_factory<double>(radial_grid_t::power, 32, 1e-5, 2.0, 2.0);
+    radial_functions_index indexr;
+    indexr.add(angular_momentum(0));
+    indexr.add(angular_momentum(1));
+    basis_functions_index indexb(indexr, false);
+    mdarray<double, 3> rf({grid.num_points(), 2, 2});
+    for (int ir = 0; ir < grid.num_points(); ir++) {
+        double r     = grid[ir];
+        rf(ir, 0, 0) = std::exp(-r);
+        rf(ir, 0, 1) = -r * rf(ir, 0, 0);
+        rf(ir, 1, 0) = r;
+        rf(ir, 1, 1) = r;
+    }
+    auto op = lapw_kinetic_density_operator(grid, indexb, rf, 2);
+    Flm tau(9, grid), w(9, grid);
+    tau.zero();
+    int n = indexb.size();
+    mdarray<std::complex<double>, 2> dm({n, n});
+    dm.zero();
+    dm(0, 0) = 1;
+    op.add_density(dm, tau);
+    for (int ir = 0; ir < grid.num_points(); ir++) {
+        if (std::abs(tau(0, ir) - 0.5 * y00 * std::exp(-2 * grid[ir])) > 1e-13) {
+            return 1;
+        }
+    }
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < n; i++) {
+            dm(i, j) = std::polar(1.0, 0.6 * (j - i));
+        }
+    }
+    tau.zero();
+    op.add_density(dm, tau);
+    double forward{0};
+    for (size_t i = 0; i < w.size(); i++) {
+        w[i] = std::sin(0.7 * i);
+        forward += w[i] * tau[i];
+    }
+    auto matrix = op.matrix_elements_from_derivatives(w);
+    std::complex<double> adjoint{0};
+    for (size_t i = 0; i < dm.size(); i++) {
+        adjoint += dm[i] * matrix[i];
+    }
+    return std::abs(adjoint - forward) < 1e-12 ? 0 : 1;
+}
+
+int
 main(int argc, char** argv)
 {
     sirius::initialize(true);
     int result = call_test("density copy with optional kinetic fields", test_density_copy);
+    result += call_test("LAPW valence kinetic density and its adjoint", test_lapw_valence_tau);
     result += call_test("kinetic density, complex k-point", test_kinetic_density<double>, false);
     result += call_test("kinetic density, real Gamma", test_kinetic_density<double>, true);
 #ifdef SIRIUS_USE_FP32
