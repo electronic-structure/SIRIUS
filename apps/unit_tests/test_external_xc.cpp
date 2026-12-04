@@ -75,7 +75,7 @@ struct Geometry
 };
 
 int
-test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation)
+test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation, bool symmetry = false)
 {
     auto conf                          = R"({"parameters": {
         "electronic_structure_method":"pseudopotential", "use_symmetry":false,
@@ -83,7 +83,12 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     }, "control":{"mpi_grid_dims":[1,1], "processing_unit":"CPU", "verbosity":0}})"_json;
     conf["parameters"]["gamma_point"]  = gamma;
     conf["parameters"]["num_mag_dims"] = mag;
-    double charge                      = gamma ? 0 : 0.25;
+    conf["parameters"]["use_symmetry"] = symmetry;
+    if (symmetry) {
+        conf["iterative_solver"] = {{"type", "exact"}, {"min_tolerance", 1e-11}};
+        conf["mixer"]            = {{"type", "linear"}, {"beta", 0.4}, {"use_hartree", false}};
+    }
+    double charge                      = (gamma || symmetry) ? 0 : 0.25;
     conf["parameters"]["extra_charge"] = charge;
     // Cover both FFT replication and a distributed FFT with the same test executable.
     if (!points || !gamma) {
@@ -146,7 +151,9 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
                 for (int y = 0; y < 4; y++) {
                     for (int x = 0; x < 4; x++) {
                         r3::vector<double> f{0.037 + x / 4.0, 0.029 + y / 4.0, 0.041 + z / 4.0};
-                        if (x + y + z == 0) {
+                        if (symmetry) {
+                            f = {0.2 + (x - 1.5) / 4, 0.3 + (y - 1.5) / 4, 0.4 + (z - 1.5) / 4};
+                        } else if (x + y + z == 0) {
                             f = {1.237, 0.329, 0.441}; // Descriptor-only point near a periodic image of the core.
                         }
                         fractions.push_back(f);
@@ -157,9 +164,11 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
                     }
                 }
             }
-            q->energy_weights[0] = 0;
-            q->block_sizes       = {64};
-            q->block_centres     = {{atom[0], atom[1], atom[2]}};
+            if (!symmetry) {
+                q->energy_weights[0] = 0;
+            }
+            q->block_sizes   = {64};
+            q->block_centres = {{atom[0], atom[1], atom[2]}};
         }
         ctx.cb().external_xc_points_   = q;
         ctx.cb().external_xc_geometry_ = functional;
@@ -290,6 +299,33 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
           2e-10);
     double h = 5e-5;
     check("nonlocal XC orbital derivative", std::abs((evaluate(h) - evaluate(-h)) / (2 * h) - derivative), 6e-9);
+    if (symmetry) {
+        auto mesh_energy = [&](bool reduce) {
+            K_point_set mesh(ctx, {2, 1, 1}, {1, 0, 0}, reduce);
+            if (mesh.num_kpoints() != (reduce ? 1 : 2)) {
+                RTE_THROW("unexpected number of k-points in the external XC symmetry test");
+            }
+            DFT_ground_state gs(mesh);
+            gs.initial_state();
+            if (!gs.find(1e-10, 1e-11, 1e-11, 150, false).at("converged").get<bool>()) {
+                RTE_THROW("external XC symmetry test did not converge");
+            }
+            return free_energy(ctx, mesh, gs.density(), gs.potential());
+        };
+        check("full and irreducible point XC energies", std::abs(mesh_energy(false) - mesh_energy(true)), 2e-9);
+        auto q = std::make_shared<xc_point_set_t>(*ctx.cb().external_xc_points_);
+        if (!q->descriptor_weights.empty()) {
+            q->descriptor_weights.front() *= 2;
+        }
+        ctx.cb().external_xc_points_ = q;
+        try {
+            evaluate(0);
+            return failures + 1;
+        } catch (std::exception const& error) {
+            return failures +
+                   (std::string(error.what()).find("closed under the crystal symmetry") == std::string::npos);
+        }
+    }
     if (points) {
         evaluate(0);
         Force force(ctx, density, potential, ks);
@@ -507,9 +543,12 @@ int
 main(int argc, char** argv)
 {
     sirius::initialize(1);
-    int failures = call_test("external XC, FFT collinear", test_external_xc, false, 1, false, false, nullptr);
-    failures += call_test("external XC, point Gamma", test_external_xc, true, 0, true, false, nullptr);
-    failures += call_test("external XC, point collinear with NLCC", test_external_xc, false, 1, true, true, nullptr);
+    int failures = call_test("external XC, FFT collinear", test_external_xc, false, 1, false, false, nullptr, false);
+    failures += call_test("external XC, point Gamma", test_external_xc, true, 0, true, false, nullptr, false);
+    failures +=
+            call_test("external XC, symmetry-closed PW points", test_external_xc, false, 0, true, false, nullptr, true);
+    failures +=
+            call_test("external XC, point collinear with NLCC", test_external_xc, false, 1, true, true, nullptr, false);
     failures += call_test("PAW external XC forces", test_augmented_geometry, true, false);
     failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true);
     sirius::finalize();
