@@ -133,6 +133,10 @@ external_xc_stress(Simulation_context& ctx, Density const& density, Potential& p
         }
     }
     ctx.comm().allreduce(&metric(0, 0), 9);
+    if (cell.augment() && ctx.use_symmetry()) {
+        // The orbital gradient dyad was accumulated on representatives of the k-point stars.
+        symmetrize_stress_tensor(cell.symmetry(), metric);
+    }
     result += metric;
     return result;
 }
