@@ -80,14 +80,14 @@ validate_external_xc_context(Simulation_context const& ctx__)
                  ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
                  ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx__.num_mag_dims() == 3 ||
                  ctx__.so_correction() || ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
-                 ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty() ||
-                 (ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && ctx__.unit_cell().augment());
+                 ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty();
     int invalid_setup{0};
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
         failed |= type.spin_orbit_coupling();
         try {
             if (type.is_paw()) {
+                invalid_setup |= ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && !type.augment();
                 type.paw_ae_core_kinetic_density();
             } else if (type.augment()) {
                 type.check_kinetic_augmentation();
@@ -103,11 +103,11 @@ validate_external_xc_context(Simulation_context const& ctx__)
     ctx__.comm().allreduce<int, mpi::op_t::max>(&invalid_setup, 1);
     if (failed) {
         RTE_THROW("external XC requires CPU scalar/collinear fp64 pseudopotential calculations without "
-                  "other XC functionals or potential callbacks; augmented point quadratures require disabled symmetry");
+                  "other XC functionals or potential callbacks");
     }
     if (invalid_setup) {
         RTE_THROW("external XC augmentation and frozen cores require a point quadrature and matching kinetic density "
-                  "data");
+                  "data; PAW point symmetry requires charge augmentation");
     }
     if (ctx__.cb().external_xc_points_) {
         ctx__.cb().external_xc_points_->validate(ctx__);
@@ -369,6 +369,7 @@ Potential::xc_external(Density const& density__)
     }
     std::optional<XC_point_symmetry> symmetry;
     if (points && ctx_.use_symmetry()) {
+        // Project the joint smooth, atom-local and frozen-core fields, not just the PW samples.
         symmetry.emplace(ctx_, *points);
         input = symmetry->apply(input);
     }
@@ -382,6 +383,7 @@ Potential::xc_external(Density const& density__)
     xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host)};
     evaluate(ctx_, in, out, ctx_.cb().external_xc_);
     if (symmetry) {
+        // The Fourier and projector adjoints both act on these same unprojected-field covectors.
         derivatives = symmetry->apply(derivatives, true);
     }
     external_xc_energy_ = out.energy;
