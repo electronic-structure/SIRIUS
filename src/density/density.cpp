@@ -27,6 +27,7 @@
 #include "lapw/sum_fg_fl_yg.hpp"
 #include "lapw/generate_sbessel_mt.hpp"
 #include "density.hpp"
+#include "lapw/kinetic_density.hpp"
 
 namespace sirius {
 
@@ -234,8 +235,9 @@ Density::Density(Simulation_context& ctx__, bool kinetic_density__)
     if (kinetic_density__ || ctx_.meta_gga() || external_xc_registered_) {
         if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
             ctx_.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx_.num_mag_dims() == 3 ||
-            ctx_.so_correction() || ctx_.full_potential() || (unit_cell_.num_paw_atoms() && !external_xc_registered_)) {
-            RTE_THROW("kinetic density requires CPU scalar/collinear PW orbitals; PAW requires external XC");
+            ctx_.so_correction() ||
+            ((ctx_.full_potential() || unit_cell_.num_paw_atoms()) && !external_xc_registered_)) {
+            RTE_THROW("kinetic density requires scalar or collinear CPU orbitals; PAW and FP-LAPW require external XC");
         }
         kinetic_density_ = std::make_unique<Field4D>(ctx_, lmax_t(ctx_.lmax_rho()));
         kinetic_density_->zero();
@@ -1272,6 +1274,9 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
         /* synchronize muffin-tin part */
         for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
             this->component(iv).mt().sync(ctx_.unit_cell().spl_num_atoms());
+            if (kinetic_density_) {
+                kinetic_density_->component(iv).mt().sync(ctx_.unit_cell().spl_num_atoms());
+            }
         }
     }
     if (symmetrize__) {
@@ -1924,6 +1929,32 @@ Density::generate_valence_mt(LAPW_radial_basis const& lapw_basis__)
 
         auto const& rb = lapw_basis__.radial_basis(it.i);
 
+        if (has_kinetic_density()) {
+            if (ctx_.num_mag_dims() == 3 || ctx_.so_correction()) {
+                RTE_THROW("spinor LAPW kinetic density is not implemented");
+            }
+            auto op = lapw_kinetic_density_operator(atom_type.radial_grid(), atom_type.indexb(), rb.radial_functions_,
+                                                    ctx_.lmax_rho());
+            auto& total = kinetic_density().scalar().mt()[it.i];
+            total.zero();
+            Flm spin_tau(ctx_.lmmax_rho(), atom_type.radial_grid());
+            int n          = atom_type.indexb().size();
+            auto const& dm = density_matrix(it.i);
+            for (int s = 0; s < ctx_.num_spins(); s++) {
+                mdarray<std::complex<double>, 2> block({n, n});
+                std::copy_n(&dm(0, 0, s), block.size(), block.at(memory_t::host));
+                spin_tau.zero();
+                op.add_density(block, spin_tau);
+                for (size_t i = 0; i < total.size(); i++) {
+                    total[i] += spin_tau[i];
+                    if (ctx_.num_spins() == 2) {
+                        auto& m = kinetic_density().vector(0).mt()[it.i];
+                        m[i]    = s == 0 ? spin_tau[i] : m[i] - spin_tau[i];
+                    }
+                }
+            }
+        }
+
         int nmtp         = atom_type.num_mt_points();
         int num_rf_pairs = atom_type.mt_radial_basis_size() * (atom_type.mt_radial_basis_size() + 1) / 2;
 
@@ -2096,7 +2127,7 @@ Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
                                  Periodic_function<double>, density_matrix_t, PAW_density<double>, Hubbard_matrix,
                                  Periodic_function<double>, Periodic_function<double>>(mixer_cfg__);
 
-    if (kinetic_density_) {
+    if (kinetic_density_ && !ctx_.full_potential()) {
         this->mixer_->initialize_function<7>(func_prop, kinetic_density_->scalar(), ctx_);
         if (ctx_.num_spins() == 2) {
             this->mixer_->initialize_function<8>(func_prop, kinetic_density_->vector(0), ctx_);
@@ -2104,6 +2135,13 @@ Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
     }
 
     if (ctx_.full_potential()) {
+        if (kinetic_density_) {
+            auto lmax = [&](int) { return lmax_t(ctx_.lmax_rho()); };
+            this->mixer_->initialize_function<7>(func_prop, kinetic_density_->scalar(), ctx_, lmax);
+            if (ctx_.num_spins() == 2) {
+                this->mixer_->initialize_function<8>(func_prop, kinetic_density_->vector(0), ctx_, lmax);
+            }
+        }
         this->mixer_->initialize_function<0>(func_prop, component(0), ctx_,
                                              [&](int ia) { return lmax_t(ctx_.lmax_rho()); });
         if (ctx_.num_mag_dims() > 0) {

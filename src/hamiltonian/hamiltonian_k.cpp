@@ -647,6 +647,9 @@ Hamiltonian_k<T>::set_fv_h_o_it(int ispn__, la::dmatrix<std::complex<T>>& h__, l
 
             /* pw kinetic energy */
             double t1 = 0.5 * r3::dot(gkvec_row_cart, gkvec_col_cart);
+            if (H0().potential().lapw_point_xc()) {
+                h__(igk_row, igk_col) += static_cast<T>(t1) * H0().vtau_pw(ig12, ispn__);
+            }
 
             switch (H0().ctx().valence_relativity()) {
                 case relativity_t::iora: {

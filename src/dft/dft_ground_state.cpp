@@ -338,6 +338,9 @@ DFT_ground_state::find(double density_tol__, double energy_tol__, double iter_so
                 lapw_basis_new = potential_.create_lapw_basis();
                 lapw_basis     = lapw_basis_new;
             } catch (std::exception const& e) {
+                if (potential_.lapw_point_xc()) {
+                    throw;
+                }
                 RTE_OUT(ctx_.out()) << "LAPW basis is not updated\n";
             }
             lapw_basis->write_enu(ctx_.out(3));

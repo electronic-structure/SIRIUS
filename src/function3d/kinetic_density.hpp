@@ -209,15 +209,23 @@ class Spheric_kinetic_density_operator
         return result;
     }
 
-    /// Matrix derivative from discrete spherical tau covectors, without quadrature.
+    /// Matrix derivative from discrete spherical tau and optional charge covectors, without quadrature.
     /** Use for derivatives returned by an atom-grid interpolation transpose.
      *  Unlike matrix_elements(), d_tau__ already contains the complete discrete
      *  energy weights. No radial integration, r^2 or occupation factor is added.
      */
     mdarray<T, 2>
-    matrix_elements_from_derivatives(Spheric_function<function_domain_t::spectral, double> const& d_tau__) const
+    matrix_elements_from_derivatives(Flm const& d_tau__, Flm const* d_rho__ = nullptr,
+                                     mdarray<double, 3> const* rf__ = nullptr) const
     {
         check_field(d_tau__);
+        if (d_rho__) {
+            check_field(*d_rho__);
+            if (!rf__ || rf__->size(0) != static_cast<size_t>(grid_.num_points()) ||
+                rf__->size(1) != static_cast<size_t>(indexb_.indexr().size()) || rf__->size(2) == 0) {
+                RTE_THROW("charge covectors require matching radial basis functions");
+            }
+        }
         mdarray<T, 2> result({indexb_.size(), indexb_.size()});
         result.zero();
         for (int j = 0; j < indexb_.size(); j++) {
@@ -225,6 +233,10 @@ class Spheric_kinetic_density_operator
                 for (auto const& g : gaunt_.gaunt_vector(indexb_[i].lm, indexb_[j].lm)) {
                     for (int ir = 0; ir < grid_.num_points(); ir++) {
                         result(i, j) += d_tau__(g.lm3, ir) * g.coef * radial_product(i, j, g.l3, ir);
+                        if (d_rho__) {
+                            result(i, j) += (*d_rho__)(g.lm3, ir) * g.coef * (*rf__)(ir, indexb_[i].idxrf, 0) *
+                                            (*rf__)(ir, indexb_[j].idxrf, 0);
+                        }
                     }
                 }
                 result(j, i) = sirius::conj(result(i, j));
