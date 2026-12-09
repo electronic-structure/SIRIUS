@@ -5,6 +5,7 @@
 
 #include "potential.hpp"
 #include "density/paw_xc_reconstruction.hpp"
+#include "density/lapw_xc_field_map.hpp"
 #include "function3d/smooth_periodic_function_sampler.hpp"
 #include "radial/spline.hpp"
 #include "symmetry/xc_point_symmetry.hpp"
@@ -73,18 +74,66 @@ xc_point_set_t::validate(Simulation_context const& ctx__) const
     }
 }
 
+lapw_xc_contractions_t
+Potential::lapw_xc_contractions(Density const& density) const
+{
+    auto const& d = *lapw_xc_;
+    std::array<double, 3> sum{};
+    int ns = ctx_.num_spins();
+    for (int s = 0; s < ns; s++) {
+        double sign = 1 - 2 * s;
+        for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
+            double w = unit_cell_.omega() / ns;
+            if (ctx_.gvec().reduced() && ig >= ctx_.gvec().skip_g0()) {
+                w *= 2;
+            }
+            auto v = w * std::conj(d.rho[s].f_pw_local(ig));
+            auto t = w * std::conj(d.tau[s].f_pw_local(ig));
+            sum[0] += std::real(v * density.rho().rg().f_pw_local(ig));
+            sum[2] += std::real(t * density.kinetic_density().scalar().rg().f_pw_local(ig));
+            if (ns == 2) {
+                sum[1] += sign * std::real(v * density.mag(0).rg().f_pw_local(ig));
+                sum[2] += sign * std::real(t * density.kinetic_density().vector(0).rg().f_pw_local(ig));
+            }
+        }
+        for (auto it : unit_cell_.spl_num_atoms()) {
+            auto const& local = d.local[it.i];
+            for (size_t i = 0; i < local[0][s].size(); i++) {
+                double v = local[0][s][i] / ns;
+                double t = local[1][s][i] / ns;
+                sum[0] += v * density.rho().mt()[it.i][i];
+                sum[2] += t * density.kinetic_density().scalar().mt()[it.i][i];
+                if (ns == 2) {
+                    sum[1] += sign * v * density.mag(0).mt()[it.i][i];
+                    sum[2] += sign * t * density.kinetic_density().vector(0).mt()[it.i][i];
+                }
+            }
+        }
+    }
+    ctx_.comm().allreduce(sum.data(), sum.size());
+    return {sum[0], sum[1], sum[2]};
+}
+
 void
 validate_external_xc_context(Simulation_context const& ctx__)
 {
-    int failed = ctx__.full_potential() || ctx__.processing_unit() != device_t::CPU ||
-                 ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
+    int failed = ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
                  ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx__.num_mag_dims() == 3 ||
                  ctx__.so_correction() || ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
                  ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty() ||
                  (ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && ctx__.unit_cell().augment());
     int invalid_setup{0};
+    if (ctx__.full_potential()) {
+        failed |= !ctx__.cb().external_xc_points_ || ctx__.use_symmetry() ||
+                  ctx__.cfg().control().use_second_variation() || ctx__.cfg().iterative_solver().type() != "exact" ||
+                  ctx__.valence_relativity() != relativity_t::none;
+    }
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
+        if (ctx__.full_potential()) {
+            failed |= type.num_core_electrons() != 0;
+            continue;
+        }
         failed |= type.spin_orbit_coupling();
         try {
             if (type.is_paw()) {
@@ -102,6 +151,10 @@ validate_external_xc_context(Simulation_context const& ctx__)
     ctx__.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
     ctx__.comm().allreduce<int, mpi::op_t::max>(&invalid_setup, 1);
     if (failed) {
+        if (ctx__.full_potential()) {
+            RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic scalar or collinear CPU "
+                      "fp64 orbitals, no occupied core states, disabled symmetry and an exact single-variation solve");
+        }
         RTE_THROW("external XC requires CPU scalar/collinear fp64 pseudopotential calculations without "
                   "other XC functionals or potential callbacks; augmented point quadratures require disabled symmetry");
     }
@@ -223,7 +276,7 @@ orbital_fields(Simulation_context const& ctx, Density const& density)
         if (ctx.unit_cell().augment()) {
             n -= augmentation(ig, 0);
         }
-        if (ctx.gvec().offset() + ig == 0) {
+        if (!ctx.full_potential() && ctx.gvec().offset() + ig == 0) {
             n -= ctx.cfg().parameters().extra_charge() / ctx.unit_cell().omega();
         }
         if (ns == 1) {
@@ -321,20 +374,36 @@ Potential::xc_external(Density const& density__)
         }
     }
     std::unique_ptr<Smooth_periodic_function_sampler> sampler;
-    if (points) {
+    if (points && !ctx_.full_potential()) {
         sampler = std::make_unique<Smooth_periodic_function_sampler>(ctx_.gvec(), coordinates);
     }
     auto& fft = ctx_.spfft<double>();
     int nr    = points ? static_cast<int>(coordinates.size()) : fft.local_slice_size();
     int ns    = ctx_.num_spins();
-    xc_point_fields_t input(nr, ns);
-    auto& [rho, grad, tau] = input;
     xc_point_fields_t derivatives(nr, ns);
     auto& [vrho, vgrad, vtau] = derivatives;
     vrho.zero();
     vtau.zero();
     vgrad.zero();
     auto fields = orbital_fields(ctx_, density__);
+    if (ctx_.full_potential()) {
+        LAPW_xc_field_map map(density__, coordinates);
+        auto input = map.sample(fields[0], fields[1]);
+        xc_callback_input_t in{nr,
+                               ns,
+                               unit_cell_.omega() / ctx_.fft_grid().num_points(),
+                               input.rho.at(memory_t::host),
+                               input.gradient.at(memory_t::host),
+                               input.tau.at(memory_t::host),
+                               points.get()};
+        xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host)};
+        evaluate(ctx_, in, out, ctx_.cb().external_xc_);
+        lapw_xc_            = std::make_shared<lapw_xc_field_adjoint_t>(map.adjoint(derivatives));
+        external_xc_energy_ = out.energy;
+        return;
+    }
+    xc_point_fields_t input(nr, ns);
+    auto& [rho, grad, tau] = input;
     for (int s = 0; s < ns; s++) {
         auto& r = fields[0][s];
         auto& t = fields[1][s];
@@ -438,9 +507,9 @@ Potential::xc_external(Density const& density__)
 xc_geometry_derivatives_t
 Potential::external_xc_geometry(Density const& density__) const
 {
-    int failed = !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ || !ctx_.cb().external_xc_geometry_ ||
-                 !ctx_.cb().external_xc_pullback_ || !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 ||
-                 add_delta_mag_xc_ != 0;
+    int failed = ctx_.full_potential() || !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ ||
+                 !ctx_.cb().external_xc_geometry_ || !ctx_.cb().external_xc_pullback_ ||
+                 !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 || add_delta_mag_xc_ != 0;
     ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
     if (failed) {
         RTE_THROW("external XC geometry requires point, field-geometry and quadrature-pullback callbacks");

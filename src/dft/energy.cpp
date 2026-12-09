@@ -86,7 +86,7 @@ energy_bxc(Density const& density, Potential const& potential)
     for (int j = 0; j < density.ctx().num_mag_dims(); j++) {
         ebxc += sirius::inner(density.mag(j), potential.effective_magnetic_field(j));
     }
-    return ebxc;
+    return potential.lapw_point_xc() ? ebxc + potential.lapw_xc_contractions(density).magnetic : ebxc;
 }
 
 double
@@ -125,6 +125,9 @@ energy_veff(Density const& density, Potential const& potential)
 {
     double result = sirius::inner(density.rho(), potential.effective_potential()) -
                     potential.external_xc_background_contraction() + potential.energy_external_augmentation(density);
+    if (potential.lapw_point_xc()) {
+        return result + potential.lapw_xc_contractions(density).rho;
+    }
     if (density.ctx().cb().external_xc_) {
         // The Hartree potential has zero cell average; the remaining background is the local PP term.
         result -= density.ctx().cfg().parameters().extra_charge() * potential.local_potential().f_0().real();

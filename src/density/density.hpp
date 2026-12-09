@@ -834,6 +834,9 @@ copy(Density const& src__, Density& dest__)
         }
         if (src__.ctx().full_potential()) {
             copy(src__.component(j).mt(), dest__.component(j).mt());
+            if (src__.has_kinetic_density()) {
+                copy(src__.kinetic_density().component(j).mt(), dest__.kinetic_density().component(j).mt());
+            }
         }
     }
     for (int ia = 0; ia < src__.ctx().unit_cell().num_atoms(); ia++) {
