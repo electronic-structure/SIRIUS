@@ -28,6 +28,7 @@ functional(Simulation_context const& ctx, xc_callback_input_t const& in, xc_call
     // The coupling constant must not hide additional cell dependence from the geometry callback.
     constexpr double moment_scale = 1.0 / 720;
     for (int s = 0; s < in.num_spins; s++) {
+        int block{0}, start{0};
         for (int p = 0; p < nr; p++) {
             int j    = p + nr * s;
             double n = in.rho[j], t = in.tau[j];
@@ -37,12 +38,16 @@ functional(Simulation_context const& ctx, xc_callback_input_t const& in, xc_call
             double local = 0.7 * n * n + 0.3 * t * t + 0.2 * n * t;
             double position{0};
             if (in.points) {
+                if (p - start == in.points->block_sizes[block]) {
+                    start = p;
+                    block++;
+                }
                 for (int x = 0; x < 3; x++) {
-                    double r = in.points->coordinates[p][x] - in.points->block_centres[0][x];
+                    double r = in.points->coordinates[p][x] - in.points->block_centres[block][x];
                     position += 0.002 * r * r;
                     if (out.geometry) {
                         out.geometry->coordinates[p][x] += 0.004 * w * n * r;
-                        out.geometry->block_centres[0][x] -= 0.004 * w * n * r;
+                        out.geometry->block_centres[block][x] -= 0.004 * w * n * r;
                     }
                 }
             }
@@ -382,17 +387,88 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     return failures;
 }
 
-int
-test_augmented_geometry(bool paw, bool strain)
+// A single row gives a deliberately non-invariant covector on the reconstructed fields.
+// Compare the derivative of its energy with H(with probe) - H(with zero XC).
+double
+augmented_orbital_error(Simulation_context& ctx, K_point_set& ks, Density& density, Potential& potential)
 {
-    auto calculate = [&](double displacement, bool derivative) {
+    auto shift = [&](double angle) {
+        for (auto it : ks.spl_num_kpoints()) {
+            auto kp = ks.get<double>(it.i);
+            for (int ig = 0; ig < kp->gkvec().count(); ig++) {
+                int gx = kp->gkvec().gvec(gvec_index_t::local(ig))[0];
+                kp->spinor_wave_functions().pw_coeffs(ig, wf::spin_index(0), wf::band_index(0)) *=
+                        std::polar(1.0, angle * gx);
+            }
+        }
+        density.generate<double>(ks, false, true, true);
+        potential.generate(density, false, true);
+        return potential.energy_exc(density);
+    };
+    auto contraction = [&]() {
+        Hamiltonian0<double> h0(potential);
+        double result{0};
+        for (auto it : ks.spl_num_kpoints()) {
+            auto kp   = ks.get<double>(it.i);
+            auto& psi = kp->spinor_wave_functions();
+            wf::Wave_functions<double> hpsi(kp->gkvec_sptr(), wf::num_mag_dims(ctx.num_mag_dims()), wf::num_bands(1),
+                                            memory_t::host);
+            h0(*kp).apply_h_s<std::complex<double>>(wf::spin_range(0), wf::band_range(0, 1), psi, &hpsi, nullptr);
+            for (int ig = 0; ig < kp->gkvec().count(); ig++) {
+                int gx = kp->gkvec().gvec(gvec_index_t::local(ig))[0];
+                auto d = std::complex<double>(0, gx) * psi.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0));
+                result += 2 * kp->weight() * kp->band_occupancy(0, 0) *
+                          std::real(std::conj(d) * hpsi.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0)));
+            }
+        }
+        ctx.comm().allreduce(&result, 1);
+        return result;
+    };
+    ctx.cb().external_xc_ = [](auto const& c, auto const& in, auto& out) {
+        if (c.comm().rank() == 0) {
+            // An interior point of the first atom, inside the augmentation radius.
+            int p            = 21;
+            double w         = in.points->energy_weights[p];
+            out.energy       = w * (in.rho[p] + 0.3 * in.gradient[p] + 0.7 * in.tau[p]);
+            out.vrho[p]      = w;
+            out.vgradient[p] = 0.3 * w;
+            out.vtau[p]      = 0.7 * w;
+        }
+        c.comm().allreduce(&out.energy, 1);
+    };
+    double h = 1e-5;
+    shift(0.31);
+    double plus  = shift(h);
+    double minus = shift(-2 * h);
+    shift(h);
+    double projected      = contraction();
+    ctx.cb().external_xc_ = [](auto const&, auto const&, auto&) {};
+    potential.generate(density, false, true);
+    return std::abs((plus - minus) / (2 * h) - (projected - contraction()));
+}
+
+int
+test_augmented_geometry(bool paw, bool strain, bool symmetry)
+{
+    double orbital_error{0}, stress_error{0};
+    r3::matrix<double> reduced_stress;
+    auto calculate = [&](double displacement, bool derivative, bool reduce = true, bool charge_augmentation = true) {
         auto config = R"({"parameters":{"electronic_structure_method":"pseudopotential","use_symmetry":false,
             "pw_cutoff":8.0,"gk_cutoff":2.6,"num_bands":4,"xc_functionals":[],
             "num_mag_dims":1,"fixed_mag":0.6,"smearing_width":0.01},
             "control":{"processing_unit":"CPU","verbosity":0},
             "mixer":{"type":"linear","beta":0.4,"use_hartree":false},
             "iterative_solver":{"type":"exact","min_tolerance":1e-11}})"_json;
-        config["control"]["mpi_grid_dims"] = {mpi::Communicator::world().size(), 1};
+        config["control"]["mpi_grid_dims"]   = {mpi::Communicator::world().size(), 1};
+        config["parameters"]["use_symmetry"] = symmetry && reduce;
+        if (symmetry) {
+            config["parameters"]["pw_cutoff"] = 6.0;
+            config["parameters"]["gk_cutoff"] = 1.9;
+            if (paw) {
+                config["parameters"]["num_mag_dims"] = 0;
+                config["parameters"]["fixed_mag"]    = 0;
+            }
+        }
         Simulation_context ctx(config);
         ctx.unit_cell().set_lattice_vectors({{8, 0, 0}, {0, 9, 0}, {0, 0, 10}});
         auto& type = ctx.unit_cell().add_atom_type("He");
@@ -401,6 +477,7 @@ test_augmented_geometry(bool paw, bool strain)
         constexpr int nr = 400;
         type.set_radial_grid(radial_grid_t::lin_exp, nr, 0.001, 3, 6);
         std::vector<double> v(nr), rho(nr), orbital(nr), ae(nr), ps(nr), beta(nr), q(nr), core(nr), tau(nr), t(nr);
+        std::vector<double> q2(nr), t2(nr);
         for (int ir = 0; ir < nr; ir++) {
             double r    = type.radial_grid(ir);
             v[ir]       = -2 / std::sqrt(1 + r * r);
@@ -413,12 +490,24 @@ test_augmented_geometry(bool paw, bool strain)
             core[ir]    = 0.02 * std::exp(-3 * r * r);
             tau[ir]     = 0.03 * std::exp(-3 * r * r);
             t[ir]       = 0.07 * r * r * (1 + r * r) * std::exp(-3 * r * r);
+            if (symmetry) {
+                ae[ir] *= r;
+                ps[ir] *= r;
+                beta[ir] *= 5 * r;
+                q2[ir] = q[ir] * r * r;
+                t2[ir] = t[ir] * r * r;
+            }
         }
         type.local_potential(v);
         type.ps_total_charge_density(rho);
         type.add_ps_atomic_wf(1, angular_momentum(0), orbital);
-        type.add_beta_radial_function(angular_momentum(0), beta);
-        type.add_q_radial_function(0, 0, 0, q);
+        type.add_beta_radial_function(angular_momentum(symmetry ? 1 : 0), beta);
+        if (charge_augmentation) {
+            type.add_q_radial_function(0, 0, 0, q);
+            if (symmetry) {
+                type.add_q_radial_function(0, 0, 2, q2);
+            }
+        }
         matrix<double> dion({1, 1});
         dion.zero();
         type.d_mtrx_ion(dion);
@@ -432,10 +521,17 @@ test_augmented_geometry(bool paw, bool strain)
         } else {
             type.ps_core_kinetic_density(tau);
             type.add_kinetic_augmentation(0, 0, 0, t);
+            if (symmetry) {
+                type.add_kinetic_augmentation(0, 0, 2, t2);
+            }
         }
         ctx.unit_cell().add_atom("He", {0.2, 0.3, 0.4});
         std::array<double, 3> direction{0.7, -0.4, 0.2};
         r3::matrix<double> deformation{{0.3, 0.1, -0.07}, {0.1, -0.2, 0.06}, {-0.07, 0.06, 0.15}};
+        if (symmetry) {
+            direction   = {1, 0, 0};
+            deformation = {{0.3, 0, 0}, {0, -0.2, 0}, {0, 0, 0.15}};
+        }
         ctx.cb().external_xc_ = functional;
         {
             std::array<double, 3> lengths{8, 9, 10};
@@ -448,13 +544,14 @@ test_augmented_geometry(bool paw, bool strain)
                                                       0.3 + displacement * direction[1] / lengths[1],
                                                       0.4 + displacement * direction[2] / lengths[2]});
             }
-            ctx.unit_cell().add_atom("He", {0.48, 0.51, 0.59});
+            ctx.unit_cell().add_atom("He", symmetry ? r3::vector<double>{0.55, 0.3, 0.4}
+                                                    : r3::vector<double>{0.48, 0.51, 0.59});
             auto const& lattice = ctx.unit_cell().lattice_vectors();
             auto q              = std::make_shared<xc_point_set_t>(ctx);
             // Atom-following blocks sample the full cell. Unoccupied point ranks
             // and k-point ranks must still participate in the geometry pullback.
-            if (ctx.comm().rank() == 0) {
-                for (int ia = 0; ia < 2; ia++) {
+            for (int ia = 0; ia < 2; ia++) {
+                if (ctx.comm().rank() == (symmetry ? ia % ctx.comm().size() : 0)) {
                     auto r      = ctx.unit_cell().atom(ia).position();
                     auto centre = dot(lattice, r);
                     q->block_centres.push_back({centre[0], centre[1], centre[2]});
@@ -462,8 +559,11 @@ test_augmented_geometry(bool paw, bool strain)
                     for (int z = 0; z < 4; z++) {
                         for (int y = 0; y < 4; y++) {
                             for (int x = 0; x < 4; x++) {
-                                auto p = dot(lattice,
-                                             r + r3::vector<double>(0.037 + x / 4.0, 0.029 + y / 4.0, 0.041 + z / 4.0));
+                                std::array<double, 4> f{-0.32, -0.04, 0.04, 0.32};
+                                auto offset = symmetry ? r3::vector<double>{f[x], f[y], f[z]}
+                                                       : r3::vector<double>{0.037 + x / 4.0, 0.029 + y / 4.0,
+                                                                            0.041 + z / 4.0};
+                                auto p      = dot(lattice, r + offset);
                                 q->coordinates.push_back({p[0], p[1], p[2]});
                                 q->energy_weights.push_back(lattice.det() / 128);
                                 q->descriptor_weights.push_back(lattice.det() / 128);
@@ -474,18 +574,20 @@ test_augmented_geometry(bool paw, bool strain)
             }
             ctx.cb().external_xc_points_   = q;
             ctx.cb().external_xc_geometry_ = functional;
-            ctx.cb().external_xc_pullback_ = [](auto const& c, auto const& points, auto const& d, auto& result) {
+            ctx.cb().external_xc_pullback_ = [symmetry](auto const& c, auto const& points, auto const& d,
+                                                        auto& result) {
                 int offset{0};
                 auto inverse = r3::inverse(c.unit_cell().lattice_vectors());
-                for (size_t ia = 0; ia < points.block_sizes.size(); ia++) {
+                for (size_t b = 0; b < points.block_sizes.size(); b++) {
+                    int ia = symmetry ? c.comm().rank() + b * c.comm().size() : b;
                     for (int x = 0; x < 3; x++) {
-                        result.atoms[ia][x] += d.block_centres[ia][x];
-                        for (int i = 0; i < points.block_sizes[ia]; i++) {
+                        result.atoms[ia][x] += d.block_centres[b][x];
+                        for (int i = 0; i < points.block_sizes[b]; i++) {
                             int p = offset + i;
                             result.atoms[ia][x] += d.coordinates[p][x];
                             r3::vector<double> relative;
                             for (int j = 0; j < 3; j++) {
-                                relative[j] = points.coordinates[p][j] - points.block_centres[ia][j];
+                                relative[j] = points.coordinates[p][j] - points.block_centres[b][j];
                             }
                             auto fractional = dot(inverse, relative);
                             for (int j = 0; j < 3; j++) {
@@ -496,7 +598,7 @@ test_augmented_geometry(bool paw, bool strain)
                             }
                         }
                     }
-                    offset += points.block_sizes[ia];
+                    offset += points.block_sizes[b];
                 }
                 for (auto& r : result.atoms) {
                     c.comm().allreduce(r.data(), 3);
@@ -505,21 +607,38 @@ test_augmented_geometry(bool paw, bool strain)
             };
         };
         ctx.initialize();
-        K_point_set ks(ctx);
-        ks.add_kpoint({0.07, 0.03, 0.02}, 0.4);
-        ks.add_kpoint({-0.06, 0.02, -0.04}, 0.6);
-        ks.initialize();
+        if (!charge_augmentation) {
+            validate_external_xc_context(ctx);
+            RTE_THROW("incomplete augmented XC setup was accepted");
+        }
+        auto ks = symmetry ? K_point_set(ctx, {2, 2, 1}, {1, 1, 0}, reduce) : K_point_set(ctx);
+        if (symmetry) {
+            // The two independent sign flips make this more than a time-reversal pair.
+            if (ks.num_kpoints() != (reduce ? 1 : 4)) {
+                RTE_THROW("unexpected augmented XC k-mesh size");
+            }
+        } else {
+            ks.add_kpoint({0.07, 0.03, 0.02}, 0.4);
+            ks.add_kpoint({-0.06, 0.02, -0.04}, 0.6);
+            ks.initialize();
+        }
         DFT_ground_state gs(ks);
         gs.initial_state();
         if (!gs.find(1e-11, 1e-12, 1e-11, 150, false).at("converged").get<bool>()) {
             RTE_THROW("augmented XC geometry test did not converge");
         }
         double value{0};
-        if (derivative && strain) {
+        if ((derivative || !reduce) && strain) {
             auto sigma = gs.stress().calc_stress_total();
+            if (reduce) {
+                reduced_stress = sigma;
+            }
             for (int i = 0; i < 3; i++) {
                 for (int j = 0; j < 3; j++) {
                     value += ctx.unit_cell().omega() * sigma(i, j) * deformation(i, j);
+                    if (!reduce) {
+                        stress_error = std::max(stress_error, std::abs(reduced_stress(i, j) - sigma(i, j)));
+                    }
                 }
             }
         } else if (derivative) {
@@ -528,15 +647,38 @@ test_augmented_geometry(bool paw, bool strain)
                 value -= f(i, 0) * direction[i];
             }
         }
-        return std::array<double, 2>{free_energy(ctx, ks, gs.density(), gs.potential()), value};
+        double energy = free_energy(ctx, ks, gs.density(), gs.potential());
+        if (symmetry && derivative) {
+            orbital_error = augmented_orbital_error(ctx, ks, gs.density(), gs.potential());
+        }
+        return std::array<double, 2>{energy, value};
     };
-    double h     = 1e-4;
-    double fd    = (calculate(h, false)[0] - calculate(-h, false)[0]) / (2 * h);
-    double error = std::abs(fd - calculate(0, true)[1]);
+    if (symmetry && paw) {
+        try {
+            calculate(0, false, true, false);
+        } catch (std::exception const& error) {
+            if (std::string(error.what()).find("PAW point symmetry requires charge augmentation") ==
+                std::string::npos) {
+                throw;
+            }
+        }
+    }
+    double h          = 1e-4;
+    double fd         = (calculate(h, false)[0] - calculate(-h, false)[0]) / (2 * h);
+    auto centre       = calculate(0, true);
+    double error      = std::abs(fd - centre[1]);
+    double mesh_error = symmetry ? std::abs(centre[0] - calculate(0, false, false)[0]) : 0;
     if (mpi::Communicator::world().rank() == 0) {
         std::cout << "Augmented XC geometry derivative error: " << error << '\n';
+        if (symmetry) {
+            std::cout << "Full vs irreducible energy error: " << mesh_error << '\n'
+                      << "Augmented XC orbital derivative error: " << orbital_error << '\n';
+            if (strain) {
+                std::cout << "Full vs irreducible stress error: " << stress_error << '\n';
+            }
+        }
     }
-    return !std::isfinite(error) || error > 2e-6;
+    return !(error <= 2e-6 && mesh_error <= 2e-9 && orbital_error <= 6e-9 && stress_error <= 2e-9);
 }
 
 int
@@ -549,8 +691,10 @@ main(int argc, char** argv)
             call_test("external XC, symmetry-closed PW points", test_external_xc, false, 0, true, false, nullptr, true);
     failures +=
             call_test("external XC, point collinear with NLCC", test_external_xc, false, 1, true, true, nullptr, false);
-    failures += call_test("PAW external XC forces", test_augmented_geometry, true, false);
-    failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true);
+    failures += call_test("PAW external XC forces", test_augmented_geometry, true, false, false);
+    failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true, false);
+    failures += call_test("PAW external XC symmetry", test_augmented_geometry, true, false, true);
+    failures += call_test("ultrasoft external XC symmetry", test_augmented_geometry, false, true, true);
     sirius::finalize();
     return std::min(failures, 1);
 }
