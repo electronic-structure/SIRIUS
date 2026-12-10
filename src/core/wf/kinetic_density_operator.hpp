@@ -50,9 +50,6 @@ class Kinetic_density_operator
         , gkvec_(gkvec__)
         , work_({gkvec__.count()})
     {
-        if (fft_.processing_unit() != SPFFT_PU_HOST) {
-            RTE_THROW("kinetic-density operator currently requires a host FFT");
-        }
         if (fft_.num_local_elements() != gkvec_.count()) {
             RTE_THROW("kinetic-density operator: inconsistent FFT and G-vector sizes");
         }

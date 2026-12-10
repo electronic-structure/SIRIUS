@@ -7364,7 +7364,9 @@ sirius_set_xc_point_callback:
     after completing callback collectives. Never unwind across the C ABI.
     The caller retains user_data until the context is destroyed.
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
-    calculations without SOC. For norm-conserving PW, symmetry reduction requires
+    calculations without SOC. GPU execution supports fixed-geometry norm-conserving
+    calculations with iterative diagonalization and the same host callback arrays.
+    For norm-conserving PW, symmetry reduction requires
     a point set closed under the crystal symmetry, including both weights.
     PAW and ultrasoft point quadratures require disabled symmetry. PAW requires setup-consistent
     AE core tau. Ultrasoft requires the independent kinetic augmentation tables.

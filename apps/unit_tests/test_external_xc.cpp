@@ -74,13 +74,22 @@ struct Geometry
     std::array<std::array<double, 5>, 2> fields{};
 };
 
+struct Orbital_result
+{
+    double energy;
+    double scf_energy{0};
+    std::vector<std::complex<double>> hpsi;
+};
+
 int
-test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation, bool symmetry = false)
+test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation, bool symmetry = false,
+                 device_t device = device_t::CPU, Orbital_result* sample = nullptr)
 {
     auto conf                          = R"({"parameters": {
         "electronic_structure_method":"pseudopotential", "use_symmetry":false,
         "pw_cutoff":8.0, "gk_cutoff":2.6, "num_bands":4, "xc_functionals":[]
     }, "control":{"mpi_grid_dims":[1,1], "processing_unit":"CPU", "verbosity":0}})"_json;
+    conf["control"]["processing_unit"] = device == device_t::GPU ? "GPU" : "CPU";
     conf["parameters"]["gamma_point"]  = gamma;
     conf["parameters"]["num_mag_dims"] = mag;
     conf["parameters"]["use_symmetry"] = symmetry;
@@ -243,6 +252,8 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
         auto kp = ks.get<double>(it.i);
         auto hk = h0(*kp);
         wf::Wave_functions<double> hphi(kp->gkvec_sptr(), wf::num_mag_dims(mag), wf::num_bands(1), memory_t::host);
+        auto psi_mem  = kp->spinor_wave_functions().memory_guard(ctx.processing_unit_memory_t(), wf::copy_to::device);
+        auto hpsi_mem = hphi.memory_guard(ctx.processing_unit_memory_t());
         for (int s = 0; s < ctx.num_spins(); s++) {
             if (gamma) {
                 hk.apply_h_s<double>(wf::spin_range(s), wf::band_range(0, 1), kp->spinor_wave_functions(), &hphi,
@@ -251,13 +262,19 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
                 hk.apply_h_s<std::complex<double>>(wf::spin_range(s), wf::band_range(0, 1), kp->spinor_wave_functions(),
                                                    &hphi, nullptr);
             }
+            if (device == device_t::GPU) {
+                hphi.copy_to(memory_t::host);
+            }
             double expectation{0};
             for (int ig = 0; ig < kp->gkvec().count(); ig++) {
                 auto g        = kp->gkvec().gvec(gvec_index_t::local(ig));
                 double factor = gamma && dot(g, g) ? 2 : 1;
                 auto h        = hphi.pw_coeffs(ig, wf::spin_index(s), wf::band_index(0));
-                auto c        = coefficient(g, 0.37 + 0.1 * s, false);
-                auto d        = coefficient(g, 0.37 + 0.1 * s, true);
+                if (sample) {
+                    sample->hpsi.push_back(h);
+                }
+                auto c = coefficient(g, 0.37 + 0.1 * s, false);
+                auto d = coefficient(g, 0.37 + 0.1 * s, true);
                 derivative += 2 * kp->weight() * kp->band_occupancy(0, s) * factor * std::real(std::conj(d) * h);
                 expectation += factor * std::real(std::conj(c) * h);
             }
@@ -299,6 +316,16 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
           2e-10);
     double h = 5e-5;
     check("nonlocal XC orbital derivative", std::abs((evaluate(h) - evaluate(-h)) / (2 * h) - derivative), 6e-9);
+    if (sample) {
+        sample->energy = center;
+        if (mag) {
+            DFT_ground_state gs(ks);
+            gs.initial_state();
+            failures += !gs.find(1e-8, 1e-10, 1e-11, 120, false).at("converged").get<bool>();
+            sample->scf_energy = free_energy(ctx, ks, gs.density(), gs.potential());
+        }
+        return failures;
+    }
     if (symmetry) {
         auto mesh_energy = [&](bool reduce) {
             K_point_set mesh(ctx, {2, 1, 1}, {1, 0, 0}, reduce);
@@ -543,14 +570,36 @@ int
 main(int argc, char** argv)
 {
     sirius::initialize(1);
-    int failures = call_test("external XC, FFT collinear", test_external_xc, false, 1, false, false, nullptr, false);
-    failures += call_test("external XC, point Gamma", test_external_xc, true, 0, true, false, nullptr, false);
-    failures +=
-            call_test("external XC, symmetry-closed PW points", test_external_xc, false, 0, true, false, nullptr, true);
-    failures +=
-            call_test("external XC, point collinear with NLCC", test_external_xc, false, 1, true, true, nullptr, false);
+    auto cpu = [](bool gamma, int mag, bool points, bool nlcc, bool symmetry) {
+        return test_external_xc(gamma, mag, points, nlcc, nullptr, symmetry);
+    };
+    int failures = call_test("external XC, FFT collinear", cpu, false, 1, false, false, false);
+    failures += call_test("external XC, point Gamma", cpu, true, 0, true, false, false);
+    failures += call_test("external XC, symmetry-closed PW points", cpu, false, 0, true, false, true);
+    failures += call_test("external XC, point collinear with NLCC", cpu, false, 1, true, true, false);
     failures += call_test("PAW external XC forces", test_augmented_geometry, true, false);
     failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true);
+    int use_gpu = acc::num_devices() > 0;
+    mpi::Communicator::world().allreduce<int, mpi::op_t::min>(&use_gpu, 1);
+    if (use_gpu) {
+        for (int mag : {0, 1}) {
+            Orbital_result cpu_result, gpu_result;
+            failures += test_external_xc(!mag, mag, true, false, nullptr, false, device_t::CPU, &cpu_result);
+            failures += test_external_xc(!mag, mag, true, false, nullptr, false, device_t::GPU, &gpu_result);
+            double diff =
+                    cpu_result.hpsi.size() == gpu_result.hpsi.size() ? 0 : std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < std::min(cpu_result.hpsi.size(), gpu_result.hpsi.size()); ++i) {
+                double d = std::abs(cpu_result.hpsi[i] - gpu_result.hpsi[i]);
+                diff     = std::isfinite(d) ? std::max(diff, d) : std::numeric_limits<double>::infinity();
+            }
+            mpi::Communicator::world().allreduce<double, mpi::op_t::max>(&diff, 1);
+            double de = std::abs(cpu_result.energy - gpu_result.energy);
+            if (mpi::Communicator::world().rank() == 0) {
+                std::cout << "CPU/GPU point XC energy and Hamiltonian differences: " << de << ", " << diff << '\n';
+            }
+            failures += !(de < 2e-10 && diff < 2e-10 && std::abs(cpu_result.scf_energy - gpu_result.scf_energy) < 1e-8);
+        }
+    }
     sirius::finalize();
     return std::min(failures, 1);
 }

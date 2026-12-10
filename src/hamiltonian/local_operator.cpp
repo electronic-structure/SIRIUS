@@ -418,10 +418,6 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
         }
     };
 
-    std::unique_ptr<wf::Kinetic_density_operator<T>> tau_op;
-    if (vtau_vec_[0]) {
-        tau_op = std::make_unique<wf::Kinetic_density_operator<T>>(spfftk__, *gkvec_fft__);
-    }
     PROFILE_START("sirius::Local_operator::apply_h|bands");
     for (int i = 0; i < spl_num_wf.local_size(); i++) {
 
@@ -493,13 +489,25 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
             vphi_to_G();
             /* add kinetic energy */
             add_to_hphi(spins__.begin().get(), wf::band_index(i));
-            if (tau_op) {
-                // Add the generalized Kohn-Sham term -1/2 div(v_tau grad(psi)).
-                int s = spins__.begin().get();
-                tau_op->add_potential(vtau_vec_[s]->values().at(memory_t::host),
-                                      phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
-                                      hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
-            }
+        }
+    }
+    if (vtau_vec_[0]) {
+        // Add -1/2 div(v_tau grad(psi)) to the completed band block using host FFT buffers.
+        int s = spins__.begin().get();
+        if (phi_fft[s].on_device()) {
+            phi_fft[s].copy_to(memory_t::host);
+        }
+        if (hphi_fft[s].on_device()) {
+            hphi_fft[s].copy_to(memory_t::host);
+        }
+        wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
+        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
+            op.add_potential(vtau_vec_[s]->values().at(memory_t::host),
+                             phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
+                             hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
+        }
+        if (hphi_fft[s].on_device()) {
+            hphi_fft[s].copy_to(memory_t::device);
         }
     }
     PROFILE_STOP("sirius::Local_operator::apply_h|bands");
