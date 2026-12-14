@@ -117,17 +117,20 @@ Potential::lapw_xc_contractions(Density const& density) const
 void
 validate_external_xc_context(Simulation_context const& ctx__)
 {
-    int failed = ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
-                 ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx__.num_mag_dims() == 3 ||
-                 ctx__.so_correction() || ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
+    bool unsupported_gpu = ctx__.processing_unit() == device_t::GPU &&
+                           (!ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() ||
+                            ctx__.unit_cell().num_paw_atoms() || ctx__.cfg().iterative_solver().type() == "exact");
+    bool unsupported_lapw =
+            ctx__.full_potential() &&
+            (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
+             ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || !ctx__.cb().external_xc_points_ ||
+             ctx__.use_symmetry() || ctx__.cfg().control().use_second_variation() ||
+             ctx__.cfg().iterative_solver().type() != "exact" || ctx__.valence_relativity() != relativity_t::none);
+    int failed = unsupported_gpu || unsupported_lapw || ctx__.num_mag_dims() == 3 || ctx__.so_correction() ||
+                 ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
                  ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty() ||
                  (ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && ctx__.unit_cell().augment());
     int invalid_setup{0};
-    if (ctx__.full_potential()) {
-        failed |= !ctx__.cb().external_xc_points_ || ctx__.use_symmetry() ||
-                  ctx__.cfg().control().use_second_variation() || ctx__.cfg().iterative_solver().type() != "exact" ||
-                  ctx__.valence_relativity() != relativity_t::none;
-    }
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
         if (ctx__.full_potential()) {
@@ -155,8 +158,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
             RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic scalar or collinear CPU "
                       "fp64 orbitals, no occupied core states, disabled symmetry and an exact single-variation solve");
         }
-        RTE_THROW("external XC requires CPU scalar/collinear fp64 pseudopotential calculations without "
-                  "other XC functionals or potential callbacks; augmented point quadratures require disabled symmetry");
+        RTE_THROW("external XC requires scalar/collinear fp64 pseudopotential calculations without "
+                  "other XC functionals or potential callbacks; augmented point quadratures require disabled symmetry. "
+                  "GPU calculations require norm-conserving point XC and iterative diagonalization.");
     }
     if (invalid_setup) {
         RTE_THROW("external XC augmentation and frozen cores require a point quadrature and matching kinetic density "
@@ -507,6 +511,9 @@ Potential::xc_external(Density const& density__)
 xc_geometry_derivatives_t
 Potential::external_xc_geometry(Density const& density__) const
 {
+    if (ctx_.processing_unit() == device_t::GPU) {
+        RTE_THROW("GPU external XC does not yet support forces or stress");
+    }
     int failed = ctx_.full_potential() || !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ ||
                  !ctx_.cb().external_xc_geometry_ || !ctx_.cb().external_xc_pullback_ ||
                  !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 || add_delta_mag_xc_ != 0;
