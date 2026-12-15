@@ -27,10 +27,10 @@
 #include "symmetry/crystal_symmetry.hpp"
 #include "multi_cg/multi_cg.hpp"
 #include "hamiltonian/check_wave_functions.hpp"
-#include "hamiltonian/initialize_subspace.hpp"
 #include "hamiltonian/diagonalize.hpp"
 #include "dft/dft_ground_state.hpp"
 #include "sirius.hpp"
+#include "core/json.hpp"
 
 using namespace sirius;
 
@@ -7366,10 +7366,10 @@ sirius_set_xc_point_callback:
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
     calculations without SOC. GPU execution supports fixed-geometry norm-conserving
     calculations with iterative diagonalization and the same host callback arrays.
-    For norm-conserving PW, symmetry reduction requires
-    a point set closed under the crystal symmetry, including both weights.
-    PAW and ultrasoft point quadratures require disabled symmetry. PAW requires setup-consistent
-    AE core tau. Ultrasoft requires the independent kinetic augmentation tables.
+    Symmetry reduction retains the complete point set,
+    which must be closed under crystal symmetry, including both weight arrays.
+    PAW point symmetry requires charge augmentation. PAW requires setup-consistent AE core tau.
+    Ultrasoft requires the independent kinetic augmentation tables.
     For nonlinear core correction,
     supply the matching spin-summed pseudo-core kinetic density as ps_core_tau
     or core_kinetic_density in the pseudopotential JSON. SIRIUS adds both
