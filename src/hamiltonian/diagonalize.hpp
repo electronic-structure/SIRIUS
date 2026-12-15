@@ -21,6 +21,10 @@
 
 namespace sirius {
 
+template <typename T>
+void
+diagonalize_fp_kpoints(Hamiltonian0<T> const& H0__, K_point_set& kset__, double itsol_tol__);
+
 struct diagonalize_result_t
 {
     davidson_result_t davidson_result;
@@ -56,14 +60,12 @@ diagonalize(Hamiltonian0<T> const& H0__, K_point_set& kset__, double itsol_tol__
 
     int num_dav_iter{0};
     bool converged{true};
-    /* solve secular equation and generate wave functions */
-    for (auto it : kset__.spl_num_kpoints()) {
-        auto kp = kset__.get<T>(it.i);
-
-        auto Hk = H0__(*kp);
-        if (ctx.full_potential()) {
-            diagonalize_fp<T>(Hk, *kp, itsol_tol__);
-        } else {
+    if (ctx.full_potential()) {
+        diagonalize_fp_kpoints(H0__, kset__, itsol_tol__);
+    } else {
+        for (auto it : kset__.spl_num_kpoints()) {
+            auto kp = kset__.get<T>(it.i);
+            auto Hk = H0__(*kp);
             if (itso.type() == "exact") {
                 if (ctx.gamma_point() || ctx.num_mag_dims() == 3) {
                     RTE_THROW("not implemented");
