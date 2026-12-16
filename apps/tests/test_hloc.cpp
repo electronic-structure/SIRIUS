@@ -80,7 +80,7 @@ test_hloc_impl(sirius::Simulation_context& ctx__, int num_bands__, int use_gpu__
     if (mpi::Communicator::world().rank() == 0) {
         printf("RMS: %18.16f\n", diff);
     }
-    if (diff > 1e-12) {
+    if (diff > (std::is_same_v<T, float> ? 1e-5 : 1e-12)) {
         RTE_THROW("RMS is too large");
     }
     if (mpi::Communicator::world().rank() == 0) {
@@ -110,7 +110,8 @@ test_hloc(cmd_args const& args)
     json_conf["control"]["mpi_grid_dims"]   = mpi_grid_dims;
     json_conf["parameters"]["pw_cutoff"]    = cutoff + 1;
     json_conf["parameters"]["gk_cutoff"]    = cutoff / 2.0;
-    json_conf["parameters"]["gamma_point"]  = reduce_gvec;
+    json_conf["parameters"]["gamma_point"]  = bool(reduce_gvec);
+    json_conf["control"]["reduce_gvec"]     = bool(reduce_gvec);
 
     auto ctx = sirius::create_simulation_context(json_conf, {{10, 0, 0}, {0, 10, 0}, {0, 0, 10}}, 0,
                                                  std::vector<r3::vector<double>>(), false, false);

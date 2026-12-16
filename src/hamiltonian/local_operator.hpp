@@ -17,6 +17,9 @@
 #include "core/typedefs.hpp"
 #include "core/fft/fft.hpp"
 #include "core/rte/rte.hpp"
+#ifdef SIRIUS_CUDA
+#include "core/gpu_kernels/local_operator_cufft.hpp"
+#endif
 
 /* forward declarations */
 namespace sirius {
@@ -27,6 +30,8 @@ class Smooth_periodic_function;
 namespace wf {
 template <typename T>
 class Wave_functions;
+template <typename T>
+class Wave_functions_fft;
 class band_range;
 class spin_range;
 } // namespace wf
@@ -242,6 +247,20 @@ class Local_operator
     /// Temporary array to store psi_{up}(r).
     /** The size of the array is equal to the size of FFT buffer. */
     mdarray<std::complex<T>, 1> buf_rg_;
+
+#ifdef SIRIUS_CUDA
+    static constexpr int cufft_batch_size = 16;
+
+    /// Only the scatter/gather map depends on the current k-point.
+    mdarray<int, 1> cufft_index_;
+    mdarray<std::complex<T>, 2> cufft_buffer_;
+    std::unique_ptr<Hloc_cufft_plan<T>> cufft_batch_;
+    std::unique_ptr<Hloc_cufft_plan<T>> cufft_single_;
+
+    void
+    apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_functions_fft<T>, 2> const& phi__,
+                  std::array<wf::Wave_functions_fft<T>, 2>& hphi__);
+#endif
 
     /// V(G=0) matrix elements.
     /** Needed to compute diagonal matrix elements of the Hamiltonian. */
