@@ -13,6 +13,10 @@ foreach(_test ${_tests})
   install(TARGETS ${_test} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
 endforeach()
 
+if(SIRIUS_USE_CUDA)
+  target_sources(test_hloc PRIVATE test_hloc_cufft.cu)
+endif()
+
 add_test(NAME "test_eigen" COMMAND "test_eigen")
 
 if(SIRIUS_CREATE_FORTRAN_BINDINGS)
