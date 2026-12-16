@@ -126,9 +126,15 @@ validate_external_xc_context(Simulation_context const& ctx__)
              ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || !ctx__.cb().external_xc_points_ ||
              ctx__.use_symmetry() || ctx__.cfg().control().use_second_variation() ||
              ctx__.cfg().iterative_solver().type() != "exact" || ctx__.valence_relativity() != relativity_t::none);
-    int failed = unsupported_gpu || unsupported_lapw || ctx__.num_mag_dims() == 3 || ctx__.so_correction() ||
-                 ctx__.veff_callback() || ctx__.cfg().parameters().precision_wf() != "fp64" ||
-                 ctx__.cfg().parameters().veff_pw_cutoff() > 0 || !ctx__.xc_functionals().empty();
+    bool spinor = ctx__.num_mag_dims() == 3;
+    int invalid_spinor =
+            spinor != ctx__.cb().external_xc_spinor_ ||
+            (spinor && (ctx__.full_potential() || !ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() ||
+                        ctx__.unit_cell().num_paw_atoms() || ctx__.use_symmetry() ||
+                        ctx__.processing_unit() != device_t::CPU || ctx__.cfg().iterative_solver().type() == "exact"));
+    int failed = unsupported_gpu || unsupported_lapw || (ctx__.so_correction() && !spinor) || ctx__.veff_callback() ||
+                 ctx__.cfg().parameters().precision_wf() != "fp64" || ctx__.cfg().parameters().veff_pw_cutoff() > 0 ||
+                 !ctx__.xc_functionals().empty();
     int invalid_setup{0};
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
@@ -136,7 +142,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
             failed |= type.num_core_electrons() != 0;
             continue;
         }
-        failed |= type.spin_orbit_coupling();
+        failed |= type.spin_orbit_coupling() && !spinor;
         try {
             if (type.is_paw()) {
                 invalid_setup |= ctx__.cb().external_xc_points_ && ctx__.use_symmetry() && !type.augment();
@@ -151,18 +157,23 @@ validate_external_xc_context(Simulation_context const& ctx__)
             invalid_setup = 1;
         }
     }
-    ctx__.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
-    ctx__.comm().allreduce<int, mpi::op_t::max>(&invalid_setup, 1);
-    if (failed) {
+    int errors[] = {invalid_spinor, failed, invalid_setup};
+    ctx__.comm().allreduce<int, mpi::op_t::max>(errors, 3);
+    if (errors[0]) {
+        RTE_THROW("spinor XC requires explicit four-component point registration, noncollinear norm-conserving "
+                  "CPU orbitals, iterative diagonalization and symmetry disabled");
+    }
+    if (errors[1]) {
         if (ctx__.full_potential()) {
             RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic scalar or collinear CPU "
                       "fp64 orbitals, no occupied core states, disabled symmetry and an exact single-variation solve");
         }
-        RTE_THROW("external XC requires scalar/collinear fp64 pseudopotential calculations without "
+        RTE_THROW("external XC requires fp64 pseudopotential calculations without "
                   "other XC functionals or potential callbacks. "
+                  "Spin-orbit coupling requires spinor point XC. "
                   "GPU calculations require norm-conserving point XC and iterative diagonalization.");
     }
-    if (invalid_setup) {
+    if (errors[2]) {
         RTE_THROW("external XC augmentation and frozen cores require a point quadrature and matching kinetic density "
                   "data; PAW point symmetry requires charge augmentation");
     }
@@ -247,7 +258,8 @@ void
 add_core_fields(Simulation_context const& ctx, std::vector<r3::vector<double>> const& points, mdarray<double, 2>& rho,
                 mdarray<double, 3>& gradient, mdarray<double, 2>& tau)
 {
-    int ns = ctx.num_spins();
+    // Frozen cores are unpolarized and contribute only to the trace in spinor mode.
+    int ns = ctx.num_spinors();
     for_each_core_sample(ctx, points,
                          [&](auto p, int, auto const&, double, auto const& u, auto const& n, auto const& t) {
                              for (int s = 0; s < ns; s++) {
@@ -264,7 +276,7 @@ std::array<std::vector<Smooth_periodic_function<double>>, 2>
 orbital_fields(Simulation_context const& ctx, Density const& density)
 {
     std::array<std::vector<Smooth_periodic_function<double>>, 2> fields;
-    int ns = ctx.num_spins();
+    int ns = ctx.num_mag_dims() + 1;
     mdarray<std::complex<double>, 2> augmentation;
     if (ctx.unit_cell().augment()) {
         augmentation = density.generate_rho_aug();
@@ -286,7 +298,7 @@ orbital_fields(Simulation_context const& ctx, Density const& density)
         if (ns == 1) {
             fields[0][0].f_pw_local(ig) = n;
             fields[1][0].f_pw_local(ig) = t;
-        } else { // ns == 2: spin-up and spin-down channels
+        } else if (ns == 2) { // spin-up and spin-down channels
             auto mz = density.mag(0).rg().f_pw_local(ig);
             if (ctx.unit_cell().augment()) {
                 mz -= augmentation(ig, 1);
@@ -296,6 +308,13 @@ orbital_fields(Simulation_context const& ctx, Density const& density)
             fields[0][1].f_pw_local(ig) = 0.5 * (n - mz);
             fields[1][0].f_pw_local(ig) = 0.5 * (t + tz);
             fields[1][1].f_pw_local(ig) = 0.5 * (t - tz);
+        } else {
+            fields[0][0].f_pw_local(ig) = n;
+            fields[1][0].f_pw_local(ig) = t;
+            for (int j = 1; j < 4; j++) {
+                fields[0][j].f_pw_local(ig) = density.component(j).rg().f_pw_local(ig);
+                fields[1][j].f_pw_local(ig) = density.kinetic_density().component(j).rg().f_pw_local(ig);
+            }
         }
     }
     return fields;
@@ -383,7 +402,7 @@ Potential::xc_external(Density const& density__)
     }
     auto& fft = ctx_.spfft<double>();
     int nr    = points ? static_cast<int>(coordinates.size()) : fft.local_slice_size();
-    int ns    = ctx_.num_spins();
+    int ns    = ctx_.num_mag_dims() + 1;
     xc_point_fields_t derivatives(nr, ns);
     auto& [vrho, vgrad, vtau] = derivatives;
     vrho.zero();
@@ -498,13 +517,21 @@ Potential::xc_external(Density const& density__)
         if (ns == 1) {
             xc_potential_->rg().value(p) += potentials[0][0].value(p);
             kinetic_potential_->scalar().rg().value(p) += potentials[1][0].value(p);
-        } else { // ns == 2: transform spin channels to scalar and magnetic potentials
+        } else if (ns == 2) { // transform spin channels to scalar and magnetic potentials
             auto v_up = potentials[0][0].value(p), v_dn = potentials[0][1].value(p);
             auto t_up = potentials[1][0].value(p), t_dn = potentials[1][1].value(p);
             xc_potential_->rg().value(p) += 0.5 * (v_up + v_dn);
             effective_magnetic_field(0).rg().value(p) += 0.5 * (v_up - v_dn);
             kinetic_potential_->scalar().rg().value(p) += 0.5 * (t_up + t_dn);
             kinetic_potential_->vector(0).rg().value(p) += 0.5 * (t_up - t_dn);
+        } else {
+            xc_potential_->rg().value(p) += potentials[0][0].value(p);
+            for (int j = 1; j < 4; j++) {
+                effective_magnetic_field(j - 1).rg().value(p) += potentials[0][j].value(p);
+            }
+            for (int j = 0; j < 4; j++) {
+                kinetic_potential_->component(j).rg().value(p) = potentials[1][j].value(p);
+            }
         }
     }
     kinetic_potential_->fft_transform(-1);
@@ -513,6 +540,9 @@ Potential::xc_external(Density const& density__)
 xc_geometry_derivatives_t
 Potential::external_xc_geometry(Density const& density__) const
 {
+    if (ctx_.num_mag_dims() == 3) {
+        RTE_THROW("spinor point XC does not support forces or stress");
+    }
     if (ctx_.processing_unit() == device_t::GPU) {
         RTE_THROW("GPU external XC does not yet support forces or stress");
     }
