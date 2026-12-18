@@ -376,6 +376,7 @@ Local_operator<T>::apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_fun
                    phi__[first].ld(), in, hphi__[first].ld(), out, cufft_buffer_.at(memory_t::device));
         i += batch;
     }
+    acc::sync_stream(acc::stream_id(-1));
 }
 #endif
 
