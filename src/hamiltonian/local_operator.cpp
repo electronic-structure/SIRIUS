@@ -221,6 +221,21 @@ Local_operator<T>::prepare_k(fft::Gvec_fft const& gkvec_p__)
     }
 
     if (fft_coarse_.processing_unit() == SPFFT_PU_GPU) {
+#ifdef SIRIUS_CUDA
+        if (gkvec_p__.comm_fft().size() == 1 && !gkvec_p__.gvec().reduced() && !ctx_.full_potential()) {
+            auto const& grid = ctx_.fft_coarse_grid();
+            auto const& g    = gkvec_p__.gvec_array();
+            cufft_index_     = mdarray<int, 1>({ngv_fft}, get_memory_pool(memory_t::host));
+            #pragma omp parallel for schedule(static)
+            for (int ig = 0; ig < ngv_fft; ig++) {
+                // Scatter by integer G. The k shift enters only through pw_ekin_.
+                cufft_index_[ig] = grid.index_by_freq(g(0, ig), g(1, ig), g(2, ig));
+            }
+            cufft_index_.allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
+        } else {
+            cufft_index_ = mdarray<int, 1>();
+        }
+#endif
         pw_ekin_.allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
         vphi_.allocate(get_memory_pool(memory_t::device));
         gkvec_cart_.allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
@@ -302,6 +317,69 @@ mul_by_veff(fft::spfft_transform_type<T>& spfftk__, T const* in__,
     }
 }
 
+#ifdef SIRIUS_CUDA
+template <typename T>
+Local_operator<T>::Cufft_cache::Cufft_cache(int nx, int ny, int nz)
+{
+    size_t bytes{0};
+    for (int batch = 1; batch <= cufft_batch_size; batch++) {
+        bytes = std::max(bytes, plans[batch - 1].make_plan(nx, ny, nz, batch));
+    }
+    if (bytes) {
+        workspace = mdarray<char, 1>({bytes}, get_memory_pool(memory_t::device));
+        for (auto& plan : plans) {
+            plan.set_work_area(workspace.at(memory_t::device));
+        }
+    }
+}
+
+template <typename T>
+void
+Local_operator<T>::apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_functions_fft<T>, 2> const& phi__,
+                                 std::array<wf::Wave_functions_fft<T>, 2>& hphi__)
+{
+    PROFILE("sirius::Local_operator::apply_h|cuFFT");
+
+    int first = spins__.begin().get();
+    int nb    = phi__[first].num_wf_local();
+    if (nb == 0) {
+        return;
+    }
+    if (!cufft_cache_) {
+        cufft_cache_ = std::make_unique<Cufft_cache>(fft_coarse_.dim_x(), fft_coarse_.dim_y(), fft_coarse_.dim_z());
+    }
+    int nr      = fft_coarse_.local_slice_size();
+    int columns = std::min(nb, cufft_batch_size) * spins__.size();
+    if (cufft_buffer_.size() < static_cast<size_t>(nr) * columns) {
+        cufft_buffer_ = mdarray<std::complex<T>, 2>({nr, columns}, get_memory_pool(memory_t::device));
+    }
+
+    std::array<T const*, 4> v{};
+    v[0] = veff_vec_[first]->values().at(memory_t::device);
+    if (spins__.size() == 2) {
+        for (int j = 1; j < 4; j++) {
+            v[j] = veff_vec_[j]->values().at(memory_t::device);
+        }
+    }
+
+    // The views already start at the requested band.
+    for (int i = 0; i < nb;) {
+        int batch        = std::min(nb - i, cufft_batch_size);
+        auto const& plan = cufft_cache_->plans[batch - 1];
+        std::array<std::complex<T> const*, 2> in{};
+        std::array<std::complex<T>*, 2> out{};
+        for (int s = 0; s < spins__.size(); s++) {
+            in[s]  = phi__[first + s].at(memory_t::device, 0, wf::band_index(i));
+            out[s] = hphi__[first + s].at(memory_t::device, 0, wf::band_index(i));
+        }
+        plan.apply(cufft_index_.size(), cufft_index_.at(memory_t::device), pw_ekin_.at(memory_t::device), v,
+                   phi__[first].ld(), in, hphi__[first].ld(), out, cufft_buffer_.at(memory_t::device));
+        i += batch;
+    }
+    acc::sync_stream(acc::stream_id(-1));
+}
+#endif
+
 template <typename T>
 void
 Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_ptr<fft::Gvec_fft> gkvec_fft__,
@@ -332,7 +410,30 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
                                                      wf::shuffle_to::fft_layout);
 
         hphi_fft[s.get()] = wf::Wave_functions_fft<T>(gkvec_fft__, hphi__, s, br__, wf::shuffle_to::wf_layout);
-        auto hphi_mem     = hphi_fft[s.get()].on_device() ? memory_t::device : memory_t::host;
+    }
+
+#ifdef SIRIUS_CUDA
+    // The FFT communicator may have size one even when other ranks work on other k-points.
+    bool use_cufft = spfftk__.processing_unit() == SPFFT_PU_GPU && spfftk__.type() == SPFFT_TRANS_C2C &&
+                     gkvec_fft__->comm_fft().size() == 1 && !vtau_vec_[0] && cufft_index_.on_device();
+    for (auto s = spins__.begin(); s != spins__.end(); s++) {
+        use_cufft = use_cufft && phi_fft[s.get()].on_device() && hphi_fft[s.get()].on_device();
+    }
+    if (use_cufft) {
+        // The fused gather overwrites every plane wave. Preserve the zeroed padding, if any.
+        for (auto s = spins__.begin(); s != spins__.end(); s++) {
+            auto& out = hphi_fft[s.get()];
+            if (out.ld() > ngv_fft) {
+                out.zero(memory_t::device, wf::spin_index(0), wf::band_range(out.num_wf_local()));
+            }
+        }
+        apply_h_cufft(spins__, phi_fft, hphi_fft);
+        return;
+    }
+#endif
+
+    for (auto s = spins__.begin(); s != spins__.end(); s++) {
+        auto hphi_mem = hphi_fft[s.get()].on_device() ? memory_t::device : memory_t::host;
         hphi_fft[s.get()].zero(hphi_mem, wf::spin_index(0), wf::band_range(0, hphi_fft[s.get()].num_wf_local()));
     }
 
