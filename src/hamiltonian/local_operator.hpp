@@ -254,8 +254,16 @@ class Local_operator
     /// Only the scatter/gather map depends on the current k-point.
     mdarray<int, 1> cufft_index_;
     mdarray<std::complex<T>, 2> cufft_buffer_;
-    std::unique_ptr<Hloc_cufft_plan<T>> cufft_batch_;
-    std::unique_ptr<Hloc_cufft_plan<T>> cufft_single_;
+
+    struct Cufft_cache
+    {
+        // Plans execute sequentially on the default stream and must be destroyed before the workspace.
+        mdarray<char, 1> workspace;
+        std::array<Hloc_cufft_plan<T>, cufft_batch_size> plans;
+
+        Cufft_cache(int nx, int ny, int nz);
+    };
+    std::unique_ptr<Cufft_cache> cufft_cache_;
 
     void
     apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_functions_fft<T>, 2> const& phi__,

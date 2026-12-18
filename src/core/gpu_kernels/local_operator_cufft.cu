@@ -84,20 +84,37 @@ unload_pw(int ng, int nr, int const* index, T const* ekin, int ld_in, C const* p
 } // namespace
 
 template <typename T>
-Hloc_cufft_plan<T>::Hloc_cufft_plan(int nx, int ny, int nz, int batch)
-    : nr_(nx * ny * nz)
-    , batch_(batch)
+Hloc_cufft_plan<T>::Hloc_cufft_plan()
 {
-    // fft::Grid stores x contiguously. cuFFT lists the fastest dimension last.
-    int dims[] = {nz, ny, nx};
-    auto type  = std::is_same_v<T, double> ? CUFFT_Z2Z : CUFFT_C2C;
-    check(cufftPlanMany(&plan_, 3, dims, dims, 1, nr_, dims, 1, nr_, type, batch_));
+    check(cufftCreate(&plan_));
 }
 
 template <typename T>
 Hloc_cufft_plan<T>::~Hloc_cufft_plan()
 {
     cufftDestroy(plan_);
+}
+
+template <typename T>
+std::size_t
+Hloc_cufft_plan<T>::make_plan(int nx, int ny, int nz, int batch)
+{
+    nr_    = nx * ny * nz;
+    batch_ = batch;
+    // fft::Grid stores x contiguously. cuFFT lists the fastest dimension last.
+    int dims[] = {nz, ny, nx};
+    auto type  = std::is_same_v<T, double> ? CUFFT_Z2Z : CUFFT_C2C;
+    std::size_t bytes{0};
+    check(cufftSetAutoAllocation(plan_, 0));
+    check(cufftMakePlanMany(plan_, 3, dims, dims, 1, nr_, dims, 1, nr_, type, batch_, &bytes));
+    return bytes;
+}
+
+template <typename T>
+void
+Hloc_cufft_plan<T>::set_work_area(void* workspace)
+{
+    check(cufftSetWorkArea(plan_, workspace));
 }
 
 template <typename T>

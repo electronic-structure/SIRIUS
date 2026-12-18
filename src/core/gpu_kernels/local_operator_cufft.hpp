@@ -10,6 +10,7 @@
 
 #include <array>
 #include <complex>
+#include <cstddef>
 #include <cufft.h>
 
 namespace sirius {
@@ -20,15 +21,22 @@ class Hloc_cufft_plan
 {
   private:
     cufftHandle plan_;
-    int nr_;
-    int batch_;
+    int nr_{0};
+    int batch_{0};
 
   public:
-    Hloc_cufft_plan(int nx, int ny, int nz, int batch);
+    Hloc_cufft_plan();
     ~Hloc_cufft_plan();
     Hloc_cufft_plan(Hloc_cufft_plan const&) = delete;
     Hloc_cufft_plan&
     operator=(Hloc_cufft_plan const&) = delete;
+
+    /// Configure this handle once and return its workspace requirement in bytes.
+    std::size_t
+    make_plan(int nx, int ny, int nz, int batch);
+
+    void
+    set_work_area(void* workspace);
 
     /// The second input is null for a single spin channel. All data are on the GPU.
     void

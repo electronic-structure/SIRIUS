@@ -16,8 +16,8 @@ endforeach()
 add_test(NAME "test_eigen" COMMAND "test_eigen")
 
 if(SIRIUS_USE_CUDA)
-  # Exercise single transforms, an exact batch, and multiple batches with a tail.
-  foreach(nbands IN ITEMS 15 16 35)
+  # Exercise short batches, an exact batch, and tails of 1, 3 and 15 bands.
+  foreach(nbands IN ITEMS 1 15 16 17 35 47)
     add_test(NAME test_hloc_cuda_${nbands}
              COMMAND test_hloc --use_gpu=1 --reduce_gvec=0 --num_bands=${nbands} --repeat=1)
     set_tests_properties(test_hloc_cuda_${nbands} PROPERTIES LABELS gpu_serial)

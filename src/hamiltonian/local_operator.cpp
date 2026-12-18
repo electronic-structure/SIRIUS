@@ -319,16 +319,37 @@ mul_by_veff(fft::spfft_transform_type<T>& spfftk__, T const* in__,
 
 #ifdef SIRIUS_CUDA
 template <typename T>
+Local_operator<T>::Cufft_cache::Cufft_cache(int nx, int ny, int nz)
+{
+    size_t bytes{0};
+    for (int batch = 1; batch <= cufft_batch_size; batch++) {
+        bytes = std::max(bytes, plans[batch - 1].make_plan(nx, ny, nz, batch));
+    }
+    if (bytes) {
+        workspace = mdarray<char, 1>({bytes}, get_memory_pool(memory_t::device));
+        for (auto& plan : plans) {
+            plan.set_work_area(workspace.at(memory_t::device));
+        }
+    }
+}
+
+template <typename T>
 void
 Local_operator<T>::apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_functions_fft<T>, 2> const& phi__,
                                  std::array<wf::Wave_functions_fft<T>, 2>& hphi__)
 {
     PROFILE("sirius::Local_operator::apply_h|cuFFT");
 
-    int first   = spins__.begin().get();
-    int nb      = phi__[first].num_wf_local();
+    int first = spins__.begin().get();
+    int nb    = phi__[first].num_wf_local();
+    if (nb == 0) {
+        return;
+    }
+    if (!cufft_cache_) {
+        cufft_cache_ = std::make_unique<Cufft_cache>(fft_coarse_.dim_x(), fft_coarse_.dim_y(), fft_coarse_.dim_z());
+    }
     int nr      = fft_coarse_.local_slice_size();
-    int columns = (nb >= cufft_batch_size ? cufft_batch_size : 1) * spins__.size();
+    int columns = std::min(nb, cufft_batch_size) * spins__.size();
     if (cufft_buffer_.size() < static_cast<size_t>(nr) * columns) {
         cufft_buffer_ = mdarray<std::complex<T>, 2>({nr, columns}, get_memory_pool(memory_t::device));
     }
@@ -341,22 +362,18 @@ Local_operator<T>::apply_h_cufft(wf::spin_range spins__, std::array<wf::Wave_fun
         }
     }
 
-    // The views already start at the requested band. Reuse the single-band plan for every tail.
+    // The views already start at the requested band.
     for (int i = 0; i < nb;) {
-        int batch  = nb - i >= cufft_batch_size ? cufft_batch_size : 1;
-        auto& plan = batch == 1 ? cufft_single_ : cufft_batch_;
-        if (!plan) {
-            plan = std::make_unique<Hloc_cufft_plan<T>>(fft_coarse_.dim_x(), fft_coarse_.dim_y(), fft_coarse_.dim_z(),
-                                                        batch);
-        }
+        int batch        = std::min(nb - i, cufft_batch_size);
+        auto const& plan = cufft_cache_->plans[batch - 1];
         std::array<std::complex<T> const*, 2> in{};
         std::array<std::complex<T>*, 2> out{};
         for (int s = 0; s < spins__.size(); s++) {
             in[s]  = phi__[first + s].at(memory_t::device, 0, wf::band_index(i));
             out[s] = hphi__[first + s].at(memory_t::device, 0, wf::band_index(i));
         }
-        plan->apply(cufft_index_.size(), cufft_index_.at(memory_t::device), pw_ekin_.at(memory_t::device), v,
-                    phi__[first].ld(), in, hphi__[first].ld(), out, cufft_buffer_.at(memory_t::device));
+        plan.apply(cufft_index_.size(), cufft_index_.at(memory_t::device), pw_ekin_.at(memory_t::device), v,
+                   phi__[first].ld(), in, hphi__[first].ld(), out, cufft_buffer_.at(memory_t::device));
         i += batch;
     }
 }
