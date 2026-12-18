@@ -59,6 +59,30 @@ Density::initial_kinetic_density()
             }
         }
     }
+    if (ctx_.full_potential()) {
+        SHT sht(device_t::CPU, ctx_.lmax_rho());
+        for (auto it : unit_cell_.spl_num_atoms()) {
+            auto t = transform(sht, rho().mt()[it.i]);
+            if (ctx_.num_spins() == 1) {
+                for (size_t i = 0; i < t.size(); ++i) {
+                    t[i] = guess(t[i]);
+                }
+            } else {
+                auto m = transform(sht, mag(0).mt()[it.i]);
+                for (size_t i = 0; i < t.size(); ++i) {
+                    double up = guess(0.5 * (t[i] + m[i]));
+                    double dn = guess(0.5 * (t[i] - m[i]));
+                    t[i]      = up + dn;
+                    m[i]      = up - dn;
+                }
+                transform(sht, m, tau.vector(0).mt()[it.i]);
+            }
+            transform(sht, t, tau.scalar().mt()[it.i]);
+        }
+        for (int j = 0; j < ctx_.num_spins(); ++j) {
+            tau.component(j).mt().sync(unit_cell_.spl_num_atoms());
+        }
+    }
     tau.fft_transform(-1);
 }
 
