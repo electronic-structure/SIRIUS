@@ -19,6 +19,8 @@ struct lapw_xc_field_adjoint_t
     std::vector<Smooth_periodic_function<double>> tau;
     /// Raw radial-sample covectors {rho, tau}, in atom order and per input field component.
     std::vector<std::array<std::vector<Flm>, 2>> local;
+    /// Raw derivatives with respect to spin-summed core rho/tau radial values.
+    std::vector<std::array<std::vector<double>, 2>> core;
 };
 
 /// Contractions with total charge, magnetization and spin-resolved kinetic density.
