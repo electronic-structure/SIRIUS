@@ -17,6 +17,7 @@
 #include "unit_cell/unit_cell.hpp"
 #include "core/la/eigensolver.hpp"
 #include "radial/enu_search.hpp"
+#include "lapw/occupied_core.hpp"
 
 namespace sirius {
 
@@ -30,6 +31,7 @@ struct lapw_radial_basis_t
     /// Spherical part of the effective potential.
     /** Used by the LAPW radial solver. Actual value is stored, not the Y00 component. */
     std::vector<double> spherical_potential_;
+    std::unique_ptr<lapw_point_core_t> point_core_;
 
     /// List of radial functions for the LAPW basis.
     /** This array stores all the radial functions (AW and LO) and their derivatives. Radial derivatives of functions
@@ -262,7 +264,8 @@ class LAPW_radial_basis
     sync_radial_integrals(int ic__, int rank__);
 
   public:
-    LAPW_radial_basis(Unit_cell const& unit_cell__, relativity_t rel__, std::vector<std::vector<double>> vs__);
+    LAPW_radial_basis(Unit_cell const& unit_cell__, relativity_t rel__, std::vector<std::vector<double>> vs__,
+                      std::vector<std::array<std::vector<double>, 2>> const& core_xc__ = {});
 
     lapw_radial_basis_t const&
     radial_basis(typename atom_index_t::global ia__) const;
@@ -283,7 +286,8 @@ LAPW_radial_basis::sync_radial_functions(int ic__, int rank__)
 }
 
 inline LAPW_radial_basis::LAPW_radial_basis(Unit_cell const& unit_cell__, relativity_t rel__,
-                                            std::vector<std::vector<double>> vs__)
+                                            std::vector<std::vector<double>> vs__,
+                                            std::vector<std::array<std::vector<double>, 2>> const& core_xc__)
     : unit_cell_{unit_cell__}
 {
     for (int ic = 0; ic < unit_cell__.num_atom_symmetry_classes(); ic++) {
@@ -295,6 +299,25 @@ inline LAPW_radial_basis::LAPW_radial_basis(Unit_cell const& unit_cell__, relati
                                                                       block_id(unit_cell__.comm().rank()));
 
     int ierr{0};
+    if (!core_xc__.empty()) {
+        unit_cell__.comm().collective_call([&] {
+            for (auto it : spl_num_symcls) {
+                auto const& cls = unit_cell__.atom_symmetry_class(it.i);
+                std::array<std::vector<double>, 2> xc;
+                for (int f = 0; f < 2; ++f) {
+                    xc[f].resize(cls.atom_type().num_mt_points());
+                    for (int j = 0; j < cls.num_atoms(); ++j) {
+                        auto const& d = core_xc__.at(cls.atom_id(j))[f];
+                        for (size_t ir = 0; ir < xc[f].size(); ++ir) {
+                            xc[f][ir] += d.at(ir) / cls.num_atoms();
+                        }
+                    }
+                }
+                radial_basis_of_symmetry_class[it.i].point_core_ =
+                        std::make_unique<lapw_point_core_t>(cls.atom_type(), vs__[it.i], std::move(xc));
+            }
+        });
+    }
     for (auto it : spl_num_symcls) {
         radial_basis_of_symmetry_class[it.i].find_enu();
         ierr += radial_basis_of_symmetry_class[it.i].generate_radial_functions();
