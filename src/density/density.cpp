@@ -1257,10 +1257,6 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
                 kinetic_density_->vector(0).rg().f_pw_local(ig) = up - dn;
             }
         }
-        if (symmetrize__) {
-            symmetrize_field4d(*kinetic_density_);
-        }
-        kinetic_density_->fft_transform(1);
     }
 
     if (ctx_.full_potential()) {
@@ -1280,6 +1276,13 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
                 kinetic_density_->component(iv).mt().sync(ctx_.unit_cell().spl_num_atoms());
             }
         }
+    }
+    if (kinetic_density_) {
+        // The symmetry operation can read muffin-tin fields owned by other ranks.
+        if (symmetrize__) {
+            symmetrize_field4d(*kinetic_density_);
+        }
+        kinetic_density_->fft_transform(1);
     }
     if (symmetrize__) {
         symmetrize_field4d(*this);
