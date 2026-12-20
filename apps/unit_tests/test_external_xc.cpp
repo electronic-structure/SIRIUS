@@ -121,8 +121,14 @@ test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
         for (auto it : ks.spl_num_kpoints()) {
             auto kp = ks.get<double>(it.i);
             wf::Wave_functions<double> hp(kp->gkvec_sptr(), wf::num_mag_dims(3), wf::num_bands(1), memory_t::host);
+            auto psi_mem =
+                    kp->spinor_wave_functions().memory_guard(ctx.processing_unit_memory_t(), wf::copy_to::device);
+            auto hp_mem = hp.memory_guard(ctx.processing_unit_memory_t());
             h0(*kp).apply_h_s<std::complex<double>>(wf::spin_range(0, 2), wf::band_range(0, 1),
                                                     kp->spinor_wave_functions(), &hp, nullptr);
+            if (ctx.processing_unit() == device_t::GPU) {
+                hp.copy_to(memory_t::host);
+            }
             for (int ig = 0; ig < kp->gkvec().count(); ig++) {
                 auto g  = kp->gkvec().gvec(gvec_index_t::local(ig));
                 auto dn = hp.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0));
@@ -818,6 +824,7 @@ main(int argc, char** argv)
     int use_gpu = acc::num_devices() > 0;
     mpi::Communicator::world().allreduce<int, mpi::op_t::min>(&use_gpu, 1);
     if (use_gpu) {
+        failures += test_external_xc(false, 3, true, false, nullptr, false, device_t::GPU);
         for (int mag : {0, 1}) {
             Orbital_result cpu_result, gpu_result;
             failures += test_external_xc(!mag, mag, true, false, nullptr, false, device_t::CPU, &cpu_result);

@@ -125,6 +125,11 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
                                                  wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
             };
             auto up = spin(0), dn = spin(1);
+            for (auto psi : {&up, &dn}) {
+                if (psi->on_device()) {
+                    psi->copy_to(memory_t::host);
+                }
+            }
             std::array<double*, 4> t;
             for (int j = 0; j < 4; j++) {
                 t[j] = nr ? coarse[j].data_rg() : nullptr;
