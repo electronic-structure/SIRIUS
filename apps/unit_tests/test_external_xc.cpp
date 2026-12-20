@@ -504,18 +504,35 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
             return free_energy(ctx, mesh, gs.density(), gs.potential());
         };
         check("full and irreducible point XC energies", std::abs(mesh_energy(false) - mesh_energy(true)), 2e-9);
-        auto q = std::make_shared<xc_point_set_t>(*ctx.cb().external_xc_points_);
-        if (!q->descriptor_weights.empty()) {
-            q->descriptor_weights.front() *= 2;
-        }
+        auto q                       = std::make_shared<xc_point_set_t>(*ctx.cb().external_xc_points_);
         ctx.cb().external_xc_points_ = q;
-        try {
-            evaluate(0);
-            return failures + 1;
-        } catch (std::exception const& error) {
-            return failures +
-                   (std::string(error.what()).find("closed under the crystal symmetry") == std::string::npos);
+        double before                = evaluate(0);
+        // Only the owning rank changes rows. Empty ranks must join the rebuild too.
+        if (!q->coordinates.empty()) {
+            std::swap(q->coordinates[0], q->coordinates[4]);
+            std::swap(fractions[0], fractions[4]);
         }
+        check("reordered point XC energy", std::abs(evaluate(0) - before), 2e-10);
+        auto rejects = [](auto evaluate_invalid) {
+            try {
+                evaluate_invalid();
+            } catch (std::exception const& error) {
+                return std::string(error.what()).find("closed under the crystal symmetry") != std::string::npos;
+            }
+            return false;
+        };
+        if (!q->energy_weights.empty()) {
+            q->energy_weights.front() *= 2;
+        }
+        failures += !rejects([&] { potential.external_xc_geometry(density); });
+        auto replacement = std::make_shared<xc_point_set_t>(*q);
+        if (!replacement->descriptor_weights.empty()) {
+            replacement->energy_weights.front() *= 0.5;
+            replacement->descriptor_weights.front() *= 2;
+        }
+        ctx.cb().external_xc_points_ = replacement;
+        failures += !rejects([&] { evaluate(0); });
+        return failures;
     }
     if (points) {
         evaluate(0);

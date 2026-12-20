@@ -11,7 +11,6 @@
 #include "symmetry/xc_point_symmetry.hpp"
 #include <limits>
 #include <numeric>
-#include <optional>
 
 namespace sirius {
 
@@ -372,6 +371,23 @@ evaluate(Simulation_context const& ctx, xc_callback_input_t const& in, xc_callba
 
 } // namespace
 
+std::shared_ptr<XC_point_symmetry const>
+Potential::xc_point_symmetry() const
+{
+    auto const& points = ctx_.cb().external_xc_points_;
+    if (!points || !ctx_.use_symmetry()) {
+        return nullptr;
+    }
+    // A changed block on one rank can change permutations on every rank.
+    // Construction is collective, including on ranks without local points.
+    int rebuild = !xc_point_symmetry_ || !xc_point_symmetry_->matches(*points);
+    ctx_.comm().allreduce<int, mpi::op_t::max>(&rebuild, 1);
+    if (rebuild) {
+        xc_point_symmetry_ = std::make_shared<XC_point_symmetry>(ctx_, *points);
+    }
+    return xc_point_symmetry_;
+}
+
 /// Evaluate the external functional and its variational orbital contribution.
 /** FFT derivatives give v_sigma=dE/drho_sigma-div(dE/dgrad rho_sigma) and
  *  v_tau,sigma=dE/dtau_sigma after division by the grid weight. For arbitrary
@@ -410,9 +426,8 @@ Potential::xc_external(Density const& density__)
     auto fields = orbital_fields(ctx_, density__);
     // Apply symmetry to the reconstructed fields and its transpose before the basis-specific adjoint.
     auto evaluate_fields = [&](xc_point_fields_t& input) {
-        std::optional<XC_point_symmetry> symmetry;
-        if (points && ctx_.use_symmetry()) {
-            symmetry.emplace(ctx_, *points);
+        auto symmetry = xc_point_symmetry();
+        if (symmetry) {
             input = symmetry->apply(input);
         }
         xc_callback_input_t in{nr,
@@ -579,10 +594,9 @@ Potential::external_xc_geometry(Density const& density__) const
         add_core_fields(ctx_, points, rho, grad, tau);
     }
     xc_point_derivatives_t d(q);
-    std::optional<XC_point_symmetry> symmetry;
+    auto symmetry = xc_point_symmetry();
     xc_point_fields_t raw(0, ns);
-    if (ctx_.use_symmetry()) {
-        symmetry.emplace(ctx_, q);
+    if (symmetry) {
         raw   = std::move(input);
         input = symmetry->apply(raw);
     }
