@@ -86,7 +86,9 @@ K_point_set::create_k_mesh(r3::vector<int> k_grid__, r3::vector<int> k_shift__, 
     mdarray<double, 2> kp;
     std::vector<double> wk;
     if (use_symmetry__) {
-        auto result = get_irreducible_reciprocal_mesh(ctx_.unit_cell().symmetry(), k_grid__, k_shift__);
+        // Time reversal flips the magnetization. Only use the actual magnetic group for spinor point XC.
+        auto result = get_irreducible_reciprocal_mesh(ctx_.unit_cell().symmetry(), k_grid__, k_shift__,
+                                                      !ctx_.cb().external_xc_spinor_);
         nk          = std::get<0>(result);
         wk          = std::get<1>(result);
         auto tmp    = std::get<2>(result);

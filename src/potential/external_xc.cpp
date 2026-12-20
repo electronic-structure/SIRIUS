@@ -130,8 +130,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
     int invalid_spinor =
             spinor != ctx__.cb().external_xc_spinor_ ||
             (spinor && (ctx__.full_potential() || !ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() ||
-                        ctx__.unit_cell().num_paw_atoms() || ctx__.use_symmetry() ||
-                        ctx__.processing_unit() != device_t::CPU || ctx__.cfg().iterative_solver().type() == "exact"));
+                        ctx__.unit_cell().num_paw_atoms() || ctx__.processing_unit() != device_t::CPU ||
+                        ctx__.cfg().iterative_solver().type() == "exact"));
     int failed = unsupported_gpu || unsupported_lapw || (ctx__.so_correction() && !spinor) || ctx__.veff_callback() ||
                  ctx__.cfg().parameters().precision_wf() != "fp64" || ctx__.cfg().parameters().veff_pw_cutoff() > 0 ||
                  !ctx__.xc_functionals().empty();
@@ -161,7 +161,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
     ctx__.comm().allreduce<int, mpi::op_t::max>(errors, 3);
     if (errors[0]) {
         RTE_THROW("spinor XC requires explicit four-component point registration, noncollinear norm-conserving "
-                  "CPU orbitals, iterative diagonalization and symmetry disabled");
+                  "CPU orbitals, iterative diagonalization and fixed geometry");
     }
     if (errors[1]) {
         if (ctx__.full_potential()) {

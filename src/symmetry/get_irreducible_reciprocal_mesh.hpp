@@ -19,7 +19,8 @@
 namespace sirius {
 
 inline std::tuple<int, std::vector<double>, std::vector<std::array<double, 3>>>
-get_irreducible_reciprocal_mesh(Crystal_symmetry const& sym__, r3::vector<int> k_mesh__, r3::vector<int> is_shift__)
+get_irreducible_reciprocal_mesh(Crystal_symmetry const& sym__, r3::vector<int> k_mesh__, r3::vector<int> is_shift__,
+                                bool time_reversal__ = true)
 {
     using M = std::array<std::array<int, 3>, 3>;
     std::map<M, int> sym_map;
@@ -44,9 +45,9 @@ get_irreducible_reciprocal_mesh(Crystal_symmetry const& sym__, r3::vector<int> k
     std::vector<int> ikmap(nktot, 0);
 
     double q[] = {0, 0, 0};
-    int nk = spg_get_stabilized_reciprocal_mesh((int (*)[3]) & ikgrid(0, 0), &ikmap[0], &k_mesh__[0], &is_shift__[0], 1,
-                                                static_cast<int>(sym_list.size()), (int (*)[3][3]) & sym_list[0], 1,
-                                                (double (*)[3])(&q[0]));
+    int nk = spg_get_stabilized_reciprocal_mesh((int (*)[3]) & ikgrid(0, 0), &ikmap[0], &k_mesh__[0], &is_shift__[0],
+                                                time_reversal__, static_cast<int>(sym_list.size()),
+                                                (int (*)[3][3]) & sym_list[0], 1, (double (*)[3])(&q[0]));
 
     std::map<int, int> ikcount;
     for (int ik = 0; ik < nktot; ik++) {
