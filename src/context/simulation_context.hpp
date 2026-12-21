@@ -72,6 +72,7 @@ struct callback_functions_t
 {
     /// External XC evaluator and optional fixed point quadrature.
     xc_callback_t external_xc_{nullptr};
+    bool external_xc_spinor_{false};
     std::shared_ptr<xc_point_set_t const> external_xc_points_;
     xc_callback_t external_xc_geometry_{nullptr};
     xc_quadrature_pullback_t external_xc_pullback_{nullptr};
