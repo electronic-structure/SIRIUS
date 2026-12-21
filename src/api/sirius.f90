@@ -7115,7 +7115,7 @@ call sirius_set_xc_callback_aux(handler_ptr,fptr,user_data,error_code_ptr)
 end subroutine sirius_set_xc_callback
 
 !
-!> @brief Collectively register a reconstructed-field XC evaluator and copy its fixed point quadrature before initializing the context, after defining all atoms and lattice vectors. These are real-space integration points, not k points. SIRIUS reconstructs the fields from its orbitals. The caller evaluates XC in the same process and returns the energy and primitive-field derivatives. SIRIUS maps these derivatives back to the PW Hamiltonian. Each complete atom block is owned once across the context communicator. Empty local arrays are permitted. The callback has the C signature void callback(void* user_data, int nr, int ns, int nb, int fcomm, const double* coordinates, const double* energy_weights, const double* descriptor_weights, const int* block_sizes, const double* block_centres, const double* rho, const double* gradient, const double* tau, double* energy, double* drho, double* dgradient, double* dtau, int* status). Coordinates and block centres have Fortran shapes (3,nr) and (3,nb) in bohr. Fields have shapes (nr,ns), (nr,3,ns), (nr,ns) in atomic units. ns=1 denotes total fields and ns=2 up/down fields. Weights do not scale the physical fields. Return the same globally summed energy on every rank and raw derivatives of the complete discrete energy, including nonlocal descriptor contributions and weights. Do not divide by quadrature weights or apply the sampling/gradient adjoint in the callback. Output arrays and status are initially zero. On failure set status nonzero after completing callback collectives. Never unwind across the C ABI. The caller retains user_data until the context is destroyed. Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft calculations without SOC. GPU execution supports fixed-geometry norm-conserving calculations with iterative diagonalization and the same host callback arrays. Symmetry reduction retains the complete point set, which must be closed under crystal symmetry, including both weight arrays. PAW point symmetry requires charge augmentation. PAW requires setup-consistent AE core tau. Ultrasoft requires the independent kinetic augmentation tables. For nonlinear core correction, supply the matching spin-summed pseudo-core kinetic density as ps_core_tau or core_kinetic_density in the pseudopotential JSON. SIRIUS adds both frozen-core fields before evaluation. Forces and stress require the additional point geometry callbacks.
+!> @brief Collectively register a reconstructed-field XC evaluator and copy its fixed point quadrature before initializing the context, after defining all atoms and lattice vectors. These are real-space integration points, not k points. SIRIUS reconstructs the fields from its orbitals. The caller evaluates XC in the same process and returns the energy and primitive-field derivatives. SIRIUS maps these derivatives back to the PW Hamiltonian. Each complete atom block is owned once across the context communicator. Empty local arrays are permitted. The callback has the C signature void callback(void* user_data, int nr, int ns, int nb, int fcomm, const double* coordinates, const double* energy_weights, const double* descriptor_weights, const int* block_sizes, const double* block_centres, const double* rho, const double* gradient, const double* tau, double* energy, double* drho, double* dgradient, double* dtau, int* status). Coordinates and block centres have Fortran shapes (3,nr) and (3,nb) in bohr. Fields have shapes (nr,ns), (nr,3,ns), (nr,ns) in atomic units. ns=1 denotes total fields and ns=2 up/down fields. Weights do not scale the physical fields. Return the same globally summed energy on every rank and raw derivatives of the complete discrete energy, including nonlocal descriptor contributions and weights. Do not divide by quadrature weights or apply the sampling/gradient adjoint in the callback. Output arrays and status are initially zero. On failure set status nonzero after completing callback collectives. Never unwind across the C ABI. The caller retains user_data until the context is destroyed. Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft calculations without SOC. Use sirius_set_xc_spinor_mode for noncollinear norm-conserving CPU calculations with or without SOC. GPU execution supports fixed-geometry norm-conserving calculations with iterative diagonalization and the same host callback arrays. Symmetry reduction retains the complete point set, which must be closed under crystal symmetry, including both weight arrays. PAW point symmetry requires charge augmentation. PAW requires setup-consistent AE core tau. Ultrasoft requires the independent kinetic augmentation tables. For nonlinear core correction, supply the matching spin-summed pseudo-core kinetic density as ps_core_tau or core_kinetic_density in the pseudopotential JSON. SIRIUS adds both frozen-core fields before evaluation. Forces and stress require the additional point geometry callbacks.
 !> @param [in] handler Simulation context handler.
 !> @param [in] fptr C-interoperable point callback. Null disables external XC.
 !> @param [in] user_data Opaque callback state, which may be null.
@@ -7196,6 +7196,51 @@ call sirius_set_xc_point_callback_aux(handler_ptr,fptr,user_data,num_points_ptr,
 &num_blocks_ptr,coordinates_ptr,energy_weights_ptr,descriptor_weights_ptr,block_sizes_ptr,&
 &block_centres_ptr,error_code_ptr)
 end subroutine sirius_set_xc_point_callback
+
+!
+!> @brief Select four-component external point XC for noncollinear plane waves.
+!> @details
+!> Call collectively after setting the point callback and before initialization.
+!> With ns=4 the density, gradient and kinetic density and their derivatives
+!> use the component order total, z, x, y. No local spin rotation is applied.
+!> Registering another XC callback resets this mode. Requires norm-conserving
+!> pseudopotentials, CPU iterative diagonalization, fixed geometry and no symmetry.
+!> @param [in] handler Simulation context handler.
+!> @param [in] enabled Enable four-component point XC.
+!> @param [out] error_code Error code.
+subroutine sirius_set_xc_spinor_mode(handler,enabled,error_code)
+implicit none
+!
+type(sirius_context_handler), target, intent(in) :: handler
+logical, target, intent(in) :: enabled
+integer, optional, target, intent(out) :: error_code
+!
+type(C_PTR) :: handler_ptr
+type(C_PTR) :: enabled_ptr
+logical(C_BOOL), target :: enabled_c_type
+type(C_PTR) :: error_code_ptr
+!
+interface
+subroutine sirius_set_xc_spinor_mode_aux(handler,enabled,error_code)&
+&bind(C, name="sirius_set_xc_spinor_mode")
+use, intrinsic :: ISO_C_BINDING
+type(C_PTR), value :: handler
+type(C_PTR), value :: enabled
+type(C_PTR), value :: error_code
+end subroutine
+end interface
+!
+handler_ptr = C_NULL_PTR
+handler_ptr = C_LOC(handler%handler_ptr_)
+enabled_ptr = C_NULL_PTR
+enabled_c_type = enabled
+enabled_ptr = C_LOC(enabled_c_type)
+error_code_ptr = C_NULL_PTR
+if (present(error_code)) then
+error_code_ptr = C_LOC(error_code)
+endif
+call sirius_set_xc_spinor_mode_aux(handler_ptr,enabled_ptr,error_code_ptr)
+end subroutine sirius_set_xc_spinor_mode
 
 !
 !> @brief Replace the copied quadrature of an initialized external point XC context without changing its field or geometry callbacks or their user data. Call collectively between SCF calculations, after setting the new lattice and atom positions and before updating the ground state. This call does not update the density, potential or orbitals. Local point and block counts may change, including redistribution to previously empty ranks. The array conventions are those of sirius_set_xc_point_callback. An invalid replacement leaves the previous quadrature and callbacks unchanged.
