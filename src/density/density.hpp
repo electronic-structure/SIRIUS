@@ -248,7 +248,8 @@ class Density : public Field4D
         PAW density of atoms. */
     std::unique_ptr<mixer::Mixer<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
                                  Periodic_function<double>, density_matrix_t, PAW_density<double>, Hubbard_matrix,
-                                 Periodic_function<double>, Periodic_function<double>>>
+                                 Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
+                                 Periodic_function<double>>>
             mixer_;
 
     /// Core charge density.
@@ -408,7 +409,7 @@ class Density : public Field4D
 
     /// Generate unsymmetrized smooth valence kinetic-energy densities from occupied orbitals.
     /** Returns one total component for a nonmagnetic calculation, or separate
-     *  up/down components for a collinear calculation, on the fine density grid
+     *  up/down components for a collinear calculation, or total/z/x/y for spinors, on the fine density grid
      *  in both real and reciprocal space. PAW augmentation, muffin-tin terms,
      *  and core contributions are not included. Currently requires CPU orbitals
      *  and FFTs. This does not enable a tau-dependent functional in the SCF loop.
