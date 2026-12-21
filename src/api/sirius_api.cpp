@@ -7296,6 +7296,7 @@ sirius_set_xc_callback(void* const* handler__, void (*fptr__)(), void* user_data
                 if (ctx.initialized()) {
                     RTE_THROW("register external XC before initializing the context");
                 }
+                ctx.cb().external_xc_spinor_ = false;
                 if (!fptr__) {
                     ctx.cb().external_xc_ = nullptr;
                     ctx.cb().external_xc_points_.reset();
@@ -7364,7 +7365,9 @@ sirius_set_xc_point_callback:
     after completing callback collectives. Never unwind across the C ABI.
     The caller retains user_data until the context is destroyed.
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
-    calculations without SOC. GPU execution supports fixed-geometry
+    calculations without SOC. Use sirius_set_xc_spinor_mode for noncollinear
+    norm-conserving CPU calculations with or without SOC.
+    GPU execution supports fixed-geometry
     calculations with iterative diagonalization and the same host callback arrays.
     Symmetry reduction retains the complete point set,
     which must be closed under crystal symmetry, including both weight arrays.
@@ -7441,7 +7444,8 @@ sirius_set_xc_point_callback(void* const* handler__, void (*fptr__)(), void* use
                     RTE_THROW("register external point XC before initializing the context");
                 }
                 if (!fptr__) {
-                    ctx.cb().external_xc_ = nullptr;
+                    ctx.cb().external_xc_spinor_ = false;
+                    ctx.cb().external_xc_        = nullptr;
                     ctx.cb().external_xc_points_.reset();
                     ctx.cb().external_xc_geometry_ = nullptr;
                     ctx.cb().external_xc_pullback_ = nullptr;
@@ -7454,6 +7458,7 @@ sirius_set_xc_point_callback(void* const* handler__, void (*fptr__)(), void* use
                                             double*, double*, double*, double*, int*);
                 auto callback    = reinterpret_cast<callback_t>(fptr__);
                 ctx.cb().external_xc_points_   = points;
+                ctx.cb().external_xc_spinor_   = false;
                 ctx.cb().external_xc_geometry_ = nullptr;
                 ctx.cb().external_xc_pullback_ = nullptr;
                 ctx.cb().external_xc_          = [callback, user_data__](auto const& c, auto const& in, auto& out) {
@@ -7475,6 +7480,53 @@ sirius_set_xc_point_callback(void* const* handler__, void (*fptr__)(), void* use
             },
             error_code__);
 }
+/*
+@api begin
+sirius_set_xc_spinor_mode:
+  doc: Select four-component external point XC for noncollinear plane waves.
+  full_doc: |-
+    Call collectively after setting the point callback and before initialization.
+    With ns=4 the density, gradient and kinetic density and their derivatives
+    use the component order total, z, x, y. No local spin rotation is applied.
+    Registering another XC callback resets this mode. Requires norm-conserving
+    pseudopotentials, CPU iterative diagonalization, fixed geometry and no symmetry.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    enabled:
+      type: bool
+      attr: in, required
+      doc: Enable four-component point XC.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+@api end
+*/
+void
+sirius_set_xc_spinor_mode(void* const* handler__, bool const* enabled__, int* error_code__)
+{
+    call_sirius(
+            [&]() {
+                auto& ctx   = get_sim_ctx(handler__);
+                int enabled = enabled__ && *enabled__;
+                int invalid = ctx.initialized() || !enabled__ ||
+                              (enabled && (ctx.num_mag_dims() != 3 || !ctx.cb().external_xc_points_));
+                int minimum = enabled, maximum = enabled;
+                ctx.comm().allreduce<int, mpi::op_t::min>(&minimum, 1);
+                ctx.comm().allreduce<int, mpi::op_t::max>(&maximum, 1);
+                ctx.comm().allreduce<int, mpi::op_t::max>(&invalid, 1);
+                if (invalid || minimum != maximum) {
+                    RTE_THROW("select a common spinor mode after registering noncollinear point XC and before "
+                              "initialization");
+                }
+                ctx.cb().external_xc_spinor_ = enabled;
+            },
+            error_code__);
+}
+
 /*
 @api begin
 sirius_update_xc_point_set:

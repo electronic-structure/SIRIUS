@@ -3740,7 +3740,9 @@ sirius_set_xc_point_callback:
     after completing callback collectives. Never unwind across the C ABI.
     The caller retains user_data until the context is destroyed.
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
-    calculations without SOC. GPU execution supports fixed-geometry
+    calculations without SOC. Use sirius_set_xc_spinor_mode for noncollinear
+    norm-conserving CPU calculations with or without SOC.
+    GPU execution supports fixed-geometry
     calculations with iterative diagonalization and the same host callback arrays.
     Symmetry reduction retains the complete point set,
     which must be closed under crystal symmetry, including both weight arrays.
@@ -3802,6 +3804,32 @@ sirius_set_xc_point_callback(void* const* handler__, void (*fptr__)(), void* use
                              int const* num_blocks__, double const* coordinates__, double const* energy_weights__,
                              double const* descriptor_weights__, int const* block_sizes__,
                              double const* block_centres__, int* error_code__);
+
+/*
+sirius_set_xc_spinor_mode:
+  doc: Select four-component external point XC for noncollinear plane waves.
+  full_doc: |-
+    Call collectively after setting the point callback and before initialization.
+    With ns=4 the density, gradient and kinetic density and their derivatives
+    use the component order total, z, x, y. No local spin rotation is applied.
+    Registering another XC callback resets this mode. Requires norm-conserving
+    pseudopotentials, CPU iterative diagonalization, fixed geometry and no symmetry.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    enabled:
+      type: bool
+      attr: in, required
+      doc: Enable four-component point XC.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+*/
+void
+sirius_set_xc_spinor_mode(void* const* handler__, bool const* enabled__, int* error_code__);
 
 /*
 sirius_update_xc_point_set:

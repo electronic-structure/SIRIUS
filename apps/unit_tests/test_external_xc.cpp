@@ -86,6 +86,78 @@ struct Orbital_result
     std::vector<std::complex<double>> hpsi;
 };
 
+// Rotate a spinor with a nonzero relative phase. Subtraction cancels the ionic SOC
+// and isolates the derivative of the point functional, including both transverse fields.
+int
+test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
+{
+    Density density(ctx);
+    Potential potential(ctx);
+    auto phase    = std::polar(1.0, 0.63);
+    auto evaluate = [&](double angle) {
+        for (auto it : ks.spl_num_kpoints()) {
+            auto kp   = ks.get<double>(it.i);
+            auto& psi = kp->spinor_wave_functions();
+            psi.zero(memory_t::host);
+            for (int b = 0; b < ctx.num_bands(); b++) {
+                kp->band_occupancy(b, 0, b == 0 ? 1 : 0);
+            }
+            for (int ig = 0; ig < kp->gkvec().count(); ig++) {
+                auto g = kp->gkvec().gvec(gvec_index_t::local(ig));
+                if (g[0] == 0 && g[1] == 0 && (g[2] == 0 || g[2] == 1)) {
+                    psi.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0)) = std::sqrt(0.5) * std::cos(angle);
+                    psi.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0)) = std::sqrt(0.5) * phase * std::sin(angle);
+                }
+            }
+        }
+        ks.sync_band<double, sync_band_t::occupancy>();
+        density.generate<double>(ks, false, true, true);
+        potential.generate(density, false, true);
+        return potential.energy_exc(density);
+    };
+    auto contraction = [&](double angle) {
+        Hamiltonian0<double> h0(potential);
+        double result{0};
+        for (auto it : ks.spl_num_kpoints()) {
+            auto kp = ks.get<double>(it.i);
+            wf::Wave_functions<double> hp(kp->gkvec_sptr(), wf::num_mag_dims(3), wf::num_bands(1), memory_t::host);
+            h0(*kp).apply_h_s<std::complex<double>>(wf::spin_range(0, 2), wf::band_range(0, 1),
+                                                    kp->spinor_wave_functions(), &hp, nullptr);
+            for (int ig = 0; ig < kp->gkvec().count(); ig++) {
+                auto g  = kp->gkvec().gvec(gvec_index_t::local(ig));
+                auto dn = hp.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0));
+                if (angle == 0) {
+                    result += std::norm(dn);
+                } else if (g[0] == 0 && g[1] == 0 && (g[2] == 0 || g[2] == 1)) {
+                    auto up = hp.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0));
+                    result +=
+                            std::sqrt(2.0) * std::real(-std::sin(angle) * up + std::cos(angle) * std::conj(phase) * dn);
+                }
+            }
+        }
+        ctx.comm().allreduce(&result, 1);
+        return result;
+    };
+    double angle = 0.37, h = 1e-5;
+    double plus = evaluate(angle + h), minus = evaluate(angle - h);
+    evaluate(angle);
+    auto& tau             = density.kinetic_density();
+    double t              = tau.scalar().integrate().total;
+    double transverse     = std::abs(tau.vector(2).integrate().total - t * phase.imag() * std::sin(2 * angle));
+    double d              = contraction(angle);
+    ctx.cb().external_xc_ = [](auto const&, auto const&, auto&) {};
+    evaluate(angle);
+    d -= contraction(angle);
+    evaluate(0);
+    double flip  = contraction(0);
+    double error = std::abs(d - (plus - minus) / (2 * h));
+    if (ctx.comm().rank() == 0) {
+        std::cout << "spinor XC derivative error: " << error << ", transverse tau error: " << transverse
+                  << ", SOC spin-flip norm: " << std::sqrt(flip) << '\n';
+    }
+    return !(error < 1e-9 && std::abs(d) > 1e-9 && flip > 1e-14 && transverse < 1e-12);
+}
+
 int
 test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation, bool symmetry = false,
                  device_t device = device_t::CPU, Orbital_result* sample = nullptr)
@@ -102,7 +174,7 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
         conf["iterative_solver"] = {{"type", "exact"}, {"min_tolerance", 1e-11}};
         conf["mixer"]            = {{"type", "linear"}, {"beta", 0.4}, {"use_hartree", false}};
     }
-    double charge                      = (gamma || symmetry) ? 0 : 0.25;
+    double charge                      = mag == 3 ? 1 : (gamma || symmetry) ? 0 : 0.25;
     conf["parameters"]["extra_charge"] = charge;
     // Cover both FFT replication and a distributed FFT with the same test executable.
     if (!points || !gamma) {
@@ -143,11 +215,27 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     }
     type.ps_total_charge_density(rho);
     type.add_ps_atomic_wf(1, angular_momentum(0), orbital);
-    type.d_mtrx_ion(matrix<double>({0, 0}));
+    if (mag == 3) {
+        type.spin_orbit_coupling(true);
+        for (int i = 0; i < 400; i++) {
+            auto r     = type.radial_grid(i);
+            orbital[i] = r * r * std::exp(-r * r);
+        }
+        type.add_beta_radial_function(angular_momentum(1, -1), orbital);
+        type.add_beta_radial_function(angular_momentum(1, 1), orbital);
+        matrix<double> d({2, 2});
+        d.zero();
+        d(0, 0) = 0.4;
+        d(1, 1) = 0.1;
+        type.d_mtrx_ion(d);
+        ctx.cb().external_xc_spinor_ = true;
+    } else {
+        type.d_mtrx_ion(matrix<double>({0, 0}));
+    }
     ctx.unit_cell().add_atom("He", dot(r3::inverse(lattice), atom));
     std::array<std::array<double, 5>, 2> probe{};
     ctx.cb().external_xc_ = [&](auto const& c, auto const& in, auto& out) {
-        if (in.points && in.num_points) {
+        if (in.points && in.num_points && mag != 3) {
             for (int s = 0; s < in.num_spins; s++) {
                 auto n   = in.num_points;
                 probe[s] = {in.rho[n * s], in.gradient[n * (3 * s)], in.gradient[n * (3 * s + 1)],
@@ -211,6 +299,9 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     K_point_set ks(ctx);
     ks.add_kpoint(gamma ? r3::vector<double>{0, 0, 0} : r3::vector<double>{0.13, -0.17, 0.07}, 1);
     ks.initialize();
+    if (mag == 3) {
+        return test_spinor_xc(ctx, ks);
+    }
     auto coefficient = [&](r3::vector<int> g, double angle, bool derivative) {
         std::complex<double> a{0}, b{0};
         if (g[1] == 0 && g[2] == 0 && (gamma ? std::abs(g[0]) == 2 : g[0] == 2)) {
@@ -734,6 +825,7 @@ main(int argc, char** argv)
     failures += call_test("external XC, point Gamma", cpu, true, 0, true, false, false);
     failures += call_test("external XC, symmetry-closed PW points", cpu, false, 0, true, false, true);
     failures += call_test("external XC, point collinear with NLCC", cpu, false, 1, true, true, false);
+    failures += call_test("external XC, spinor points with SOC", cpu, false, 3, true, false, false);
     int use_gpu = acc::num_devices() > 0;
     mpi::Communicator::world().allreduce<int, mpi::op_t::min>(&use_gpu, 1);
     failures += call_test("PAW external XC forces", test_augmented_geometry, true, false, false, use_gpu != 0);
