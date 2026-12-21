@@ -235,11 +235,10 @@ Density::Density(Simulation_context& ctx__, bool kinetic_density__)
         validate_external_xc_context(ctx_);
     }
     if (kinetic_density__ || ctx_.meta_gga() || external_xc_registered_) {
-        if ((!external_xc_registered_ && ctx_.processing_unit() != device_t::CPU) || ctx_.num_mag_dims() == 3 ||
-            ctx_.so_correction() ||
-            ((ctx_.full_potential() || unit_cell_.num_paw_atoms()) && !external_xc_registered_)) {
-            RTE_THROW("kinetic density requires scalar or collinear orbitals; PAW, FP-LAPW and GPU execution "
-                      "require external XC");
+        if (!external_xc_registered_ &&
+            (ctx_.full_potential() || ctx_.processing_unit() != device_t::CPU || ctx_.num_mag_dims() == 3 ||
+             ctx_.so_correction() || unit_cell_.num_paw_atoms())) {
+            RTE_THROW("kinetic density for spinors, PAW, FP-LAPW and GPU execution requires external XC");
         }
         kinetic_density_ = std::make_unique<Field4D>(ctx_, lmax_t(ctx_.lmax_rho()));
         kinetic_density_->zero();
@@ -1250,6 +1249,12 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
     if (kinetic_density_) {
         auto tau = generate_smooth_kinetic_density<T>(ks__);
         for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
+            if (ctx_.num_mag_dims() == 3) {
+                for (int j = 0; j < 4; j++) {
+                    kinetic_density_->component(j).rg().f_pw_local(ig) = tau[j].f_pw_local(ig);
+                }
+                continue;
+            }
             auto up = tau[0].f_pw_local(ig);
             auto dn = ctx_.num_spins() == 2 ? tau[1].f_pw_local(ig) : std::complex<double>(0);
             kinetic_density_->scalar().rg().f_pw_local(ig) = up + dn;
@@ -2124,15 +2129,19 @@ Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
     auto hubbard_prop = mixer::hubbard_matrix_function_property();
 
     /* create mixer */
-    this->mixer_ =
-            mixer::Mixer_factory<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
-                                 Periodic_function<double>, density_matrix_t, PAW_density<double>, Hubbard_matrix,
-                                 Periodic_function<double>, Periodic_function<double>>(mixer_cfg__);
+    this->mixer_ = mixer::Mixer_factory<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
+                                        Periodic_function<double>, density_matrix_t, PAW_density<double>,
+                                        Hubbard_matrix, Periodic_function<double>, Periodic_function<double>,
+                                        Periodic_function<double>, Periodic_function<double>>(mixer_cfg__);
 
     if (kinetic_density_ && !ctx_.full_potential()) {
         this->mixer_->initialize_function<7>(func_prop, kinetic_density_->scalar(), ctx_);
         if (ctx_.num_spins() == 2) {
             this->mixer_->initialize_function<8>(func_prop, kinetic_density_->vector(0), ctx_);
+        }
+        if (ctx_.num_mag_dims() == 3) {
+            mixer_->initialize_function<9>(func_prop, kinetic_density_->vector(1), ctx_);
+            mixer_->initialize_function<10>(func_prop, kinetic_density_->vector(2), ctx_);
         }
     }
 
@@ -2193,6 +2202,10 @@ Density::mixer_input()
         if (ctx_.num_spins() == 2) {
             mixer_->set_input<8>(kinetic_density_->vector(0));
         }
+        if (ctx_.num_mag_dims() == 3) {
+            mixer_->set_input<9>(kinetic_density_->vector(1));
+            mixer_->set_input<10>(kinetic_density_->vector(2));
+        }
     }
     if (ctx_.num_mag_dims() > 0) {
         mixer_->set_input<1>(component(1));
@@ -2223,6 +2236,10 @@ Density::mixer_output()
         mixer_->get_output<7>(kinetic_density_->scalar());
         if (ctx_.num_spins() == 2) {
             mixer_->get_output<8>(kinetic_density_->vector(0));
+        }
+        if (ctx_.num_mag_dims() == 3) {
+            mixer_->get_output<9>(kinetic_density_->vector(1));
+            mixer_->get_output<10>(kinetic_density_->vector(2));
         }
         kinetic_density_->fft_transform(-1);
     }
@@ -2357,12 +2374,12 @@ Density::save(std::string name__) const
     if (kinetic_density_) {
         if (ctx_.comm().rank() == 0) {
             HDF5_tree fout(name__, hdf5_access_t::read_write);
-            for (int j = 0; j < ctx_.num_spins(); j++) {
+            for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
                 fout.create_node("kinetic_density_" + std::to_string(j));
             }
         }
         ctx_.comm().barrier();
-        for (int j = 0; j < ctx_.num_spins(); j++) {
+        for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
             kinetic_density_->component(j).hdf5_write(name__, "kinetic_density_" + std::to_string(j));
         }
     }
@@ -2408,7 +2425,7 @@ Density::load(std::string name__)
     rho().hdf5_read(name__, "density", gv);
     rho().rg().fft_transform(1);
     if (kinetic_density_) {
-        for (int j = 0; j < ctx_.num_spins(); j++) {
+        for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
             kinetic_density_->component(j).hdf5_read(name__, "kinetic_density_" + std::to_string(j), gv);
         }
         kinetic_density_->fft_transform(1);
