@@ -12,7 +12,7 @@
 using namespace sirius;
 
 int
-test_lapw_xc_scf(bool collinear)
+test_lapw_xc_scf(bool collinear, bool occupied_core)
 {
     auto config                          = R"({"parameters": {
         "electronic_structure_method": "full_potential_lapwlo", "use_symmetry": false,
@@ -26,14 +26,20 @@ test_lapw_xc_scf(bool collinear)
     Simulation_context ctx(config);
     auto& cell = ctx.unit_cell();
     cell.set_lattice_vectors({{6, 0, 0}, {0, 7, 0}, {0, 0, 8}});
-    auto label = collinear ? "H" : "He";
+    auto label = occupied_core ? "Li" : (collinear ? "H" : "He");
     auto& type = cell.add_atom_type(label);
-    type.zn(collinear ? 1 : 2);
+    type.zn(occupied_core ? 3 : (collinear ? 1 : 2));
+    if (occupied_core) {
+        type.set_configuration(1, 0, 1, 2, true);
+    }
     type.set_radial_grid(radial_grid_t::power, 201, 1e-5, 1.8, 2.0);
     auto grid = Radial_grid_factory<double>(radial_grid_t::power, 3000, 1e-7, 20.0, 3.0);
     std::vector<double> rho(grid.num_points());
     for (int ir = 0; ir < grid.num_points(); ++ir) {
         rho[ir] = collinear ? std::exp(-2 * grid[ir]) / pi : (16 / pi) * std::exp(-4 * grid[ir]);
+        if (occupied_core) {
+            rho[ir] += 54 * std::exp(-6 * grid[ir]) / pi;
+        }
     }
     type.free_atom_density(rho);
     type.set_free_atom_radial_grid(std::move(grid));
@@ -127,6 +133,30 @@ test_lapw_xc_scf(bool collinear)
     }
     // At fixed density, occupations and radial basis the band-energy derivative is the valence XC contraction.
     auto basis = potential.create_lapw_basis();
+    double core_term{0}, max_overlap{0};
+    if (occupied_core && ctx.comm().rank() == 0) {
+        auto const& rb    = basis->radial_basis(atom_index_t::global(0));
+        auto const& core  = *rb.point_core_;
+        auto const& shell = core.states.at(0).at(0);
+        Spline<double> product(radial);
+        for (int order = 0; order < type.indexr().max_order(0); ++order) {
+            auto idx = type.indexr().index_of(angular_momentum(0), order);
+            for (int ir = 0; ir < radial.num_points(); ++ir) {
+                product(ir) = shell.value[ir] * rb.radial_function(ir, idx);
+            }
+            max_overlap = std::max(max_overlap, std::abs(product.interpolate().integrate(2)));
+        }
+        auto const& xc = potential.lapw_point_xc()->core[0];
+        for (size_t ir = 0; ir < core.rho.size(); ++ir) {
+            core_term += core.rho[ir] * xc[0][ir] + core.tau[ir] * xc[1][ir];
+        }
+    }
+    ctx.comm().bcast(&max_overlap, 1, 0);
+    if (max_overlap > 1e-7) {
+        std::cerr << "Li 1s core-valence overlap: " << max_overlap << '\n';
+        return 1;
+    }
+    ctx.comm().bcast(&core_term, 1, 0);
     auto bands = [&](double scale) {
         strength = scale;
         Potential p(ctx);
@@ -138,7 +168,7 @@ test_lapw_xc_scf(bool collinear)
     constexpr double eps = 1e-4;
     double plus          = bands(1 + eps);
     double slope         = (plus - bands(1 - eps)) / (2 * eps);
-    double expected      = c.rho + c.magnetic + c.tau;
+    double expected      = c.rho + c.magnetic + c.tau - core_term;
     if (!std::isfinite(slope) || std::abs(slope - expected) > 1e-7) {
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
@@ -150,7 +180,8 @@ int
 main(int argc, char** argv)
 {
     sirius::initialize(1);
-    auto status = test_lapw_xc_scf(argc > 1 && std::string(argv[1]) == "collinear");
+    std::string mode = argc > 1 ? argv[1] : "scalar";
+    auto status      = test_lapw_xc_scf(mode == "collinear" || mode == "core", mode == "core");
     sirius::finalize();
     return status;
 }

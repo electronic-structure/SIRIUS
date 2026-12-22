@@ -9,8 +9,76 @@
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/hamiltonian.hpp"
 #include "core/json.hpp"
+#ifdef SIRIUS_USE_PUGIXML
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <unistd.h>
+#endif
 
 using namespace sirius;
+
+#ifdef SIRIUS_USE_PUGIXML
+int
+test_upf_core_tau()
+{
+    Simulation_parameters params;
+    params.electronic_structure_method("pseudopotential");
+    auto read = [&](std::string const& data, bool nlcc = true) {
+        char file[] = "test_core_tau_XXXXXX.upf";
+        int fd      = mkstemps(file, 4);
+        if (fd == -1) {
+            RTE_THROW("cannot create UPF test file");
+        }
+        close(fd);
+        std::ofstream(file) << R"(<UPF version="2.0.1"><PP_HEADER element="He" pseudo_type="NC" z_valence="2"
+            mesh_size="4" number_of_proj="0" core_correction=")"
+                            << (nlcc ? "T" : "F") << R"("/>
+            <PP_MESH><PP_R>0.1 0.2 0.3 0.4</PP_R></PP_MESH><PP_LOCAL>-4 -3 -2 -1</PP_LOCAL>
+            <PP_NLCC>1 0.5 0.25 0</PP_NLCC><PP_RHOATOM>0 1 1 0</PP_RHOATOM>)"
+                            << data << "</UPF>";
+        Atom_type type(params, 0, "He", "");
+        try {
+            type.read_input(std::string(file));
+        } catch (...) {
+            std::remove(file);
+            throw;
+        }
+        std::remove(file);
+        return type;
+    };
+    std::string tag = R"(<PP_TAUMOD type="real" size="4" convention="hartree_per_volume">)";
+    auto valid      = tag + "0.75 0.5 0.25 0</PP_TAUMOD>";
+    auto type       = read(valid);
+    type.check_ps_core_kinetic_density();
+    if (type.ps_core_kinetic_density() != std::vector<double>{0.75, 0.5, 0.25, 0}) {
+        RTE_THROW("UPF model-core tau changed during import");
+    }
+    // Loading for ordinary DFT must succeed even when external XC cannot use the core.
+    for (auto const& legacy :
+         {read(""), read("<PP_TAUATOM>1 1 1 1</PP_TAUATOM>"), read("<PP_TAUMOD>1 1 1 1</PP_TAUMOD>"),
+          read(R"(<PP_TAUMOD convention="unknown">1 1 1 1</PP_TAUMOD>)"), read(valid, false)}) {
+        try {
+            legacy.check_ps_core_kinetic_density();
+        } catch (std::exception const&) {
+            continue;
+        }
+        RTE_THROW("external XC accepted inconsistent or missing UPF model-core tau");
+    }
+    auto bad_size = valid;
+    bad_size.replace(bad_size.find("4"), 1, "4.5");
+    for (auto const& data : {valid + valid, bad_size, tag + "1 2 3</PP_TAUMOD>", tag + "1 2 3 -1</PP_TAUMOD>",
+                             tag + "1 2 3 4 junk</PP_TAUMOD>"}) {
+        try {
+            read(data);
+        } catch (std::exception const&) {
+            continue;
+        }
+        RTE_THROW("invalid UPF PP_TAUMOD accepted");
+    }
+    return 0;
+}
+#endif
 
 // A nonlocal tau moment couples all point rows, including a descriptor-only row.
 void
@@ -929,6 +997,9 @@ main(int argc, char** argv)
         return test_external_xc(gamma, mag, points, nlcc, nullptr, symmetry);
     };
     int failures = call_test("external XC, FFT collinear", cpu, false, 1, false, false, false);
+#ifdef SIRIUS_USE_PUGIXML
+    failures += call_test("external XC, UPF model-core tau", test_upf_core_tau);
+#endif
     failures += call_test("external XC, point Gamma", cpu, true, 0, true, false, false);
     failures += call_test("external XC, symmetry-closed PW points", cpu, false, 0, true, false, true);
     failures += call_test("external XC, point collinear with NLCC", cpu, false, 1, true, true, false);
