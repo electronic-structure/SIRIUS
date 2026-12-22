@@ -202,6 +202,9 @@ class Atom_type
     /// Spin-summed positive pseudo-core kinetic energy density on the radial grid.
     std::vector<double> ps_core_kinetic_density_;
 
+    /// UPF core fields ignored by ordinary DFT but inconsistent for external XC.
+    bool inconsistent_upf_core_{false};
+
     /// Total pseudo-charge density (used by PP-PW method to setup initial density).
     std::vector<double> ps_total_charge_density_;
 
@@ -602,6 +605,9 @@ class Atom_type
     void
     check_ps_core_kinetic_density() const
     {
+        if (inconsistent_upf_core_) {
+            RTE_THROW("external XC requires consistent UPF core_correction, PP_NLCC and PP_TAUMOD");
+        }
         auto const& rho = ps_core_charge_density_;
         bool has_charge = std::any_of(rho.begin(), rho.end(), [](double n) { return n != 0; });
         auto nr         = static_cast<size_t>(num_mt_points());
