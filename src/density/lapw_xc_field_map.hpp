@@ -18,8 +18,8 @@ namespace sirius {
 /** Points inside a muffin-tin (including its surface) use that sphere's AE
  *  expansion; other points use the interstitial Fourier fields. No PAW-style
  *  addition/subtraction or second interstitial characteristic function applies.
- *  Spheres must not overlap. The physical fields include SCF mixing.
- *  They are not rebuilt from density matrices,
+ *  Spheres must not overlap. Stored physical rho/tau already include any core
+ *  contribution and SCF mixing. They are not rebuilt from density matrices,
  *  whose basis may have changed since the physical fields were generated.
  *  Collinear inputs are spin-resolved.
  */
@@ -169,7 +169,7 @@ class LAPW_xc_field_map
     }
 
     /// Transpose of fixed-geometry sampling, before contraction with the current radial basis.
-    /** Raw MT covectors and volume-normalized interstitial potentials.
+    /** Raw MT/core covectors and volume-normalized interstitial potentials.
      *  Gradients use the interpolation transpose, not a separate divergence.
      *  Interstitial covectors must not acquire a second sphere mask.
      */
@@ -181,7 +181,10 @@ class LAPW_xc_field_map
         ctx_.comm().collective_call([&] {
             for (size_t ia = 0; ia < sources_.size(); ia++) {
                 auto const& source = sources_[ia];
+                auto const& type   = ctx_.unit_cell().atom(static_cast<int>(ia)).type();
                 result.local.emplace_back();
+                result.core.push_back(
+                        {std::vector<double>(type.num_mt_points()), std::vector<double>(type.num_mt_points())});
                 for (int s = 0; s < ns; s++) {
                     auto [dr, dt] = point_derivatives(d__, source.targets, s);
                     result.local.back()[0].push_back(source.rho[s].adjoint(source.displacements, dr));
@@ -193,6 +196,13 @@ class LAPW_xc_field_map
             for (auto& part : result.local[ia]) {
                 for (auto& field : part) {
                     ctx_.comm().allreduce(field.at(memory_t::host), field.size());
+                }
+            }
+            for (int j = 0; j < 2; ++j) {
+                for (auto const& spin : result.local[ia][j]) {
+                    for (int ir = 0; ir < spin.radial_grid().num_points(); ++ir) {
+                        result.core[ia][j][ir] += spin(0, ir) / (ns * y00);
+                    }
                 }
             }
         }

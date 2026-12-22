@@ -510,6 +510,10 @@ Potential::create_lapw_basis() const
         return nullptr;
     }
 
+    if (lapw_xc_) {
+        return std::make_shared<LAPW_radial_basis>(unit_cell_, ctx_.valence_relativity(), get_spherical_potential(),
+                                                   lapw_xc_->core);
+    }
     return std::make_shared<LAPW_radial_basis>(unit_cell_, ctx_.valence_relativity(), this->get_spherical_potential());
 }
 

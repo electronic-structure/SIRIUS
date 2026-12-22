@@ -167,6 +167,9 @@ lapw_radial_basis_t::generate_aw_radial_functions()
             try {
                 /* integrate radial equation forward and find radial solution */
                 auto result = solver.solve(rel_, rsd.dme, rsd.l, rsd.enu + enu_shift);
+                if (point_core_) {
+                    point_core_->project(rsd.l, atom_type_.radial_grid(), result);
+                }
                 for (int ir = 0; ir < nmtp; ir++) {
                     radial_functions_(ir, idxrf, 0) = result.p[ir];
                     radial_functions_(ir, idxrf, 1) = result.rdudr[ir];
@@ -327,6 +330,9 @@ lapw_radial_basis_t::generate_lo_radial_functions()
                 auto rsd = this->lo_descriptors_[idxlo].rsd_set[irf];
 
                 auto result = solver.solve(rel_, rsd.dme, rsd.l, rsd.enu);
+                if (point_core_) {
+                    point_core_->project(rsd.l, atom_type_.radial_grid(), result);
+                }
 
                 u[irf]     = result.p;
                 rdudr[irf] = result.rdudr;
