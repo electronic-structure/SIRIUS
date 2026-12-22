@@ -797,6 +797,44 @@ vec_from_str(std::string const& str__, identity_t<T> scaling = T{1})
     return data;
 }
 
+/// Only an explicit convention identifies spin-summed tau including 1/2, without a radial Jacobian.
+static std::vector<double>
+read_upf_taumod(pugi::xml_node node, int nmtp)
+{
+    if (node.next_sibling("PP_TAUMOD")) {
+        RTE_THROW("duplicate UPF PP_TAUMOD");
+    }
+    auto attribute = [&](char const* name) {
+        std::string value = node.attribute(name).value();
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
+        return trim(value);
+    };
+    if (attribute("convention") != "hartree_per_volume") {
+        return {};
+    }
+    if (node.attribute("type") && attribute("type") != "real") {
+        RTE_THROW("UPF PP_TAUMOD must be a real array");
+    }
+    if (auto size = node.attribute("size")) {
+        std::istringstream input(size.value());
+        int n;
+        if (!(input >> n) || n != nmtp || !(input >> std::ws).eof()) {
+            RTE_THROW("UPF PP_TAUMOD size does not match the radial mesh");
+        }
+    }
+    std::istringstream input(node.child_value());
+    std::vector<double> tau(nmtp);
+    for (auto& t : tau) {
+        if (!(input >> t)) {
+            RTE_THROW("invalid or missing UPF PP_TAUMOD value");
+        }
+    }
+    if (!(input >> std::ws).eof()) {
+        RTE_THROW("extra data in UPF PP_TAUMOD");
+    }
+    return tau;
+}
+
 void
 Atom_type::read_pseudo_uspp(pugi::xml_node const& upf)
 {
@@ -818,10 +856,28 @@ Atom_type::read_pseudo_uspp(pugi::xml_node const& upf)
 
     local_potential(vec_from_str<double>(upf.child("PP_LOCAL").child_value(), 0.5));
 
-    if (header.attribute("core_correction").as_bool()) {
-        ps_core_charge_density(vec_from_str<double>(upf.child("PP_NLCC").child_value()));
-    } else {
-        ps_core_charge_density(std::vector<double>(rgrid.size(), 0.0));
+    auto nonzero = [](auto const& values) {
+        return std::any_of(values.begin(), values.end(), [](double v) { return v != 0; });
+    };
+    bool nlcc              = header.attribute("core_correction").as_bool();
+    auto core              = vec_from_str<double>(upf.child("PP_NLCC").child_value());
+    inconsistent_upf_core_ = !nlcc && nonzero(core);
+    if (!nlcc) {
+        core.assign(rgrid.size(), 0.0);
+    }
+    ps_core_charge_density(core);
+
+    // Legacy UPFs remain usable for ordinary DFT. External XC checks availability separately.
+    if (auto node = upf.child("PP_TAUMOD")) {
+        auto tau = read_upf_taumod(node, nmtp);
+        if (!nonzero(core)) {
+            if (tau.empty()) {
+                tau = vec_from_str<double>(node.child_value());
+            }
+            inconsistent_upf_core_ |= nonzero(tau);
+        } else if (!tau.empty()) {
+            ps_core_kinetic_density(std::move(tau));
+        }
     }
 
     ps_total_charge_density(vec_from_str<double>(upf.child("PP_RHOATOM").child_value()));
