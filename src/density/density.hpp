@@ -256,6 +256,7 @@ class Density : public Field4D
     /** All-electron core charge density of the LAPW method. It is recomputed on every SCF iteration due to
         the change of effective potential. */
     std::vector<std::vector<double>> ae_core_charge_density_;
+    std::vector<std::vector<double>> ae_core_tau_;
 
     /// Last converged core energies, indexed by local atom symmetry class and atomic level.
     std::vector<std::vector<double>> core_level_energies_;
@@ -363,7 +364,8 @@ class Density : public Field4D
 
     /// Generate charge density of core states
     void
-    generate_core_charge_density(std::vector<std::vector<double>> const& vs__);
+    generate_core_charge_density(std::vector<std::vector<double>> const& vs__,
+                                 LAPW_radial_basis const* point_basis__ = nullptr);
 
     /// Generate full charge density (valence + core) and magnetization from the wave functions.
     /** This function calls generate_valence() and then in case of full-potential LAPW method adds a core density
