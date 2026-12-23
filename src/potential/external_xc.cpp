@@ -118,8 +118,7 @@ void
 validate_external_xc_context(Simulation_context const& ctx__)
 {
     bool unsupported_gpu = ctx__.processing_unit() == device_t::GPU &&
-                           (!ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() ||
-                            ctx__.unit_cell().num_paw_atoms() || ctx__.cfg().iterative_solver().type() == "exact");
+                           (!ctx__.cb().external_xc_points_ || ctx__.cfg().iterative_solver().type() == "exact");
     bool unsupported_lapw =
             ctx__.full_potential() &&
             (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
@@ -171,7 +170,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
         RTE_THROW("external XC requires fp64 pseudopotential calculations without "
                   "other XC functionals or potential callbacks. "
                   "Spin-orbit coupling requires spinor point XC. "
-                  "GPU calculations require norm-conserving point XC and iterative diagonalization.");
+                  "GPU calculations require point XC and iterative diagonalization.");
     }
     if (errors[2]) {
         RTE_THROW("external XC augmentation and frozen cores require a point quadrature and matching kinetic density "
