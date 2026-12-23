@@ -14,6 +14,7 @@
 #ifndef __K_POINT_SET_HPP__
 #define __K_POINT_SET_HPP__
 
+#include <functional>
 #include "k_point.hpp"
 #include <array>
 
@@ -169,6 +170,11 @@ class K_point_set
     {
         return ctx_.comm_k();
     }
+
+    /// Process independent local k-points. The callback index is relative to first__.
+    void
+    for_each_local_kpoint(int first__, int count__, int workers__,
+                          std::function<void(int, K_point<double>&)> const& visit__) const;
 
     /// Update k-points after moving atoms or changing the lattice vectors.
     void
