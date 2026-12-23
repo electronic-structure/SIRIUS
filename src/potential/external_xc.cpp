@@ -123,8 +123,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
             ctx__.full_potential() &&
             (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
              ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || !ctx__.cb().external_xc_points_ ||
-             ctx__.use_symmetry() || ctx__.cfg().control().use_second_variation() ||
-             ctx__.cfg().iterative_solver().type() != "exact" || ctx__.valence_relativity() != relativity_t::none);
+             ctx__.cfg().control().use_second_variation() || ctx__.cfg().iterative_solver().type() != "exact" ||
+             ctx__.valence_relativity() != relativity_t::none);
     bool spinor = ctx__.num_mag_dims() == 3;
     int invalid_spinor =
             spinor != ctx__.cb().external_xc_spinor_ ||
@@ -165,7 +165,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
     if (errors[1]) {
         if (ctx__.full_potential()) {
             RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic scalar or collinear CPU "
-                      "fp64 orbitals, disabled symmetry and an exact single-variation solve");
+                      "fp64 orbitals and an exact single-variation solve");
         }
         RTE_THROW("external XC requires fp64 pseudopotential calculations without "
                   "other XC functionals or potential callbacks. "
@@ -408,9 +408,13 @@ Potential::xc_external(Density const& density__)
     vtau.zero();
     vgrad.zero();
     auto fields = orbital_fields(ctx_, density__);
-    if (ctx_.full_potential()) {
-        LAPW_xc_field_map map(density__, coordinates);
-        auto input = map.sample(fields[0], fields[1]);
+    // Apply symmetry to the reconstructed fields and its transpose before the basis-specific adjoint.
+    auto evaluate_fields = [&](xc_point_fields_t& input) {
+        std::optional<XC_point_symmetry> symmetry;
+        if (points && ctx_.use_symmetry()) {
+            symmetry.emplace(ctx_, *points);
+            input = symmetry->apply(input);
+        }
         xc_callback_input_t in{nr,
                                ns,
                                unit_cell_.omega() / ctx_.fft_grid().num_points(),
@@ -420,8 +424,16 @@ Potential::xc_external(Density const& density__)
                                points.get()};
         xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host)};
         evaluate(ctx_, in, out, ctx_.cb().external_xc_);
-        lapw_xc_            = std::make_shared<lapw_xc_field_adjoint_t>(map.adjoint(derivatives));
+        if (symmetry) {
+            derivatives = symmetry->apply(derivatives, true);
+        }
         external_xc_energy_ = out.energy;
+    };
+    if (ctx_.full_potential()) {
+        LAPW_xc_field_map map(density__, coordinates);
+        auto input = map.sample(fields[0], fields[1]);
+        evaluate_fields(input);
+        lapw_xc_ = std::make_shared<lapw_xc_field_adjoint_t>(map.adjoint(derivatives));
         return;
     }
     xc_point_fields_t input(nr, ns);
@@ -458,26 +470,7 @@ Potential::xc_external(Density const& density__)
     } else if (points) {
         add_core_fields(ctx_, coordinates, rho, grad, tau);
     }
-    std::optional<XC_point_symmetry> symmetry;
-    if (points && ctx_.use_symmetry()) {
-        // Project the joint smooth, atom-local and frozen-core fields, not just the PW samples.
-        symmetry.emplace(ctx_, *points);
-        input = symmetry->apply(input);
-    }
-    xc_callback_input_t in{nr,
-                           ns,
-                           unit_cell_.omega() / ctx_.fft_grid().num_points(),
-                           rho.at(memory_t::host),
-                           grad.at(memory_t::host),
-                           tau.at(memory_t::host),
-                           points.get()};
-    xc_callback_output_t out{0, vrho.at(memory_t::host), vgrad.at(memory_t::host), vtau.at(memory_t::host)};
-    evaluate(ctx_, in, out, ctx_.cb().external_xc_);
-    if (symmetry) {
-        // The Fourier and projector adjoints both act on these same unprojected-field covectors.
-        derivatives = symmetry->apply(derivatives, true);
-    }
-    external_xc_energy_ = out.energy;
+    evaluate_fields(input);
     if (reconstruction) {
         external_projector_d_mtrx_ = reconstruction->projector_matrices(vrho, vgrad, vtau);
     }
