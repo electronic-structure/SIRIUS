@@ -7366,7 +7366,7 @@ sirius_set_xc_point_callback:
     The caller retains user_data until the context is destroyed.
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
     calculations without SOC. Use sirius_set_xc_spinor_mode for noncollinear
-    norm-conserving CPU calculations with or without SOC.
+    norm-conserving calculations with or without SOC.
     GPU execution supports fixed-geometry
     calculations with iterative diagonalization and the same host callback arrays.
     Symmetry reduction retains the complete point set,
@@ -7489,7 +7489,7 @@ sirius_set_xc_spinor_mode:
     With ns=4 the density, gradient and kinetic density and their derivatives
     use the component order total, z, x, y. No local spin rotation is applied.
     Registering another XC callback resets this mode. Requires norm-conserving
-    pseudopotentials, CPU iterative diagonalization, fixed geometry and no symmetry.
+    pseudopotentials, iterative diagonalization, fixed geometry and no symmetry.
   arguments:
     handler:
       type: ctx_handler

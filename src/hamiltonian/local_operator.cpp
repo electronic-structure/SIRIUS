@@ -495,34 +495,39 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
             add_to_hphi(spins__.begin().get(), wf::band_index(i));
         }
     }
-    if (vtau_vec_[0] && spins__.size() == 2) {
-        wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
-        std::array<T const*, 4> v;
-        for (int j = 0; j < 4; j++) {
-            v[j] = vtau_vec_[j]->values().at(memory_t::host);
-        }
-        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
-            auto b = wf::band_index(i);
-            op.add_spinor_potential(v, {phi_fft[0].at(memory_t::host, 0, b), phi_fft[1].at(memory_t::host, 0, b)},
-                                    {hphi_fft[0].at(memory_t::host, 0, b), hphi_fft[1].at(memory_t::host, 0, b)});
-        }
-    } else if (vtau_vec_[0]) {
-        // Add -1/2 div(v_tau grad(psi)) to the completed band block using host FFT buffers.
-        int s = spins__.begin().get();
-        if (phi_fft[s].on_device()) {
-            phi_fft[s].copy_to(memory_t::host);
-        }
-        if (hphi_fft[s].on_device()) {
-            hphi_fft[s].copy_to(memory_t::host);
+    if (vtau_vec_[0]) {
+        // The kinetic-density operator uses host FFT buffers for the entire band block.
+        for (auto s = spins__.begin(); s != spins__.end(); s++) {
+            if (phi_fft[s.get()].on_device()) {
+                phi_fft[s.get()].copy_to(memory_t::host);
+            }
+            if (hphi_fft[s.get()].on_device()) {
+                hphi_fft[s.get()].copy_to(memory_t::host);
+            }
         }
         wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
-        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
-            op.add_potential(vtau_vec_[s]->values().at(memory_t::host),
-                             phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
-                             hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
+        if (spins__.size() == 2) {
+            std::array<T const*, 4> v;
+            for (int j = 0; j < 4; j++) {
+                v[j] = vtau_vec_[j]->values().at(memory_t::host);
+            }
+            for (int i = 0; i < spl_num_wf.local_size(); ++i) {
+                auto b = wf::band_index(i);
+                op.add_spinor_potential(v, {phi_fft[0].at(memory_t::host, 0, b), phi_fft[1].at(memory_t::host, 0, b)},
+                                        {hphi_fft[0].at(memory_t::host, 0, b), hphi_fft[1].at(memory_t::host, 0, b)});
+            }
+        } else {
+            int s = spins__.begin().get();
+            for (int i = 0; i < spl_num_wf.local_size(); ++i) {
+                op.add_potential(vtau_vec_[s]->values().at(memory_t::host),
+                                 phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
+                                 hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
+            }
         }
-        if (hphi_fft[s].on_device()) {
-            hphi_fft[s].copy_to(memory_t::device);
+        for (auto s = spins__.begin(); s != spins__.end(); s++) {
+            if (hphi_fft[s.get()].on_device()) {
+                hphi_fft[s.get()].copy_to(memory_t::device);
+            }
         }
     }
     PROFILE_STOP("sirius::Local_operator::apply_h|bands");
