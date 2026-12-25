@@ -18,7 +18,7 @@ set_tests_properties(test_lapw_xc_scf test_lapw_xc_scf_collinear test_lapw_xc_sc
                      ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_radial_core_xc PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 if(MPIEXEC_EXECUTABLE)
-  foreach(name test_kinetic_density test_meta_gga test_external_xc)
+  foreach(name test_kinetic_density test_meta_gga test_external_xc test_lapw_xc_scf)
     add_test(NAME ${name}_mpi
       COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
               $<TARGET_FILE:${name}> ${MPIEXEC_POSTFLAGS})
