@@ -7367,7 +7367,7 @@ sirius_set_xc_point_callback:
     Supports CPU scalar/collinear fp64 norm-conserving, PAW and ultrasoft
     calculations without SOC. Use sirius_set_xc_spinor_mode for noncollinear
     norm-conserving calculations with or without SOC.
-    GPU execution supports fixed-geometry norm-conserving
+    GPU execution supports fixed-geometry
     calculations with iterative diagonalization and the same host callback arrays.
     Symmetry reduction retains the complete point set,
     which must be closed under crystal symmetry, including both weight arrays.

@@ -640,11 +640,12 @@ augmented_orbital_error(Simulation_context& ctx, K_point_set& ks, Density& densi
 }
 
 int
-test_augmented_geometry(bool paw, bool strain, bool symmetry)
+test_augmented_geometry(bool paw, bool strain, bool symmetry, bool use_gpu)
 {
     double orbital_error{0}, stress_error{0};
     r3::matrix<double> reduced_stress;
-    auto calculate = [&](double displacement, bool derivative, bool reduce = true, bool charge_augmentation = true) {
+    auto calculate = [&](double displacement, bool derivative, bool reduce = true, bool charge_augmentation = true,
+                         device_t device = device_t::CPU) {
         auto config = R"({"parameters":{"electronic_structure_method":"pseudopotential","use_symmetry":false,
             "pw_cutoff":8.0,"gk_cutoff":2.6,"num_bands":4,"xc_functionals":[],
             "num_mag_dims":1,"fixed_mag":0.6,"smearing_width":0.01},
@@ -653,6 +654,10 @@ test_augmented_geometry(bool paw, bool strain, bool symmetry)
             "iterative_solver":{"type":"exact","min_tolerance":1e-11}})"_json;
         config["control"]["mpi_grid_dims"]   = {mpi::Communicator::world().size(), 1};
         config["parameters"]["use_symmetry"] = symmetry && reduce;
+        if (device == device_t::GPU) {
+            config["control"]["processing_unit"] = "GPU";
+            config["iterative_solver"]["type"]   = "davidson";
+        }
         if (symmetry) {
             config["parameters"]["pw_cutoff"] = 6.0;
             config["parameters"]["gk_cutoff"] = 1.9;
@@ -855,9 +860,19 @@ test_augmented_geometry(bool paw, bool strain, bool symmetry)
             }
         }
     }
-    double h          = 1e-4;
-    double fd         = (calculate(h, false)[0] - calculate(-h, false)[0]) / (2 * h);
-    auto centre       = calculate(0, true);
+    double h    = 1e-4;
+    double fd   = (calculate(h, false)[0] - calculate(-h, false)[0]) / (2 * h);
+    auto centre = calculate(0, true);
+    if (use_gpu && symmetry) {
+        double gpu_energy = calculate(0, false, true, true, device_t::GPU)[0];
+        double difference = std::abs(gpu_energy - centre[0]);
+        if (mpi::Communicator::world().rank() == 0) {
+            std::cout << "CPU/GPU augmented XC energy difference: " << difference << '\n';
+        }
+        if (!(difference < 1e-8)) {
+            return 1;
+        }
+    }
     double error      = std::abs(fd - centre[1]);
     double mesh_error = symmetry ? std::abs(centre[0] - calculate(0, false, false)[0]) : 0;
     if (mpi::Communicator::world().rank() == 0) {
@@ -888,12 +903,12 @@ main(int argc, char** argv)
     failures += call_test("external XC, symmetry-closed PW points", cpu, false, 0, true, false, true);
     failures += call_test("external XC, point collinear with NLCC", cpu, false, 1, true, true, false);
     failures += call_test("external XC, spinor points with SOC", cpu, false, 3, true, false, false);
-    failures += call_test("PAW external XC forces", test_augmented_geometry, true, false, false);
-    failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true, false);
-    failures += call_test("PAW external XC symmetry", test_augmented_geometry, true, false, true);
-    failures += call_test("ultrasoft external XC symmetry", test_augmented_geometry, false, true, true);
     int use_gpu = acc::num_devices() > 0;
     mpi::Communicator::world().allreduce<int, mpi::op_t::min>(&use_gpu, 1);
+    failures += call_test("PAW external XC forces", test_augmented_geometry, true, false, false, use_gpu != 0);
+    failures += call_test("ultrasoft external XC stress", test_augmented_geometry, false, true, false, use_gpu != 0);
+    failures += call_test("PAW external XC symmetry", test_augmented_geometry, true, false, true, use_gpu != 0);
+    failures += call_test("ultrasoft external XC symmetry", test_augmented_geometry, false, true, true, use_gpu != 0);
     if (use_gpu) {
         failures += test_external_xc(false, 3, true, false, nullptr, false, device_t::GPU);
         for (int mag : {0, 1}) {
