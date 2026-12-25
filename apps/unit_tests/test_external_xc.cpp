@@ -161,8 +161,10 @@ test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
 {
     Density density(ctx);
     Potential potential(ctx);
-    auto phase    = std::polar(1.0, 0.63);
-    auto evaluate = [&](double angle) {
+    // Break the fourfold symmetry of the trial state so transverse gradients probe the transpose.
+    r3::vector<int> second = ctx.use_symmetry() ? r3::vector<int>{1, 1, 1} : r3::vector<int>{0, 0, 1};
+    auto phase             = std::polar(1.0, 0.63);
+    auto evaluate          = [&](double angle) {
         for (auto it : ks.spl_num_kpoints()) {
             auto kp   = ks.get<double>(it.i);
             auto& psi = kp->spinor_wave_functions();
@@ -172,7 +174,7 @@ test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
             }
             for (int ig = 0; ig < kp->gkvec().count(); ig++) {
                 auto g = kp->gkvec().gvec(gvec_index_t::local(ig));
-                if (g[0] == 0 && g[1] == 0 && (g[2] == 0 || g[2] == 1)) {
+                if (g == r3::vector<int>{} || g == second) {
                     psi.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0)) = std::sqrt(0.5) * std::cos(angle);
                     psi.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0)) = std::sqrt(0.5) * phase * std::sin(angle);
                 }
@@ -196,7 +198,7 @@ test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
                 auto dn = hp.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0));
                 if (angle == 0) {
                     result += std::norm(dn);
-                } else if (g[0] == 0 && g[1] == 0 && (g[2] == 0 || g[2] == 1)) {
+                } else if (g == r3::vector<int>{} || g == second) {
                     auto up = hp.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0));
                     result +=
                             std::sqrt(2.0) * std::real(-std::sin(angle) * up + std::cos(angle) * std::conj(phase) * dn);
@@ -223,12 +225,126 @@ test_spinor_xc(Simulation_context& ctx, K_point_set& ks)
         std::cout << "spinor XC derivative error: " << error << ", transverse tau error: " << transverse
                   << ", SOC spin-flip norm: " << std::sqrt(flip) << '\n';
     }
-    return !(error < 1e-9 && std::abs(d) > 1e-9 && flip > 1e-14 && transverse < 1e-12);
+    return !(error < 1e-9 && std::abs(d) > 1e-9 && (ctx.so_correction() ? flip > 1e-14 : flip < 1e-20) &&
+             transverse < 1e-12);
+}
+
+struct Spinor_mesh
+{
+    bool soc;
+    std::vector<double> fields;
+    double energy{0};
+};
+
+int
+test_spinor_mesh(Simulation_context& ctx, Spinor_mesh& reference)
+{
+    ctx.unit_cell().add_atom("He", {0, 0, 0}, {0, 0, 1});
+    ctx.unit_cell().add_atom("He", {0, 0, 0.35});
+    auto q = std::make_shared<xc_point_set_t>(ctx);
+    for (int ia = ctx.comm().rank(); ia < 2; ia += ctx.comm().size()) {
+        auto centre = dot(ctx.unit_cell().lattice_vectors(), ctx.unit_cell().atom(ia).position());
+        q->block_centres.push_back(centre);
+        q->block_sizes.push_back(8);
+        for (double x : {-0.8, 0.8}) {
+            for (double y : {-0.8, 0.8}) {
+                for (double z : {-0.8, 0.8}) {
+                    q->coordinates.push_back(centre + r3::vector<double>{x, y, z});
+                    q->energy_weights.push_back(40);
+                    q->descriptor_weights.push_back(44);
+                }
+            }
+        }
+    }
+    ctx.cb().external_xc_points_ = q;
+    std::vector<double> fields;
+    ctx.cb().external_xc_ = [&](auto const& c, auto const& in, auto& out) {
+        if (in.num_spins != 4) {
+            RTE_THROW("expected four spinor components");
+        }
+        int n = 4 * in.num_points;
+        if (n) {
+            fields.insert(fields.end(), in.rho, in.rho + n);
+            fields.insert(fields.end(), in.gradient, in.gradient + 3 * n);
+            fields.insert(fields.end(), in.tau, in.tau + n);
+        }
+        functional(c, in, out);
+    };
+    ctx.initialize();
+    bool reduce = ctx.use_symmetry();
+    K_point_set mesh(ctx, {2, 2, 2}, {1, 1, 1}, reduce);
+    // Fourfold stars about z. The two kz planes are not related by magnetic symmetry.
+    if (mesh.num_kpoints() != (reduce ? 2 : 8)) {
+        RTE_THROW("unexpected spinor k-point reduction");
+    }
+    for (auto it : mesh.spl_num_kpoints()) {
+        auto kp   = mesh.get<double>(it.i);
+        auto& psi = kp->spinor_wave_functions();
+        psi.zero(memory_t::host);
+        for (int b = 0; b < ctx.num_bands(); b++) {
+            kp->band_occupancy(b, 0, b == 0 ? 1 : 0);
+        }
+        // Fold the full mesh onto +/-1/4 and rotate the relative spinor phase only with SOC.
+        auto k = kp->vk();
+        r3::vector<int> shift;
+        for (int x = 0; x < 3; x++) {
+            shift[x] = -std::lround(k[x]);
+        }
+        int sx      = k[0] + shift[0] > 0 ? 1 : -1;
+        int sy      = k[1] + shift[1] > 0 ? 1 : -1;
+        auto phase  = std::polar(1.0, 0.63 + (reference.soc ? std::atan2(sy, sx) : 0));
+        auto second = shift + r3::vector<int>{sx, sy, 1};
+        for (int ig = 0; ig < kp->gkvec().count(); ig++) {
+            auto g = kp->gkvec().gvec(gvec_index_t::local(ig));
+            if (g == shift || g == second) {
+                psi.pw_coeffs(ig, wf::spin_index(0), wf::band_index(0)) = std::sqrt(0.35);
+                psi.pw_coeffs(ig, wf::spin_index(1), wf::band_index(0)) = std::sqrt(0.15) * phase;
+            }
+        }
+    }
+    mesh.sync_band<double, sync_band_t::occupancy>();
+    Density density(ctx);
+    Potential potential(ctx);
+    double error{0};
+    // Test the point projector in isolation, then together with PW symmetrization.
+    for (bool project_pw : {false, true}) {
+        fields.clear();
+        density.generate<double>(mesh, project_pw, true, true);
+        potential.generate(density, project_pw, true);
+        double energy = potential.energy_exc(density);
+        if (!reduce) {
+            reference.fields      = std::move(fields);
+            reference.energy      = energy;
+            ctx.cb().external_xc_ = functional;
+            return 0;
+        }
+        if (fields.size() != reference.fields.size() || fields.size() != 20 * q->coordinates.size()) {
+            error = 1;
+            continue;
+        }
+        auto compare = [&](double delta) {
+            error = std::isfinite(delta) ? std::max(error, std::abs(delta)) : std::numeric_limits<double>::infinity();
+        };
+        compare(energy - reference.energy);
+        for (size_t i = 0; i < fields.size(); i++) {
+            compare(fields[i] - reference.fields[i]);
+        }
+    }
+    ctx.comm().allreduce<double, mpi::op_t::max>(&error, 1);
+    if (ctx.comm().rank() == 0) {
+        std::cout << "full and reduced spinor fields and XC energy error: " << error << '\n';
+    }
+    ctx.cb().external_xc_ = functional;
+    K_point_set trial(ctx);
+    trial.add_kpoint({0.13, -0.17, 0.07}, 1);
+    trial.initialize();
+    int failures = test_spinor_xc(ctx, trial);
+    return failures + !(error < 1e-12);
 }
 
 int
 test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformation, bool symmetry = false,
-                 device_t device = device_t::CPU, Orbital_result* sample = nullptr)
+                 device_t device = device_t::CPU, Orbital_result* sample = nullptr, Spinor_mesh* mesh = nullptr)
 {
     auto conf                          = R"({"parameters": {
         "electronic_structure_method":"pseudopotential", "use_symmetry":false,
@@ -238,11 +354,11 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     conf["parameters"]["gamma_point"]  = gamma;
     conf["parameters"]["num_mag_dims"] = mag;
     conf["parameters"]["use_symmetry"] = symmetry;
-    if (symmetry) {
+    if (symmetry && mag != 3) {
         conf["iterative_solver"] = {{"type", "exact"}, {"min_tolerance", 1e-11}};
         conf["mixer"]            = {{"type", "linear"}, {"beta", 0.4}, {"use_hartree", false}};
     }
-    double charge                      = mag == 3 ? 1 : (gamma || symmetry) ? 0 : 0.25;
+    double charge                      = mesh ? 3 : mag == 3 ? 1 : (gamma || symmetry) ? 0 : 0.25;
     conf["parameters"]["extra_charge"] = charge;
     // Cover both FFT replication and a distributed FFT with the same test executable.
     if (!points || !gamma) {
@@ -250,6 +366,9 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     }
     Simulation_context ctx(conf);
     r3::matrix<double> lattice{{8, 0, 0}, {0, 9, 0}, {0, 0, 10}};
+    if (mesh) {
+        lattice(1, 1) = 8;
+    }
     if (deformation && deformation->mu >= 0) {
         auto base = lattice;
         for (int j = 0; j < 3; j++) {
@@ -283,7 +402,8 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
     }
     type.ps_total_charge_density(rho);
     type.add_ps_atomic_wf(1, angular_momentum(0), orbital);
-    if (mag == 3) {
+    ctx.cb().external_xc_spinor_ = mag == 3;
+    if (mag == 3 && (!mesh || mesh->soc)) {
         type.spin_orbit_coupling(true);
         for (int i = 0; i < 400; i++) {
             auto r     = type.radial_grid(i);
@@ -296,9 +416,11 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
         d(0, 0) = 0.4;
         d(1, 1) = 0.1;
         type.d_mtrx_ion(d);
-        ctx.cb().external_xc_spinor_ = true;
     } else {
         type.d_mtrx_ion(matrix<double>({0, 0}));
+    }
+    if (mesh) {
+        return test_spinor_mesh(ctx, *mesh);
     }
     ctx.unit_cell().add_atom("He", dot(r3::inverse(lattice), atom));
     std::array<std::array<double, 5>, 2> probe{};
@@ -897,6 +1019,13 @@ main(int argc, char** argv)
     failures += call_test("external XC, symmetry-closed PW points", cpu, false, 0, true, false, true);
     failures += call_test("external XC, point collinear with NLCC", cpu, false, 1, true, true, false);
     failures += call_test("external XC, spinor points with SOC", cpu, false, 3, true, false, false);
+    auto spinor_mesh = [](bool soc) {
+        Spinor_mesh reference{soc, {}};
+        return test_external_xc(false, 3, true, false, nullptr, false, device_t::CPU, nullptr, &reference) ||
+               test_external_xc(false, 3, true, false, nullptr, true, device_t::CPU, nullptr, &reference);
+    };
+    failures += call_test("external XC, spinor symmetry", spinor_mesh, false);
+    failures += call_test("external XC, spinor symmetry with SOC", spinor_mesh, true);
     int use_gpu = acc::num_devices() > 0;
     mpi::Communicator::world().allreduce<int, mpi::op_t::min>(&use_gpu, 1);
     failures += call_test("PAW external XC forces", test_augmented_geometry, true, false, false, use_gpu != 0);
