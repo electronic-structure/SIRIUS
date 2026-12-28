@@ -45,8 +45,7 @@ test_entropy_occupancy_consistency()
             auto f   = smearing::occupancy(type, w);
             auto s   = smearing::entropy(type, w);
             double h = 1e-4 * w;
-            /* start at x = -w/2: further down negative Methfessel-Paxton occupancies are truncated to zero */
-            for (int i = -5; i <= 40; i++) {
+            for (int i = -40; i <= 40; i++) {
                 double x  = i * 0.1 * w;
                 double ds = (s(x + h) - s(x - h)) / (2 * h);
                 double df = (f(x + h) - f(x - h)) / (2 * h);
@@ -59,11 +58,30 @@ test_entropy_occupancy_consistency()
     return 0;
 }
 
+/* First-order Methfessel-Paxton occupancies are negative above the Fermi level and satisfy f(-x) = 1 - f(x). */
+int
+test_methfessel_paxton_occupancy()
+{
+    double w = 0.01;
+    if (smearing::methfessel_paxton::occupancy(-1.2 * w, w, 1) > -0.03) {
+        return 1;
+    }
+    for (int i = 0; i <= 60; i++) {
+        double x = i * 0.1 * w;
+        double f = smearing::methfessel_paxton::occupancy(x, w, 1) + smearing::methfessel_paxton::occupancy(-x, w, 1);
+        if (std::abs(f - 1) > 1e-14) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
 int
 main()
 {
     int err{0};
     err += call_test("Methfessel-Paxton entropy", test_methfessel_paxton_entropy);
+    err += call_test("Methfessel-Paxton occupancy", test_methfessel_paxton_occupancy);
     err += call_test("consistency of entropy and occupancy", test_entropy_occupancy_consistency);
     return std::min(err, 1);
 }

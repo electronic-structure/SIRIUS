@@ -148,7 +148,8 @@ methfessel_paxton::occupancy(double x__, double width__, int n__)
         double A = mp_coefficients(i);
         result += A * sf::hermiteh(2 * i - 1, z) * std::exp(-z * z);
     }
-    if (result < 1e-30) {
+    /* occupancies can be negative, truncate only the tiny ones */
+    if (std::abs(result) < 1e-30) {
         return 0;
     }
     return result;
