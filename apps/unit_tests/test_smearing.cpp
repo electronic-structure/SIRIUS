@@ -1,0 +1,69 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include <cmath>
+#include <testing.hpp>
+#include "core/constants.hpp"
+#include "dft/smearing.hpp"
+
+using namespace sirius;
+
+/* Compare with the closed form -w/2 A_n H_{2n}(x/w) exp(-(x/w)^2), A_n = (-1)^n / (n! 4^n sqrt(pi)). */
+int
+test_methfessel_paxton_entropy()
+{
+    for (double w : {0.005, 0.01, 0.05}) {
+        for (int i = -60; i <= 60; i++) {
+            double t  = i * 0.1;
+            double t2 = t * t;
+            double g  = -0.5 * w * std::exp(-t2) / std::sqrt(pi);
+
+            double ref[] = {g, -g * (4 * t2 - 2) / 4, g * (16 * t2 * t2 - 48 * t2 + 12) / 32};
+            for (int n = 0; n <= 2; n++) {
+                if (std::abs(smearing::methfessel_paxton::entropy(t * w, w, n) - ref[n]) > 1e-14) {
+                    return n + 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* The -TS term s(x) and the occupancy f(x) must satisfy s'(x) = x f'(x), otherwise the free energy is not
+ * variational with respect to the occupancies. */
+int
+test_entropy_occupancy_consistency()
+{
+    using smearing::smearing_t;
+    for (auto type : {smearing_t::gaussian, smearing_t::fermi_dirac, smearing_t::cold, smearing_t::methfessel_paxton}) {
+        for (double w : {0.005, 0.05}) {
+            auto f   = smearing::occupancy(type, w);
+            auto s   = smearing::entropy(type, w);
+            double h = 1e-4 * w;
+            /* start at x = -w/2: further down negative Methfessel-Paxton occupancies are truncated to zero */
+            for (int i = -5; i <= 40; i++) {
+                double x  = i * 0.1 * w;
+                double ds = (s(x + h) - s(x - h)) / (2 * h);
+                double df = (f(x + h) - f(x - h)) / (2 * h);
+                if (std::abs(ds - x * df) > 1e-6) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int
+main()
+{
+    int err{0};
+    err += call_test("Methfessel-Paxton entropy", test_methfessel_paxton_entropy);
+    err += call_test("consistency of entropy and occupancy", test_entropy_occupancy_consistency);
+    return std::min(err, 1);
+}
