@@ -162,7 +162,7 @@ methfessel_paxton::delta(double x__, double width__, int n__)
     double result = -std::exp(-z * z) / std::sqrt(pi) / width__ * (-1);
     for (int i = 1; i <= n__; ++i) {
         double A = mp_coefficients(i);
-        result += A * sf::hermiteh(2 * i, z) * std::exp(-z * z);
+        result += A * sf::hermiteh(2 * i, z) * std::exp(-z * z) / width__;
     }
     return result;
 }
@@ -174,7 +174,7 @@ methfessel_paxton::dxdelta(double x__, double width__, int n__)
     double result = 2 * std::exp(-z * z) * z / std::sqrt(pi) / (width__ * width__);
     for (int i = 1; i <= n__; ++i) {
         double A = mp_coefficients(i);
-        result += A * sf::hermiteh(2 * i + 1, z) * std::exp(-z * z);
+        result += A * sf::hermiteh(2 * i + 1, z) * std::exp(-z * z) / (width__ * width__);
     }
     return result;
 }

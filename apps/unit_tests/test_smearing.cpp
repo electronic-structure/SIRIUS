@@ -76,12 +76,37 @@ test_methfessel_paxton_occupancy()
     return 0;
 }
 
+/* delta(x) = f'(x) and dxdelta(x) = f''(x), compared in units of 1/w and 1/w^2. */
+int
+test_methfessel_paxton_derivatives()
+{
+    using mp = smearing::methfessel_paxton;
+    for (int n = 0; n <= 2; n++) {
+        for (double w : {0.005, 0.05}) {
+            double h = 1e-4 * w;
+            for (int i = -40; i <= 40; i++) {
+                double x  = i * 0.1 * w;
+                double d1 = (mp::occupancy(x + h, w, n) - mp::occupancy(x - h, w, n)) / (2 * h);
+                double d2 = (mp::delta(x + h, w, n) - mp::delta(x - h, w, n)) / (2 * h);
+                if (std::abs(mp::delta(x, w, n) - d1) * w > 1e-6) {
+                    return 1;
+                }
+                if (std::abs(mp::dxdelta(x, w, n) - d2) * w * w > 1e-6) {
+                    return 2;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int
 main()
 {
     int err{0};
     err += call_test("Methfessel-Paxton entropy", test_methfessel_paxton_entropy);
     err += call_test("Methfessel-Paxton occupancy", test_methfessel_paxton_occupancy);
+    err += call_test("Methfessel-Paxton derivatives", test_methfessel_paxton_derivatives);
     err += call_test("consistency of entropy and occupancy", test_entropy_occupancy_consistency);
     return std::min(err, 1);
 }
