@@ -29,6 +29,7 @@
 #include "hamiltonian/check_wave_functions.hpp"
 #include "hamiltonian/diagonalize.hpp"
 #include "dft/dft_ground_state.hpp"
+#include "dft/md_extrapolation.hpp"
 #include "sirius.hpp"
 #include "core/json.hpp"
 
@@ -308,6 +309,15 @@ get_H0(void* const* h)
         RTE_THROW("Non-existing Hamiltonian handler");
     }
     return static_cast<any_ptr*>(*h)->get<Hamiltonian0<double>>();
+}
+
+md::MDExtrapolation&
+get_md(void* const* h)
+{
+    if (h == nullptr || *h == nullptr) {
+        RTE_THROW("Non-existing MD extrapolation handler");
+    }
+    return static_cast<any_ptr*>(*h)->get<md::MDExtrapolation>();
 }
 
 /// Index of Rlm in QE in the block of lm coefficients for a given l.
@@ -7768,6 +7778,98 @@ sirius_get_xc_geometry_derivatives(void* const* gs_handler__, int const* num_ato
                     std::copy(result.atoms[ia].begin(), result.atoms[ia].end(), atoms__ + 3 * ia);
                 }
                 std::copy(result.lattice.begin(), result.lattice.end(), lattice__);
+            },
+            error_code__);
+}
+
+/*
+@api begin
+sirius_create_md_extrapolation:
+  doc: Create an object for the extrapolation of wave-functions and density between molecular dynamics steps.
+  arguments:
+    md_handler:
+      type: md_handler
+      attr: out, required
+      doc: Handler of the newly created MD extrapolation object.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+@api end
+*/
+void
+sirius_create_md_extrapolation(void** md_handler__, int* error_code__)
+{
+    call_sirius(
+            [&]() {
+                md::MDExtrapolation* md = new md::LinearWfcExtrapolation();
+                *md_handler__           = new any_ptr(md);
+            },
+            error_code__);
+}
+
+/*
+@api begin
+sirius_md_store:
+  doc: Store the converged ground state of the current time step.
+  full_doc: Must be called before the atoms are moved.
+  arguments:
+    md_handler:
+      type: md_handler
+      attr: in, required
+      doc: MD extrapolation handler.
+    gs_handler:
+      type: gs_handler
+      attr: in, required
+      doc: Ground state handler.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+@api end
+*/
+void
+sirius_md_store(void* const* md_handler__, void* const* gs_handler__, int* error_code__)
+{
+    call_sirius(
+            [&]() {
+                auto& gs = get_gs(gs_handler__);
+                get_md(md_handler__).push_back_history(gs.k_point_set(), gs.potential());
+            },
+            error_code__);
+}
+
+/*
+@api begin
+sirius_md_extrapolate:
+  doc: Generate the initial guess (wave-functions, density and potential) for the new atomic positions.
+  full_doc: Must be called after sirius_update_ground_state().
+  arguments:
+    md_handler:
+      type: md_handler
+      attr: in, required
+      doc: MD extrapolation handler.
+    gs_handler:
+      type: gs_handler
+      attr: in, required
+      doc: Ground state handler.
+    done:
+      type: bool
+      attr: out, required
+      doc: False if extrapolation is not possible; the subspace has to be initialized by the caller.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+@api end
+*/
+void
+sirius_md_extrapolate(void* const* md_handler__, void* const* gs_handler__, bool* done__, int* error_code__)
+{
+    call_sirius(
+            [&]() {
+                auto& gs = get_gs(gs_handler__);
+                *done__  = get_md(md_handler__).extrapolate(gs.k_point_set(), gs.density(), gs.potential());
             },
             error_code__);
 }
