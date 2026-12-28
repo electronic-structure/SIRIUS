@@ -578,4 +578,82 @@ void axpy_scatter_gpu_double_double(int N_unconverged,
                      0, 0, alpha__, x__, ld1__, idx__, y__, ld2__, ngv_loc__);
 }
 
+void axpby_gpu_float_complex_float(int nwf__, void const* alpha__, void const* x__, int ld1__,
+    void const* beta__, void* y__, int ld2__, int ngv_loc__)
+{
+    if (nwf__ <= 0 || ngv_loc__ <= 0) {
+        return;
+    }
+    dim3 grid_t(64);
+    dim3 grid_b(num_blocks(ngv_loc__, grid_t.x), nwf__);
+
+    auto const* alpha = reinterpret_cast<gpu_complex_type<float> const*>(alpha__);
+    auto const* x     = reinterpret_cast<gpu_complex_type<float> const*>(x__);
+    auto const* beta  = reinterpret_cast<gpu_complex_type<float> const*>(beta__);
+    auto* y           = reinterpret_cast<gpu_complex_type<float>*>(y__);
+
+    if (x) {
+        accLaunchKernel((axpby_gpu_kernel<float, gpu_complex_type<float>>), dim3(grid_b), dim3(grid_t), 0, 0,
+                alpha, x, ld1__, beta, y, ld2__, ngv_loc__);
+    } else {
+        accLaunchKernel((axpby_gpu_kernel<float, gpu_complex_type<float>>), dim3(grid_b), dim3(grid_t), 0, 0,
+                beta, y, ld2__, ngv_loc__);
+    }
+}
+
+void axpby_gpu_float_float(int nwf__, void const* alpha__, void const* x__, int ld1__,
+    void const* beta__, void* y__, int ld2__, int ngv_loc__)
+{
+    if (nwf__ <= 0 || ngv_loc__ <= 0) {
+        return;
+    }
+    dim3 grid_t(64);
+    dim3 grid_b(num_blocks(ngv_loc__, grid_t.x), nwf__);
+
+    auto const* alpha = reinterpret_cast<float const*>(alpha__);
+    auto const* x     = reinterpret_cast<gpu_complex_type<float> const*>(x__);
+    auto const* beta  = reinterpret_cast<float const*>(beta__);
+    auto* y           = reinterpret_cast<gpu_complex_type<float>*>(y__);
+
+    if (x) {
+        accLaunchKernel((axpby_gpu_kernel<float, float>), dim3(grid_b), dim3(grid_t), 0, 0,
+                alpha, x, ld1__, beta, y, ld2__, ngv_loc__);
+    } else {
+        accLaunchKernel((axpby_gpu_kernel<float, float>), dim3(grid_b), dim3(grid_t), 0, 0,
+                beta, y, ld2__, ngv_loc__);
+    }
+}
+
+void axpy_scatter_gpu_float_complex_float(int N_unconverged,
+    void const* alpha__, void const* x__, int ld1__, int const* idx__,
+    void* y__, int ld2__, int ngv_loc__)
+{
+    if (N_unconverged <= 0 || ngv_loc__ <= 0) {
+        return;
+    }
+    dim3 grid_t(64);
+    dim3 grid_b(num_blocks(ngv_loc__, grid_t.x), N_unconverged);
+    auto const* alpha = reinterpret_cast<gpu_complex_type<float> const*>(alpha__);
+    auto const* x     = reinterpret_cast<gpu_complex_type<float> const*>(x__);
+    auto* y           = reinterpret_cast<gpu_complex_type<float>*>(y__);
+    accLaunchKernel((axpy_scatter_gpu_kernel<float, gpu_complex_type<float>>), dim3(grid_b), dim3(grid_t),
+                     0, 0, alpha, x, ld1__, idx__, y, ld2__, ngv_loc__);
+}
+
+void axpy_scatter_gpu_float_float(int N_unconverged,
+    void const* alpha__, void const* x__, int ld1__, int const* idx__,
+    void* y__, int ld2__, int ngv_loc__)
+{
+    if (N_unconverged <= 0 || ngv_loc__ <= 0) {
+        return;
+    }
+    dim3 grid_t(64);
+    dim3 grid_b(num_blocks(ngv_loc__, grid_t.x), N_unconverged);
+    auto const* alpha = reinterpret_cast<float const*>(alpha__);
+    auto const* x     = reinterpret_cast<gpu_complex_type<float> const*>(x__);
+    auto* y           = reinterpret_cast<gpu_complex_type<float>*>(y__);
+    accLaunchKernel((axpy_scatter_gpu_kernel<float, float>), dim3(grid_b), dim3(grid_t),
+                     0, 0, alpha, x, ld1__, idx__, y, ld2__, ngv_loc__);
+}
+
 } // end extern "C"
