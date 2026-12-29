@@ -5,6 +5,6 @@ spack:
   repo: https://github.com/spack/spack.git
   packages:
     repo: https://github.com/spack/spack-packages.git
-    commit: 3b1329ad767064247c088d1c927311bc3128d329
+    commit: 3f6d9c00753d7c2502b03a1add21b02a97a00061 # 27 December 2026
 store: /user-environment
 description: SIRIUS dependencies for SIRIUS CI
