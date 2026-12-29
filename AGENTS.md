@@ -105,3 +105,34 @@ gh pr comment <PR> --body "cscs-ci run beverin"
 - The commenting GitHub user must be on the pipeline's list of trusted users. If no status appears, tell
   the user instead of repeating the comment.
 - The results are the statuses `cscs/default` and `cscs/beverin` in `gh pr checks <PR>`.
+
+## GitHub CI image
+
+The jobs of `.github/workflows/build.yml` run in `electronicstructure/sirius:latest`, which has the dependencies of
+SIRIUS preinstalled. It is built from `ci/github-ci/Dockerfile`, but not automatically: a change to the Dockerfile
+has no effect on the CI until the image is rebuilt. PRs that change it don't test it either.
+
+After a change to the Dockerfile is merged, remind the user to rebuild the image. A rebuild replaces `latest`, which
+all PRs use, so start it only if the user asks:
+
+1. Note the digest of the current image, to be able to go back to it:
+
+   ```bash
+   docker buildx imagetools inspect electronicstructure/sirius:latest
+   ```
+
+2. Build and push the image from `develop`. A failed build doesn't push anything.
+
+   ```bash
+   gh workflow run build-base-gcc.yml --ref develop
+   ```
+
+3. Test it with SIRIUS: rerun the `Build` workflow of one PR with `gh run rerun <run id>`.
+4. If the image breaks the CI, tell the user, and offer to restore the previous one. This needs push access to
+   Docker Hub:
+
+   ```bash
+   docker buildx imagetools create -t electronicstructure/sirius:latest electronicstructure/sirius@<old digest>
+   ```
+
+If SIRIUS needs source changes to work with a new version of a dependency, merge these before rebuilding the image.
