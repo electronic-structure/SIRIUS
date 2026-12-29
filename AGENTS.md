@@ -70,6 +70,12 @@ Remind the user to sync the local recipes, and offer to do it, when a change
 - adds or changes a dependency or a CMake option of SIRIUS, or
 - prepares a release.
 
+When the spack-packages commit in `ci/sirius-uenv-recipe-*/config.yaml` or `ci/github-ci/Dockerfile` is updated,
+check for every local recipe if it can be dropped: compare it with upstream's recipe at the new commit, and check
+its "Remove when" condition in `spack_repo/README.md`. The recipes are shared, so the condition has to hold for the
+commits of all uenv recipes and of the Dockerfile. Tell the user which recipes can be dropped, and what blocks the
+others.
+
 To sync, follow the steps in `spack_repo/README.md`. Don't mix a sync into an unrelated PR.
 
 When you add, modify or remove a local recipe, update `spack_repo/README.md` in the same commit: what
