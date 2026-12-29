@@ -343,6 +343,16 @@ Hamiltonian_k<T>::get_h_o_diag_lapw() const
 }
 
 template <typename T>
+bool
+Hamiltonian_k<T>::upper_triangle_only() const
+{
+    auto const& ctx = H0_.ctx();
+    /* full matrices are needed for the check of hermiticity and for the checksums */
+    return ctx.processing_unit() == device_t::CPU && ctx.gen_evp_solver().type() == la::ev_solver_t::lapack &&
+           ctx.cfg().control().verification() == 0 && !env::print_checksum();
+}
+
+template <typename T>
 void
 Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const
 {
@@ -353,6 +363,7 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
     auto backend           = gpu ? la::lib_t::spla : la::lib_t::blas;
     auto host_mem          = gpu ? memory_t::host_pinned : memory_t::host;
     auto alm_mem           = gpu ? memory_t::device : memory_t::host;
+    bool const upper       = upper_triangle_only();
     int num_atoms_in_block = 2 * omp_get_max_threads();
     int max_mt_aw          = std::min(uc.num_atoms(), num_atoms_in_block) * uc.max_mt_aw_basis_size();
 
@@ -447,15 +458,20 @@ Hamiltonian_k<T>::set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::
             print_checksum("halm_col", z3, H0_.ctx().out());
         }
 
-        la::wrap(backend).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
-                               &la::constant<std::complex<T>>::one(), alm_row.at(alm_mem), alm_row.ld(),
-                               alm_col.at(alm_mem), alm_col.ld(), &la::constant<std::complex<T>>::one(),
-                               o__.at(host_mem), o__.ld());
-
-        la::wrap(backend).gemm('N', 'T', kp_.num_gkvec_row(), kp_.num_gkvec_col(), num_mt_aw,
-                               &la::constant<std::complex<T>>::one(), alm_row.at(alm_mem), alm_row.ld(),
-                               halm_col.at(alm_mem), halm_col.ld(), &la::constant<std::complex<T>>::one(),
-                               h__.at(host_mem), h__.ld());
+        /* res = res + alm_row * b^T */
+        auto multiply = [&](matrix<std::complex<T>> const& b, la::dmatrix<std::complex<T>>& res) {
+            /* only the blocks which contain elements of the upper triangle are computed, if this is sufficient */
+            int const nb = upper ? 128 : std::max(1, kp_.num_gkvec_col());
+            for (int j = 0; j < kp_.num_gkvec_col(); j += nb) {
+                int const ncol = std::min(nb, kp_.num_gkvec_col() - j);
+                int const nrow = upper ? j + ncol : kp_.num_gkvec_row();
+                la::wrap(backend).gemm('N', 'T', nrow, ncol, num_mt_aw, &la::constant<std::complex<T>>::one(),
+                                       alm_row.at(alm_mem), alm_row.ld(), b.at(alm_mem, j, 0), b.ld(),
+                                       &la::constant<std::complex<T>>::one(), res.at(host_mem, 0, j), res.ld());
+            }
+        };
+        multiply(alm_col, o__);
+        multiply(halm_col, h__);
     }
 
     // TODO: fix the logic of matrices setup
@@ -526,6 +542,11 @@ Hamiltonian_k<T>::set_fv_h_o_apw_lo(Atom const& atom__, int ia__, int ispn__, md
                 o__(igkloc, kp_.num_gkvec_col() + icol) += ori * alm_row__(igkloc, xi1);
             }
         }
+    }
+
+    /* lo-apw block is in the lower triangle */
+    if (upper_triangle_only()) {
+        return;
     }
 
     std::vector<std::complex<T>> ztmp(kp_.num_gkvec_col());
@@ -631,13 +652,17 @@ Hamiltonian_k<T>::set_fv_h_o_it(int ispn__, la::dmatrix<std::complex<T>>& h__, l
 
     auto& kp = this->kp_;
 
-    #pragma omp parallel for default(shared)
+    bool const upper = upper_triangle_only();
+
+    /* small chunks balance the load if only the upper triangle is computed */
+    #pragma omp parallel for default(shared) schedule(static, 8)
     for (int igk_col = 0; igk_col < kp.num_gkvec_col(); igk_col++) {
         /* fractional coordinates of G vectors */
         auto gvec_col = kp.gkvec_col().gvec(gvec_index_t::local(igk_col));
         /* Cartesian coordinates of G+k vectors */
         auto gkvec_col_cart = kp.gkvec_col().gkvec_cart(gvec_index_t::local(igk_col));
-        for (int igk_row = 0; igk_row < kp.num_gkvec_row(); igk_row++) {
+        int const num_rows  = upper ? igk_col + 1 : kp.num_gkvec_row();
+        for (int igk_row = 0; igk_row < num_rows; igk_row++) {
             auto gvec_row       = kp.gkvec_row().gvec(gvec_index_t::local(igk_row));
             auto gkvec_row_cart = kp.gkvec_row().gkvec_cart(gvec_index_t::local(igk_row));
             int ig12            = H0().ctx().gvec().index_g12(gvec_row, gvec_col);
