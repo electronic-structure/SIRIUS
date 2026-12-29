@@ -1,0 +1,264 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/** \file crystal.hpp
+ *
+ *  \brief Ground state or relaxation of one crystal, cut into host and device stages.
+ */
+
+#ifndef __STACKED_CRYSTAL_HPP__
+#define __STACKED_CRYSTAL_HPP__
+
+#include <chrono>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include <nlohmann/json.hpp>
+#include "dft/dft_ground_state.hpp"
+#include "stacked/crystal_bands.hpp"
+#include "stacked/geometry_optimizer.hpp"
+
+namespace sirius::stacked {
+
+enum class job_task_t
+{
+    energy,
+    relax_atoms,
+    relax_cell
+};
+
+job_task_t
+get_job_task(std::string name__);
+
+/// One entry of the input list.
+struct Job
+{
+    std::string id;
+    job_task_t task{job_task_t::energy};
+    /// Normal input dictionary (same as sirius.json); names of species files are absolute.
+    nlohmann::json input;
+    /// Not empty if the entry could not be read; the job then only produces a failed result.
+    std::string error;
+};
+
+/// What a crystal needs next.
+enum class stage_t
+{
+    /// work of the host for this crystal only: Crystal::run_host()
+    host,
+    /// stages of the device: Crystal::run_device() for a list of crystals
+    open,
+    bands,
+    density,
+    fetch,
+    move,
+    close,
+    /// result is ready
+    done
+};
+
+std::string
+to_string(stage_t stage__);
+
+/// Physics and tolerances of the SCF loop are those of DFT_ground_state::find().
+/** The object is a state machine. It never blocks and never calls the device from run_host(). All errors are caught:
+ *  they end up in the result of this crystal. */
+class Crystal
+{
+  private:
+    using clock_t = std::chrono::steady_clock;
+
+    enum class phase_t
+    {
+        setup,
+        occupancies,
+        potential,
+        end_of_scf,
+        rebuild,
+        finish
+    };
+
+    /// Everything that is taken over to a new simulation context for the same crystal.
+    struct Saved_state;
+
+    Job job_;
+    nlohmann::json result_;
+    stage_t stage_{stage_t::host};
+    phase_t phase_{phase_t::setup};
+    bool failed_{false};
+    /* true if the crystal is computed by the present code in one host stage */
+    bool single_{false};
+
+    /* the order is important for destructors */
+    std::unique_ptr<mpi::Communicator> comm_;
+    std::unique_ptr<Simulation_context> ctx_;
+    std::unique_ptr<K_point_set> kset_;
+    std::unique_ptr<DFT_ground_state> dft_;
+    std::unique_ptr<Density> rho1_;
+    std::unique_ptr<Hamiltonian0<double>> H0_;
+    std::unique_ptr<Crystal_bands> bands_;
+    std::unique_ptr<Saved_state> saved_;
+
+    /* current state of the SCF loop */
+    int iter_{0};
+    int max_iter_{0};
+    double solver_tol_{0};
+    double eold_{0};
+    double e1_{0};
+    double rms_{0};
+    double rms_min_{0};
+    double density_tol_{0};
+    double energy_tol_{0};
+    double ne_diff_{0};
+    bool scf_converged_{false};
+    bool wf_from_saved_{false};
+    int num_scf_steps_{0};
+
+    /* relaxation */
+    std::unique_ptr<Geometry_optimizer> optimizer_;
+    int num_relax_steps_{0};
+    int num_moves_{0};
+    int num_rebuilds_{0};
+    int num_sym_start_{0};
+    /* true if the simulation context was created for the current geometry */
+    bool fresh_{true};
+    bool last_point_{false};
+    nlohmann::json history_;
+
+    size_t device_bytes_{0};
+    size_t host_bytes_{0};
+
+    std::map<std::string, double> timers_;
+    std::map<std::string, int> counters_;
+    clock_t::time_point start_;
+    clock_t::time_point ready_since_;
+
+    class Timer;
+
+    void
+    create_context();
+    void
+    setup();
+    void
+    initial_density();
+    void
+    begin_scf(double solver_tol__);
+    void
+    occupancies();
+    void
+    potential();
+    void
+    end_of_scf();
+    void
+    move(Geometry const& g__);
+    void
+    rebuild();
+    void
+    finish();
+    void
+    single_scf();
+    void
+    save_state();
+    void
+    restore_density();
+    void
+    restore_wave_functions();
+    void
+    make_result();
+    void
+    destroy_context();
+    Geometry
+    geometry() const;
+    /// Write a geometry into the input dictionary.
+    void
+    set_geometry(Geometry const& g__);
+    void
+    fail(std::string const& reason__);
+    void
+    next(stage_t stage__, phase_t phase__);
+
+  public:
+    explicit Crystal(Job job__);
+    ~Crystal();
+    Crystal(Crystal const&) = delete;
+    Crystal&
+    operator=(Crystal const&) = delete;
+
+    stage_t
+    stage() const
+    {
+        return stage_;
+    }
+
+    std::string const&
+    id() const
+    {
+        return job_.id;
+    }
+
+    /// Next piece of host work.
+    void
+    run_host();
+
+    /// Do one device stage for all crystals of the list; all of them must be waiting for this stage.
+    static void
+    run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__);
+
+    /// Give up (the reason goes to the result); the caller must continue until the stage is done.
+    void
+    cancel(std::string const& reason__)
+    {
+        if (phase_ != phase_t::finish) {
+            fail(reason__);
+        }
+    }
+
+    /// True if the crystal occupies the device.
+    bool
+    has_bands() const
+    {
+        return bands_ != nullptr;
+    }
+
+    /// Memory on the device, known when the crystal waits for stage_t::open.
+    size_t
+    device_bytes() const
+    {
+        return device_bytes_;
+    }
+
+    /// Estimate of host memory.
+    size_t
+    host_bytes() const
+    {
+        return host_bytes_;
+    }
+
+    /// The last geometry of a relaxation, can be used to continue later. Null for other tasks.
+    nlohmann::json
+    checkpoint() const;
+
+    nlohmann::json const&
+    result() const
+    {
+        return result_;
+    }
+};
+
+/// Check everything that can be checked before the calculation; returns an empty string or a readable reason.
+std::string
+check_input(nlohmann::json const& input__);
+
+/// Rough host memory of a simulation context in bytes.
+size_t
+estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__);
+
+} // namespace sirius::stacked
+
+#endif

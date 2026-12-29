@@ -1,0 +1,1272 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/** \file crystal.cpp
+ *
+ *  \brief Ground state or relaxation of one crystal, cut into host and device stages.
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include "core/json.hpp"
+#include "core/rte/rte.hpp"
+#include "function3d/make_periodic_function.hpp"
+#include "stacked/crystal.hpp"
+#include "symmetry/symmetrize_field4d.hpp"
+
+namespace sirius::stacked {
+
+job_task_t
+get_job_task(std::string name__)
+{
+    for (auto& c : name__) {
+        c = (c == ' ' || c == '-') ? '_' : static_cast<char>(std::tolower(c));
+    }
+    if (name__ == "energy" || name__ == "scf") {
+        return job_task_t::energy;
+    }
+    if (name__ == "relax_atoms") {
+        return job_task_t::relax_atoms;
+    }
+    if (name__ == "relax_cell") {
+        return job_task_t::relax_cell;
+    }
+    throw std::runtime_error("unknown task \"" + name__ + "\", must be one of energy, relax_atoms, relax_cell");
+}
+
+static std::string
+to_string(job_task_t task__)
+{
+    switch (task__) {
+        case job_task_t::energy: {
+            return "energy";
+        }
+        case job_task_t::relax_atoms: {
+            return "relax_atoms";
+        }
+        default: {
+            return "relax_cell";
+        }
+    }
+}
+
+std::string
+to_string(stage_t stage__)
+{
+    switch (stage__) {
+        case stage_t::host: {
+            return "host";
+        }
+        case stage_t::open: {
+            return "open";
+        }
+        case stage_t::bands: {
+            return "bands";
+        }
+        case stage_t::density: {
+            return "density";
+        }
+        case stage_t::fetch: {
+            return "fetch";
+        }
+        case stage_t::move: {
+            return "move";
+        }
+        case stage_t::close: {
+            return "close";
+        }
+        default: {
+            return "done";
+        }
+    }
+}
+
+/// Adds the time of a scope to one of the timers of a crystal.
+class Crystal::Timer
+{
+  private:
+    double& t_;
+    clock_t::time_point t0_{clock_t::now()};
+
+  public:
+    Timer(Crystal& c__, std::string const& name__)
+        : t_(c__.timers_[name__])
+    {
+    }
+    ~Timer()
+    {
+        t_ += std::chrono::duration<double>(clock_t::now() - t0_).count();
+    }
+};
+
+/// Density and wave-functions as lists of plane-waves.
+struct Crystal::Saved_state
+{
+    struct K
+    {
+        r3::vector<double> vk;
+        std::vector<r3::vector<int>> gvec;
+        /* plane-waves, bands, spins */
+        mdarray<std::complex<double>, 3> wf;
+        std::vector<double> energy;
+    };
+    double omega{0};
+    std::vector<r3::vector<int>> gvec;
+    std::vector<std::vector<std::complex<double>>> f;
+    std::vector<mdarray<std::complex<double>, 3>> density_matrix;
+    std::vector<mdarray<std::complex<double>, 3>> occ_local;
+    std::vector<mdarray<std::complex<double>, 3>> occ_nonlocal;
+    std::vector<K> kpoints;
+};
+
+/* ---------------------------------------------- checks of the input ---------------------------------------------- */
+
+static void
+check_species(std::string const& label__, std::string const& fname__)
+{
+    if (fname__.find("{") != std::string::npos) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fname__, ec)) {
+        throw std::runtime_error("species file of " + label__ + " is not found: " + fname__);
+    }
+}
+
+std::string
+check_input(nlohmann::json const& input__)
+{
+    try {
+        if (!input__.is_object() || !input__.contains("unit_cell")) {
+            return "no unit_cell section in the input";
+        }
+        auto const& uc = input__.at("unit_cell");
+        auto lv        = uc.at("lattice_vectors").get<std::vector<std::vector<double>>>();
+        double scale   = uc.value("lattice_vectors_scale", 1.0);
+        if (lv.size() != 3) {
+            return "wrong number of lattice vectors";
+        }
+        Geometry g;
+        for (int i : {0, 1, 2}) {
+            if (lv[i].size() != 3) {
+                return "wrong size of a lattice vector";
+            }
+            for (int x : {0, 1, 2}) {
+                g.lattice(x, i) = lv[i][x] * scale;
+                if (!std::isfinite(g.lattice(x, i))) {
+                    return "lattice vector is not a finite number";
+                }
+            }
+        }
+        double omega = std::abs(g.lattice.det());
+        if (!(omega > 1)) {
+            return "volume of the unit cell is " + std::to_string(omega) + " bohr^3";
+        }
+        double to_au{0};
+        auto units = uc.value("atom_coordinate_units", std::string("lattice"));
+        if (units == "au") {
+            to_au = 1;
+        } else if (units == "A") {
+            to_au = 1 / bohr_radius;
+        } else if (units != "lattice") {
+            return "unknown atom_coordinate_units " + units;
+        }
+        auto inv = inverse(g.lattice);
+        std::vector<std::string> labels;
+        for (auto const& e : uc.at("atom_types")) {
+            auto label = e.get<std::string>();
+            if (!uc.at("atom_files").contains(label)) {
+                return "no species file for " + label;
+            }
+            if (!uc.at("atoms").contains(label)) {
+                return "no atoms of type " + label;
+            }
+            check_species(label, uc.at("atom_files").at(label).get<std::string>());
+            for (auto const& a : uc.at("atoms").at(label)) {
+                if (!a.is_array() || (a.size() != 3 && a.size() != 6)) {
+                    return "position of " + label + " must have 3 or 6 numbers";
+                }
+                r3::vector<double> p;
+                for (size_t x = 0; x < a.size(); x++) {
+                    if (!a[x].is_number() || !std::isfinite(a[x].get<double>())) {
+                        return "position of atom " + std::to_string(labels.size() + 1) + " (" + label +
+                               ") is not a finite number";
+                    }
+                    if (x < 3) {
+                        p[x] = a[x].get<double>();
+                    }
+                }
+                g.positions.push_back(to_au != 0 ? dot(inv, p * to_au) : p);
+                labels.push_back(label);
+            }
+        }
+        if (labels.empty()) {
+            return "there are no atoms";
+        }
+        int ia{0}, ja{0};
+        double d = shortest_distance(g, ia, ja);
+        if (d < 0.7) {
+            std::stringstream s;
+            s << "atoms " << ia + 1 << " (" << labels[ia] << ") and " << ja + 1 << " (" << labels[ja]
+              << ") overlap, distance is " << d << " bohr";
+            return s.str();
+        }
+    } catch (std::exception const& e) {
+        return std::string("wrong input: ") + e.what();
+    }
+    return "";
+}
+
+size_t
+estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
+{
+    size_t nr   = ctx__.spfft<double>().local_slice_size();
+    size_t ng   = ctx__.gvec().count();
+    size_t nmag = ctx__.num_mag_dims() + 1;
+    size_t hist = ctx__.cfg().mixer().max_history();
+    /* functions on the fine grid: density, potential, their parts, work arrays; history of the mixer in G-space */
+    size_t bytes = nr * sizeof(double) * (12 * nmag + 16) + ng * 16 * (2 * hist * nmag + 20 * nmag);
+    for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
+        auto& type = ctx__.unit_cell().atom_type(iat);
+        size_t nbf = type.mt_basis_size();
+        if (type.augment()) {
+            bytes += nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
+        }
+        bytes += 3 * type.num_atoms() * ng * 16 / 10;
+    }
+    for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
+        size_t ngk = kset__.get<double>(ik)->num_gkvec();
+        size_t nwf = ctx__.num_bands() * ctx__.num_spins();
+        bytes += ngk * 16 * (nwf + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
+    }
+    return bytes + (size_t(20) << 20);
+}
+
+/* ------------------------------------------------- state machine ------------------------------------------------- */
+
+Crystal::Crystal(Job job__)
+    : job_(std::move(job__))
+    , start_(clock_t::now())
+    , ready_since_(clock_t::now())
+{
+    result_["id"]     = job_.id;
+    result_["task"]   = to_string(job_.task);
+    result_["status"] = "failed";
+    history_          = nlohmann::json::array();
+}
+
+Crystal::~Crystal()
+{
+    destroy_context();
+}
+
+void
+Crystal::next(stage_t stage__, phase_t phase__)
+{
+    stage_       = stage__;
+    phase_       = phase__;
+    ready_since_ = clock_t::now();
+}
+
+void
+Crystal::fail(std::string const& reason__)
+{
+    if (stage_ == stage_t::done) {
+        return;
+    }
+    if (!failed_) {
+        failed_           = true;
+        result_["status"] = "failed";
+        /* one line without the technical header of the exception */
+        std::string s;
+        for (auto c : reason__) {
+            s += (c == '\n' || c == '\t') ? ' ' : c;
+        }
+        while (!s.empty() && s.back() == ' ') {
+            s.pop_back();
+        }
+        result_["reason"] = s;
+    }
+    saved_.reset();
+    next(bands_ ? stage_t::close : stage_t::host, phase_t::finish);
+}
+
+void
+Crystal::run_host()
+{
+    timers_["wait_host"] += std::chrono::duration<double>(clock_t::now() - ready_since_).count();
+    try {
+        switch (phase_) {
+            case phase_t::setup: {
+                setup();
+                break;
+            }
+            case phase_t::occupancies: {
+                occupancies();
+                break;
+            }
+            case phase_t::potential: {
+                potential();
+                break;
+            }
+            case phase_t::end_of_scf: {
+                end_of_scf();
+                break;
+            }
+            case phase_t::rebuild: {
+                rebuild();
+                break;
+            }
+            case phase_t::finish: {
+                finish();
+                break;
+            }
+        }
+    } catch (std::bad_alloc const&) {
+        fail("not enough host memory");
+    } catch (std::exception const& e) {
+        fail(e.what());
+    }
+}
+
+void
+Crystal::create_context()
+{
+    auto& in = job_.input;
+    /* the crystal is computed by one host thread, the device is used only through the backend */
+    in["control"]["processing_unit"]     = "cpu";
+    in["control"]["mpi_grid_dims"]       = {1, 1};
+    in["control"]["verbosity"]           = 0;
+    in["control"]["std_evp_solver_name"] = "auto";
+    in["control"]["gen_evp_solver_name"] = "auto";
+    in["control"]["save_rf"]             = false;
+    in["control"]["fft_mode"]            = "serial";
+    in["control"].erase("output");
+
+    comm_ = std::make_unique<mpi::Communicator>(mpi::Communicator::self().duplicate());
+    ctx_  = std::make_unique<Simulation_context>(in, *comm_);
+
+    auto& inp = ctx_->cfg().parameters();
+    if (inp.gamma_point() && !(inp.ngridk()[0] * inp.ngridk()[1] * inp.ngridk()[2] == 1)) {
+        throw std::runtime_error("this is not a Gamma-point calculation");
+    }
+    ctx_->initialize();
+
+    /* a wrong number of electrons or bands ends with an endless search of the Fermi level */
+    double ne   = ctx_->unit_cell().num_valence_electrons() - inp.extra_charge();
+    double nmax = static_cast<double>(ctx_->num_bands()) * ctx_->max_occupancy() * ctx_->num_spinors();
+    if (!(ne > 0) || ne > nmax + 1e-10) {
+        std::stringstream s;
+        s << "wrong number of electrons: " << ne << " electrons for " << ctx_->num_bands() << " bands which can hold "
+          << nmax;
+        throw std::runtime_error(s.str());
+    }
+
+    kset_ = std::make_unique<K_point_set>(*ctx_, inp.ngridk(), inp.shiftk(), ctx_->use_symmetry() && inp.use_ibz());
+    dft_  = std::make_unique<DFT_ground_state>(*kset_);
+
+    num_sym_start_ = ctx_->unit_cell().symmetry().size();
+}
+
+void
+Crystal::destroy_context()
+{
+    bands_.reset();
+    H0_.reset();
+    rho1_.reset();
+    dft_.reset();
+    kset_.reset();
+    {
+        /* FFT objects free MPI communicators */
+        std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
+        ctx_.reset();
+    }
+    comm_.reset();
+}
+
+void
+Crystal::setup()
+{
+    Timer t(*this, "setup");
+
+    if (!job_.error.empty()) {
+        fail(job_.error);
+        return;
+    }
+    auto err = check_input(job_.input);
+    if (!err.empty()) {
+        fail(err);
+        return;
+    }
+    create_context();
+
+    auto& p = ctx_->cfg().parameters();
+    if (job_.task != job_task_t::energy && ctx_->full_potential() && job_.task == job_task_t::relax_cell) {
+        throw std::runtime_error("stress is not available for LAPW, the cell can not be relaxed");
+    }
+    if (job_.task != job_task_t::energy && ctx_->so_correction()) {
+        throw std::runtime_error("forces and stress are not available with spin-orbit coupling");
+    }
+    max_iter_    = p.num_dft_iter();
+    density_tol_ = p.density_tol();
+    energy_tol_  = p.energy_tol();
+    host_bytes_  = estimate_host_bytes(*ctx_, *kset_);
+
+    auto reason = Crystal_bands::unsupported(*ctx_);
+    if (!reason.empty()) {
+        single_                  = true;
+        result_["engine"]        = "single";
+        result_["engine_reason"] = reason;
+        dft_->initial_state();
+        single_scf();
+        return;
+    }
+    result_["engine"] = "stacked";
+
+    device_bytes_ = Crystal_bands::device_bytes(*ctx_, *kset_);
+
+    dft_->density().initial_density();
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    begin_scf(ctx_->cfg().iterative_solver().energy_tolerance());
+    next(stage_t::open, phase_t::occupancies);
+}
+
+void
+Crystal::begin_scf(double solver_tol__)
+{
+    auto& density = dft_->density();
+    density.mixer_init(ctx_->cfg().mixer());
+    if (!rho1_) {
+        rho1_ = std::make_unique<Density>(*ctx_);
+    }
+    iter_          = 0;
+    eold_          = 0;
+    rms_           = 0;
+    rms_min_       = std::numeric_limits<double>::max();
+    solver_tol_    = solver_tol__;
+    scf_converged_ = false;
+}
+
+/// The whole SCF loop with the present code.
+void
+Crystal::single_scf()
+{
+    Timer t(*this, "single_scf");
+    auto r = dft_->find(density_tol_, energy_tol_, ctx_->cfg().iterative_solver().energy_tolerance(), max_iter_, false);
+    scf_converged_ = r["converged"].get<bool>();
+    int n          = scf_converged_ ? r["num_scf_iterations"].get<int>() + 1 : max_iter_;
+    num_scf_steps_ += n;
+    if (!std::isfinite(dft_->total_energy())) {
+        throw std::runtime_error("total energy is not a finite number");
+    }
+    next(stage_t::host, phase_t::end_of_scf);
+}
+
+void
+Crystal::occupancies()
+{
+    Timer t(*this, "occupancies");
+
+    H0_.reset();
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        for (int is = 0; is < ctx_->num_spinors(); is++) {
+            for (int j = 0; j < ctx_->num_bands(); j++) {
+                if (!std::isfinite(kset_->get<double>(ik)->band_energy(j, is))) {
+                    throw std::runtime_error("band energies are not finite numbers at SCF step " +
+                                             std::to_string(iter_ + 1));
+                }
+            }
+        }
+    }
+    ne_diff_ = kset_->find_band_occupancies<double>();
+    dft_->density().zero_valence();
+    next(stage_t::density, phase_t::potential);
+}
+
+/// Second half of an iteration in DFT_ground_state::find().
+void
+Crystal::potential()
+{
+    auto& density   = dft_->density();
+    auto& potential = dft_->potential();
+    auto& itso      = ctx_->cfg().iterative_solver();
+    {
+        Timer t(*this, "density_host");
+        density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry());
+    }
+    {
+        Timer t(*this, "mixer");
+        e1_ = energy_potential(density, potential);
+        copy(density, *rho1_);
+        rms_ = density.mix();
+    }
+
+    double tol{rms_};
+    if (ctx_->cfg().mixer().use_hartree()) {
+        tol = rms_ * rms_ / std::max(1.0, ctx_->unit_cell().num_electrons());
+    }
+    tol         = std::min(itso.tolerance_scale()[0] * tol, itso.tolerance_scale()[1] * solver_tol_);
+    solver_tol_ = std::max(itso.min_tolerance(), tol);
+
+    {
+        Timer t(*this, "potential");
+        potential.generate(density, ctx_->use_symmetry(), true);
+    }
+    Timer t(*this, "hamiltonian");
+    if (ctx_->cfg().parameters().use_scf_correction()) {
+        double e2 = energy_potential(*rho1_, potential);
+        dft_->scf_correction_energy(e2 - e1_);
+    }
+    double etot = dft_->total_energy();
+
+    num_scf_steps_++;
+    iter_++;
+
+    if (!std::isfinite(etot) || !std::isfinite(rms_)) {
+        throw std::runtime_error("total energy or density is not a finite number at SCF step " + std::to_string(iter_));
+    }
+    rms_min_ = std::min(rms_min_, rms_);
+    if (iter_ > 10 && rms_ > 1e4 * rms_min_ && rms_ > 1) {
+        std::stringstream s;
+        s << "SCF diverged: residual of the density is " << rms_ << " at step " << iter_ << ", the smallest was "
+          << rms_min_;
+        throw std::runtime_error(s.str());
+    }
+
+    scf_converged_ = (std::abs(eold_ - etot) < energy_tol_) && (rms_ < density_tol_);
+    double de      = etot - eold_;
+    eold_          = etot;
+
+    if (scf_converged_ || iter_ >= max_iter_) {
+        if (!scf_converged_) {
+            std::stringstream s;
+            s << "SCF is not converged in " << max_iter_ << " steps: residual of the density " << std::scientific
+              << std::setprecision(2) << rms_ << " (target " << density_tol_ << "), last change of the energy " << de
+              << " (target " << energy_tol_ << ")";
+            result_["reason"] = s.str();
+        }
+        next(stage_t::fetch, phase_t::end_of_scf);
+        return;
+    }
+    H0_ = std::make_unique<Hamiltonian0<double>>(potential);
+    next(stage_t::bands, phase_t::occupancies);
+}
+
+/* --------------------------------------------------- relaxation --------------------------------------------------- */
+
+Geometry
+Crystal::geometry() const
+{
+    auto& uc = ctx_->unit_cell();
+    Geometry g;
+    g.lattice = uc.lattice_vectors();
+    for (int ia = 0; ia < uc.num_atoms(); ia++) {
+        g.positions.push_back(uc.atom(ia).position());
+    }
+    return g;
+}
+
+void
+Crystal::set_geometry(Geometry const& g__)
+{
+    auto& uc                    = job_.input["unit_cell"];
+    uc["lattice_vectors_scale"] = 1.0;
+    uc["atom_coordinate_units"] = "lattice";
+    for (int i : {0, 1, 2}) {
+        for (int x : {0, 1, 2}) {
+            uc["lattice_vectors"][i][x] = g__.lattice(x, i);
+        }
+    }
+    int ia{0};
+    for (auto const& label : uc["atom_types"]) {
+        for (auto& a : uc["atoms"][label.get<std::string>()]) {
+            for (int x : {0, 1, 2}) {
+                a[x] = g__.positions[ia][x];
+            }
+            ia++;
+        }
+    }
+}
+
+nlohmann::json
+Crystal::checkpoint() const
+{
+    if (job_.task == job_task_t::energy || num_moves_ == 0) {
+        return nullptr;
+    }
+    return job_.input;
+}
+
+/// Plane-wave coefficients of the density of free (pseudo) atoms.
+static auto
+atomic_density(Simulation_context const& ctx__)
+{
+    auto q        = ctx__.gvec().shells_len();
+    auto const ff = ctx__.ri().ps_rho_->values(q, ctx__.comm());
+    return make_periodic_function<true>(ctx__.unit_cell(), ctx__.gvec(), ctx__.phase_factors_t(), ff);
+}
+
+/// Forces and stress; then decide what is next.
+void
+Crystal::end_of_scf()
+{
+    auto& uc = ctx_->unit_cell();
+    int na   = uc.num_atoms();
+    std::vector<r3::vector<double>> forces(na);
+    r3::matrix<double> stress;
+
+    bool with_so     = ctx_->so_correction();
+    bool with_forces = !with_so;
+    bool with_stress = !with_so && !ctx_->full_potential();
+    if (job_.task == job_task_t::energy) {
+        /* the same switches as in sirius.scf, but on by default */
+        if (job_.input["control"].contains("print_forces")) {
+            with_forces = with_forces && job_.input["control"]["print_forces"].get<bool>();
+        }
+        if (job_.input["control"].contains("print_stress")) {
+            with_stress = with_stress && job_.input["control"]["print_stress"].get<bool>();
+        }
+    }
+
+    double fsum{0}, ssum{0};
+    if (with_stress && (job_.task != job_task_t::relax_atoms)) {
+        Timer t(*this, "stress");
+        stress = dft_->stress().calc_stress_total();
+        for (int x : {0, 1, 2}) {
+            for (int y : {0, 1, 2}) {
+                ssum += std::abs(stress(x, y));
+            }
+        }
+    }
+    if (with_forces) {
+        Timer t(*this, "forces");
+        auto& f = dft_->forces().calc_forces_total();
+        for (int ia = 0; ia < na; ia++) {
+            for (int x : {0, 1, 2}) {
+                forces[ia][x] = f(x, ia);
+                fsum += std::abs(f(x, ia));
+            }
+        }
+    }
+    if (!std::isfinite(fsum) || !std::isfinite(ssum)) {
+        throw std::runtime_error("forces or stress are not finite numbers");
+    }
+
+    double etot = dft_->total_energy();
+
+    auto done = [&]() {
+        if (with_stress && job_.task == job_task_t::relax_atoms) {
+            Timer t(*this, "stress");
+            stress = dft_->stress().calc_stress_total();
+        }
+        make_result();
+        if (with_stress) {
+            for (int i : {0, 1, 2}) {
+                for (int j : {0, 1, 2}) {
+                    result_["stress"][i][j] = stress(j, i);
+                }
+            }
+        }
+        if (with_forces) {
+            for (int ia = 0; ia < na; ia++) {
+                result_["forces"][ia] = {forces[ia][0], forces[ia][1], forces[ia][2]};
+            }
+        }
+        if (with_so) {
+            result_["note"] = "forces and stress are not available with spin-orbit coupling";
+        }
+        next(bands_ ? stage_t::close : stage_t::host, phase_t::finish);
+    };
+
+    if (job_.task == job_task_t::energy) {
+        result_["status"] = scf_converged_ ? "ok" : "not_converged";
+        done();
+        return;
+    }
+
+    /* relaxation: same tolerances and the same meaning as in Lattice_relaxation */
+    auto& cfg       = ctx_->cfg().vcsqnm();
+    bool relax_cell = job_.task == job_task_t::relax_cell;
+    double ftol     = cfg.forces_tol();
+    double stol     = cfg.stress_tol();
+    bool relaxed    = fsum < ftol && (!relax_cell || ssum < stol);
+    int max_steps   = cfg.num_steps();
+    int const max_rebuilds{8};
+
+    nlohmann::json h;
+    h["energy"]    = etot;
+    h["forces"]    = fsum;
+    h["scf_steps"] = iter_;
+    if (relax_cell) {
+        h["stress"] = ssum;
+        h["volume"] = uc.omega();
+    }
+    history_.push_back(h);
+    num_relax_steps_++;
+
+    if (!scf_converged_) {
+        /* forces are wrong, there is no reason to go on */
+        result_["status"] = "not_converged";
+        done();
+        return;
+    }
+
+    if (last_point_ || (relaxed && fresh_)) {
+        result_["status"] = relaxed ? "ok" : "not_converged";
+        if (!relaxed) {
+            std::stringstream s;
+            s << "relaxation is not converged in " << num_relax_steps_ << " steps: sum of forces " << fsum
+              << " (target " << ftol << ")";
+            if (relax_cell) {
+                s << ", sum of stress " << ssum << " (target " << stol << ")";
+            }
+            result_["reason"] = s.str();
+        }
+        done();
+        return;
+    }
+
+    bool out_of_steps = num_relax_steps_ >= max_steps;
+
+    if (relaxed || out_of_steps || (fresh_ && num_rebuilds_ >= max_rebuilds)) {
+        /* final calculation with the basis, symmetry and k-points of the final geometry */
+        last_point_ = out_of_steps || num_rebuilds_ >= max_rebuilds;
+        if (fresh_) {
+            last_point_ = true;
+            num_relax_steps_--;
+            history_.erase(history_.size() - 1);
+            end_of_scf();
+            return;
+        }
+        if (single_) {
+            next(stage_t::host, phase_t::rebuild);
+            return;
+        }
+        save_state();
+        next(stage_t::close, phase_t::rebuild);
+        return;
+    }
+
+    /* next step */
+    Geometry g;
+    {
+        Timer t(*this, "optimizer");
+        if (!optimizer_) {
+            std::vector<int> zn(na);
+            for (int ia = 0; ia < na; ia++) {
+                zn[ia] = atomic_number(uc.atom(ia).type().symbol());
+            }
+            optimizer_ = std::make_unique<Geometry_optimizer>(geometry(), zn, relax_cell);
+        } else if (fresh_) {
+            optimizer_->restart();
+        }
+        g = optimizer_->step(etot, forces, stress);
+        int ia{0}, ja{0};
+        double d = shortest_distance(g, ia, ja);
+        if (d < 0.7) {
+            throw std::runtime_error("atoms overlap after a relaxation step");
+        }
+    }
+    move(g);
+}
+
+/// Go to the next geometry, keep the basis and the k-points.
+void
+Crystal::move(Geometry const& g__)
+{
+    Timer t(*this, "update_geometry");
+
+    auto& density = dft_->density();
+    auto& uc      = ctx_->unit_cell();
+
+    double omega0 = uc.omega();
+    mdarray<std::complex<double>, 1> atoms0;
+    if (!ctx_->full_potential()) {
+        atoms0 = atomic_density(*ctx_);
+    }
+
+    set_geometry(g__);
+    uc.set_lattice_vectors(g__.lattice);
+    for (int ia = 0; ia < uc.num_atoms(); ia++) {
+        uc.atom(ia).set_position(g__.positions[ia]);
+    }
+    dft_->update();
+    num_moves_++;
+    fresh_ = false;
+
+    if (single_) {
+        single_scf();
+        return;
+    }
+
+    /* density of atoms moves with the atoms, the rest is stretched with the cell */
+    double s    = omega0 / uc.omega();
+    auto atoms1 = atomic_density(*ctx_);
+    for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
+        for (int ig = 0; ig < ctx_->gvec().count(); ig++) {
+            auto& z = density.component(j).rg().f_pw_local(ig);
+            if (j == 0) {
+                z = s * (z - atoms0(ig)) + atoms1(ig);
+            } else {
+                z *= s;
+            }
+        }
+    }
+    density.rho().rg().f_pw_local(0) = uc.num_electrons() / uc.omega();
+    density.fft_transform(1);
+
+    if (uc.symmetry().size() < num_sym_start_) {
+        /* the set of k-points is not complete any more */
+        save_state();
+        next(stage_t::close, phase_t::rebuild);
+        return;
+    }
+
+    dft_->potential().generate(density, ctx_->use_symmetry(), true);
+    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    begin_scf(std::min(1e-4, ctx_->cfg().iterative_solver().energy_tolerance()));
+    next(stage_t::move, phase_t::occupancies);
+}
+
+void
+Crystal::save_state()
+{
+    Timer t(*this, "rebuild");
+
+    auto& density = dft_->density();
+    saved_        = std::make_unique<Saved_state>();
+    saved_->omega = ctx_->unit_cell().omega();
+    int ng        = ctx_->gvec().count();
+    for (int ig = 0; ig < ng; ig++) {
+        saved_->gvec.push_back(ctx_->gvec().gvec(gvec_index_t::local(ig)));
+    }
+    for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
+        std::vector<std::complex<double>> f(ng);
+        for (int ig = 0; ig < ng; ig++) {
+            f[ig] = density.component(j).rg().f_pw_local(ig);
+        }
+        saved_->f.push_back(std::move(f));
+    }
+    for (int ia = 0; ia < ctx_->unit_cell().num_atoms(); ia++) {
+        auto& dm = density.density_matrix(ia);
+        mdarray<std::complex<double>, 3> a({dm.size(0), dm.size(1), dm.size(2)});
+        copy(dm, a);
+        saved_->density_matrix.push_back(std::move(a));
+    }
+    if (ctx_->hubbard_correction()) {
+        auto& om   = density.occupation_matrix();
+        auto clone = [](mdarray<std::complex<double>, 3> const& src) {
+            mdarray<std::complex<double>, 3> a({src.size(0), src.size(1), src.size(2)});
+            copy(src, a);
+            return a;
+        };
+        for (int i = 0; i < om.num_atomic_levels(); i++) {
+            saved_->occ_local.push_back(clone(om.local(i)));
+        }
+        for (int i = 0; i < om.num_nonlocal(); i++) {
+            saved_->occ_nonlocal.push_back(clone(om.nonlocal(i)));
+        }
+    }
+    int ns = ctx_->num_spins();
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        auto& kp = *kset_->get<double>(ik);
+        Saved_state::K k;
+        k.vk = kp.vk();
+        for (int ig = 0; ig < kp.num_gkvec(); ig++) {
+            k.gvec.push_back(kp.gkvec().gvec(gvec_index_t::local(ig)));
+        }
+        k.wf = mdarray<std::complex<double>, 3>({kp.num_gkvec(), ctx_->num_bands(), ns});
+        for (int is = 0; is < ns; is++) {
+            for (int j = 0; j < ctx_->num_bands(); j++) {
+                auto src = &kp.spinor_wave_functions().pw_coeffs(0, wf::spin_index(is), wf::band_index(j));
+                std::copy(src, src + kp.num_gkvec(), &k.wf(0, j, is));
+            }
+        }
+        for (int is = 0; is < ctx_->num_spinors(); is++) {
+            for (int j = 0; j < ctx_->num_bands(); j++) {
+                k.energy.push_back(kp.band_energy(j, is));
+            }
+        }
+        saved_->kpoints.push_back(std::move(k));
+    }
+}
+
+void
+Crystal::restore_density()
+{
+    auto& density = dft_->density();
+    double s      = saved_->omega / ctx_->unit_cell().omega();
+    density.zero();
+    for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
+        for (size_t ig = 0; ig < saved_->gvec.size(); ig++) {
+            auto z  = saved_->f[j][ig] * s;
+            int ig1 = ctx_->gvec().index_by_gvec(saved_->gvec[ig]);
+            if (ig1 >= 0) {
+                density.component(j).rg().f_pw_local(ig1) = z;
+            }
+            if (ctx_->gvec().reduced()) {
+                /* another half of the sphere can be stored in the new set */
+                ig1 = ctx_->gvec().index_by_gvec(saved_->gvec[ig] * (-1));
+                if (ig1 >= 0) {
+                    density.component(j).rg().f_pw_local(ig1) = std::conj(z);
+                }
+            }
+        }
+    }
+    density.rho().rg().f_pw_local(0) = ctx_->unit_cell().num_electrons() / ctx_->unit_cell().omega();
+    for (int ia = 0; ia < ctx_->unit_cell().num_atoms(); ia++) {
+        copy(saved_->density_matrix[ia], density.density_matrix(ia));
+    }
+    if (ctx_->hubbard_correction()) {
+        auto& om = density.occupation_matrix();
+        om.init();
+        for (int i = 0; i < om.num_atomic_levels() && i < static_cast<int>(saved_->occ_local.size()); i++) {
+            copy(saved_->occ_local[i], om.local(i));
+        }
+        /* the list of neighbours could change with the geometry */
+        if (om.num_nonlocal() == static_cast<int>(saved_->occ_nonlocal.size())) {
+            for (int i = 0; i < om.num_nonlocal(); i++) {
+                if (om.nonlocal(i).size() == saved_->occ_nonlocal[i].size()) {
+                    copy(saved_->occ_nonlocal[i], om.nonlocal(i));
+                }
+            }
+        }
+    }
+    if (ctx_->use_symmetry()) {
+        symmetrize_field4d(density);
+    }
+    density.fft_transform(1);
+    density.generate_paw_density();
+}
+
+/// Take the wave-functions if all k-points are known.
+void
+Crystal::restore_wave_functions()
+{
+    wf_from_saved_ = false;
+    std::vector<Saved_state::K const*> src;
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        auto vk = kset_->get<double>(ik)->vk();
+        Saved_state::K const* found{nullptr};
+        for (auto const& k : saved_->kpoints) {
+            if ((k.vk - vk).length() < 1e-10) {
+                found = &k;
+            }
+        }
+        if (!found || static_cast<int>(found->wf.size(1)) != ctx_->num_bands()) {
+            return;
+        }
+        src.push_back(found);
+    }
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        auto& kp = *kset_->get<double>(ik);
+        auto& wf = kp.spinor_wave_functions();
+        for (int is = 0; is < ctx_->num_spins(); is++) {
+            wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, ctx_->num_bands()));
+        }
+        for (size_t ig = 0; ig < src[ik]->gvec.size(); ig++) {
+            int ig1 = kp.gkvec().index_by_gvec(src[ik]->gvec[ig]);
+            int ig2 = kp.gkvec().reduced() ? kp.gkvec().index_by_gvec(src[ik]->gvec[ig] * (-1)) : -1;
+            for (int is = 0; is < ctx_->num_spins(); is++) {
+                for (int j = 0; j < ctx_->num_bands(); j++) {
+                    auto z = src[ik]->wf(ig, j, is);
+                    if (ig1 >= 0) {
+                        wf.pw_coeffs(ig1, wf::spin_index(is), wf::band_index(j)) = z;
+                    }
+                    if (ig2 >= 0) {
+                        wf.pw_coeffs(ig2, wf::spin_index(is), wf::band_index(j)) = std::conj(z);
+                    }
+                }
+            }
+        }
+        int i{0};
+        for (int is = 0; is < ctx_->num_spinors(); is++) {
+            for (int j = 0; j < ctx_->num_bands(); j++) {
+                kp.band_energy(j, is, src[ik]->energy[i++]);
+            }
+        }
+    }
+    wf_from_saved_ = true;
+}
+
+/// New simulation context for the current geometry.
+void
+Crystal::rebuild()
+{
+    Timer t(*this, "rebuild");
+
+    num_rebuilds_++;
+    destroy_context();
+    create_context();
+    fresh_ = true;
+
+    if (single_) {
+        dft_->initial_state();
+        single_scf();
+        return;
+    }
+    device_bytes_ = Crystal_bands::device_bytes(*ctx_, *kset_);
+    host_bytes_   = estimate_host_bytes(*ctx_, *kset_);
+
+    restore_density();
+    restore_wave_functions();
+    saved_.reset();
+
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    begin_scf(std::min(1e-4, ctx_->cfg().iterative_solver().energy_tolerance()));
+    next(stage_t::open, phase_t::occupancies);
+}
+
+/* ----------------------------------------------------- result ----------------------------------------------------- */
+
+void
+Crystal::make_result()
+{
+    Timer t(*this, "result");
+
+    auto& uc                = ctx_->unit_cell();
+    auto d                  = dft_->serialize();
+    result_["energy"]       = d["energy"]["total"];
+    result_["free_energy"]  = d["energy"]["free"];
+    result_["energy_terms"] = d["energy"];
+    result_["efermi"]       = d["efermi"];
+    result_["band_gap"]     = d["band_gap"];
+    result_["num_atoms"]    = uc.num_atoms();
+    result_["volume"]       = uc.omega();
+    result_["num_symmetry"] = uc.symmetry().size();
+    result_["num_kpoints"]  = kset_->num_kpoints();
+    for (int i : {0, 1, 2}) {
+        auto v                        = uc.lattice_vector(i);
+        result_["lattice_vectors"][i] = {v[0], v[1], v[2]};
+    }
+    for (int ia = 0; ia < uc.num_atoms(); ia++) {
+        auto p                   = uc.atom(ia).position();
+        result_["positions"][ia] = {p[0], p[1], p[2]};
+        result_["atoms"][ia]     = uc.atom(ia).type().label();
+    }
+    if (ctx_->num_mag_dims()) {
+        auto m                            = dft_->density().get_magnetisation();
+        result_["magnetisation"]["total"] = {m[0].total, m[1].total, m[2].total};
+        for (int ia = 0; ia < uc.num_atoms(); ia++) {
+            result_["magnetisation"]["atoms"][ia] = {m[0].mt[ia], m[1].mt[ia], m[2].mt[ia]};
+        }
+    }
+    if (!single_) {
+        result_["density_residual"] = rms_;
+    }
+    if (job_.task != job_task_t::energy) {
+        result_["num_relax_steps"] = num_relax_steps_;
+        result_["num_basis_sets"]  = num_rebuilds_ + 1;
+        result_["relaxation"]      = history_;
+    }
+}
+
+void
+Crystal::finish()
+{
+    {
+        Timer t(*this, "finish");
+        optimizer_.reset();
+        saved_.reset();
+        destroy_context();
+    }
+    result_["num_scf_steps"] = num_scf_steps_;
+    timers_["total"]         = std::chrono::duration<double>(clock_t::now() - start_).count();
+    for (auto& e : timers_) {
+        result_["timings"][e.first] = std::round(e.second * 1e6) * 1e-6;
+    }
+    for (auto& e : counters_) {
+        result_["counters"][e.first] = e.second;
+    }
+    next(stage_t::done, phase_t::finish);
+}
+
+/* ------------------------------------------------- device stages ------------------------------------------------- */
+
+void
+Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__)
+{
+    auto t0 = clock_t::now();
+    for (auto c : crystals__) {
+        c->timers_["wait_device"] += std::chrono::duration<double>(t0 - c->ready_since_).count();
+    }
+
+    /* call f(c) and catch the errors of this crystal */
+    auto guarded = [](Crystal& c, auto&& f) {
+        if (c.failed_) {
+            return;
+        }
+        try {
+            f(c);
+        } catch (std::bad_alloc const&) {
+            c.fail("not enough memory on the device");
+        } catch (std::exception const& e) {
+            c.fail(e.what());
+        }
+    };
+
+    /* call f(requests) for all crystals together; if it throws, repeat for each crystal alone */
+    auto together = [&](auto&& make_request, auto&& f, auto&& use_answer) {
+        std::vector<Crystal*> list;
+        for (auto c : crystals__) {
+            if (!c->failed_) {
+                list.push_back(c);
+            }
+        }
+        if (list.empty()) {
+            return;
+        }
+        auto run = [&](std::vector<Crystal*> const& l) {
+            std::vector<decltype(make_request(*l[0]))> r;
+            for (auto c : l) {
+                r.push_back(make_request(*c));
+            }
+            f(r);
+            for (size_t i = 0; i < l.size(); i++) {
+                if (!r[i].error.empty()) {
+                    l[i]->fail(r[i].error);
+                } else {
+                    use_answer(*l[i], r[i]);
+                }
+            }
+        };
+        try {
+            run(list);
+        } catch (std::exception const&) {
+            for (auto c : list) {
+                guarded(*c, [&](Crystal& c) { run({&c}); });
+            }
+        }
+    };
+
+    auto band_request = [](Crystal& c) {
+        auto& itso = c.ctx_->cfg().iterative_solver();
+        Band_request r;
+        r.crystal         = c.bands_.get();
+        r.tolerance       = c.solver_tol_;
+        r.empty_tolerance = c.solver_tol_;
+        if (itso.type() == "davidson") {
+            r.empty_tolerance = std::max(c.solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
+        }
+        r.num_steps = itso.num_steps();
+        return r;
+    };
+
+    switch (stage__) {
+        case stage_t::open: {
+            for (auto c : crystals__) {
+                guarded(*c, [&](Crystal& c) {
+                    c.bands_ = std::make_unique<Crystal_bands>(backend__, *c.ctx_, *c.kset_);
+                    c.bands_->set_potential(*c.H0_);
+                    if (c.wf_from_saved_) {
+                        c.bands_->wave_functions_to_device();
+                    }
+                });
+            }
+            std::vector<Crystal*> list;
+            for (auto c : crystals__) {
+                if (!c->failed_ && !c->wf_from_saved_) {
+                    list.push_back(c);
+                }
+            }
+            if (!list.empty()) {
+                std::vector<Band_request> r;
+                for (auto c : list) {
+                    r.push_back(band_request(*c));
+                }
+                std::string error;
+                try {
+                    initialize_subspace(backend__, r);
+                } catch (std::exception const& e) {
+                    error = e.what();
+                }
+                for (size_t i = 0; i < list.size(); i++) {
+                    guarded(*list[i], [&](Crystal&) {
+                        if (!error.empty()) {
+                            std::vector<Band_request> r1{band_request(*list[i])};
+                            initialize_subspace(backend__, r1);
+                            r[i].error = r1[0].error;
+                        }
+                        if (!r[i].error.empty()) {
+                            throw std::runtime_error(r[i].error);
+                        }
+                    });
+                }
+            }
+            for (auto c : crystals__) {
+                c->wf_from_saved_ = false;
+                if (!c->failed_) {
+                    c->next(stage_t::bands, phase_t::occupancies);
+                }
+            }
+            break;
+        }
+        case stage_t::move: {
+            for (auto c : crystals__) {
+                guarded(*c, [&](Crystal& c) {
+                    c.bands_->update_geometry();
+                    c.next(stage_t::bands, phase_t::occupancies);
+                });
+            }
+            break;
+        }
+        case stage_t::bands: {
+            for (auto c : crystals__) {
+                guarded(*c, [&](Crystal& c) { c.bands_->set_potential(*c.H0_); });
+            }
+            together(
+                    band_request, [&](std::vector<Band_request>& r) { diagonalize(backend__, r); },
+                    [](Crystal& c, Band_request const& r) {
+                        c.counters_["h_applied"] += r.num_h_applied;
+                        c.next(stage_t::host, phase_t::occupancies);
+                    });
+            break;
+        }
+        case stage_t::density: {
+            together(
+                    [](Crystal& c) {
+                        Density_request r;
+                        r.crystal = c.bands_.get();
+                        r.density = &c.dft_->density();
+                        return r;
+                    },
+                    [&](std::vector<Density_request>& r) { generate_valence(backend__, r); },
+                    [](Crystal& c, Density_request const&) { c.next(stage_t::host, phase_t::potential); });
+            break;
+        }
+        case stage_t::fetch: {
+            for (auto c : crystals__) {
+                guarded(*c, [&](Crystal& c) {
+                    c.bands_->wave_functions_to_host();
+                    c.next(stage_t::host, phase_t::end_of_scf);
+                });
+            }
+            break;
+        }
+        case stage_t::close: {
+            for (auto c : crystals__) {
+                c->bands_.reset();
+                c->next(stage_t::host, c->failed_ ? phase_t::finish : c->phase_);
+            }
+            break;
+        }
+        default: {
+            RTE_THROW("this is not a device stage: " + to_string(stage__));
+        }
+    }
+
+    double t = std::chrono::duration<double>(clock_t::now() - t0).count();
+    for (auto c : crystals__) {
+        c->timers_["device_" + to_string(stage__)] += t;
+    }
+}
+
+} // namespace sirius::stacked
