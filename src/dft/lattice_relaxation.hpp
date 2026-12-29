@@ -18,6 +18,7 @@
 #include "core/json.hpp"
 #if defined(SIRIUS_VCSQNM)
 #include "vcsqnm/periodic_optimizer.hpp"
+#include "stacked/relax_hint.hpp"
 #endif
 
 namespace sirius {
@@ -33,8 +34,12 @@ class Lattice_relaxation
     {
     }
 
+    /// Relax atoms and, if the stress threshold is positive, the cell.
+    /** If a hint (see stacked/relax_hint.hpp) is given, it provides the initial Hessian and the steps are done by
+     *  stacked::Hinted_optimizer, otherwise by vcsqnm. */
     nlohmann::json
-    find(int max_num_steps__, double forces_thr__ = 1e-4, double stress_thr__ = -1e-4)
+    find(int max_num_steps__, double forces_thr__ = 1e-4, double stress_thr__ = -1e-4,
+         nlohmann::json const& hint__ = nlohmann::json())
     {
         nlohmann::json result;
 #if defined(SIRIUS_VCSQNM)
@@ -78,7 +83,10 @@ class Lattice_relaxation
         double lattice_weight    = inp.lattice_weight();
         double alpha0            = inp.alpha0();
         double eps_subsp         = inp.eps_subsp();
-        if (compute_forces && compute_stress) {
+        std::unique_ptr<stacked::Hinted_optimizer> hinted_opt;
+        if (compute_forces && !hint__.is_null()) {
+            hinted_opt = std::make_unique<stacked::Hinted_optimizer>(r, lat_a, lat_b, lat_c, compute_stress, hint__);
+        } else if (compute_forces && compute_stress) {
             geom_opt = std::make_unique<vcsqnm::PES_optimizer::periodic_optimizer>(
                     na, lat_a, lat_b, lat_c, initial_step_size, nhist_max, lattice_weight, alpha0, eps_subsp);
         } else if (compute_forces) {
@@ -145,6 +153,8 @@ class Lattice_relaxation
             }
 
             auto etot = result["energy"]["total"].get<double>();
+            /* forces and stress are derivatives of the free energy */
+            auto efree = result["energy"]["free"].get<double>();
 
             if (forces_converged && stress_converged) {
                 out << "lattice relaxation is converged in " << istep << " steps" << std::endl;
@@ -154,7 +164,11 @@ class Lattice_relaxation
             /*
              * compute new geometry
              */
-            if (compute_forces && compute_stress) {
+            if (hinted_opt && compute_stress) {
+                hinted_opt->step(r, efree, f, lat_a, lat_b, lat_c, stress);
+            } else if (hinted_opt) {
+                hinted_opt->step(r, efree, f);
+            } else if (compute_forces && compute_stress) {
                 geom_opt->step(r, etot, f, lat_a, lat_b, lat_c, stress);
             } else if (compute_forces) {
                 geom_opt->step(r, etot, f);
