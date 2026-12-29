@@ -7811,9 +7811,9 @@ sirius_create_md_extrapolation(void** md_handler__, bool const* wave_functions__
 {
     call_sirius(
             [&]() {
-                md::MDExtrapolation* md = new md::LinearWfcExtrapolation(get_value(wave_functions__, true),
-                                                                          get_value(density__, false));
-                *md_handler__           = new any_ptr(md);
+                md::MDExtrapolation* md =
+                        new md::LinearWfcExtrapolation(get_value(wave_functions__, true), get_value(density__, false));
+                *md_handler__ = new any_ptr(md);
             },
             error_code__);
 }
