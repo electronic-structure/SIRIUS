@@ -4,6 +4,10 @@ test_spline_2;test_rot_ylm;test_linalg;test_wf_ortho_1;test_serialize;test_mempo
 test_sht_lapl;test_sht;test_spheric_function;test_splindex;test_gaunt_coeff_1;test_gaunt_coeff_2;test_gaunt_coeff_3;\
 test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_meta_gga;test_external_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf")
 
+if(SIRIUS_USE_VCSQNM)
+  list(APPEND unit_tests "test_relax_hint")
+endif()
+
 foreach(name ${unit_tests})
   add_executable(${name} "${name}.cpp")
   target_link_libraries(${name} PRIVATE sirius_cxx)
