@@ -117,7 +117,8 @@ Energy::compute()
 
     auto lapw_basis = potential_.create_lapw_basis();
 
-    density_.generate<prec_t>(kset_, lapw_basis.get(), ctx.use_symmetry(), true /* add core */, true /* transform to rg */);
+    density_.generate<prec_t>(kset_, lapw_basis.get(), ctx.use_symmetry(), true /* add core */,
+                              true /* transform to rg */);
 
     potential_.generate(density_, ctx.use_symmetry(), true);
 
