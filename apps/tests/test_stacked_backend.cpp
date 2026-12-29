@@ -1331,6 +1331,11 @@ benchmark_stacked(Backend& b__, Bench_options o__)
     }
     std::printf("\n%i crystals, %i k-points, %i bands, %.0f plane waves, box of %.0f points, %.1f GB of arrays\n",
                 o__.crystals, o__.kpoints, nb, ngk_tot, nr_tot, bytes / 1e9);
+#if defined(SIRIUS_STACKED_CUDA_STANDIN)
+    if (b__.name() == "cuda") {
+        std::printf("NOT A GPU: this is the CPU stand-in for CUDA, the timings mean nothing\n");
+    }
+#endif
     std::printf("%-34s %10s %10s %12s %10s %8s\n", "call", "time [ms]", "jobs", "us per job", "TFlop/s", "launches");
 
     double dummy;
