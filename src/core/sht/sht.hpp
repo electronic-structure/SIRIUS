@@ -19,6 +19,7 @@
 #include <gsl/gsl_sf_coupling.h>
 #include <gsl/gsl_sf_legendre.h>
 #include <string.h>
+#include <array>
 #include <vector>
 #include <algorithm>
 
@@ -55,6 +56,14 @@ ClebschGordan(const int l, const double j, const double mj, const int spin);
 // error it is considered as integer so mj = 2 mj
 std::complex<double>
 calculate_U_sigma_m(const int l, const double j, const int mj, const int mp, const int sigma);
+
+/// Matrix element of one component of the unit vector between two real spherical harmonics.
+struct unit_vector_element
+{
+    int lm1;
+    int lm2;
+    double coef;
+};
 
 } // namespace sht
 
@@ -101,6 +110,13 @@ class SHT // TODO: better name
     /// Type of spherical grid (0: Lebedev-Laikov, 1: uniform).
     int mesh_type_{0};
 
+    /// Non-zero matrix elements of the x, y, z components of the unit vector.
+    std::array<std::vector<sht::unit_vector_element>, 3> unit_vector_rlm_;
+
+    /// Compute matrix elements of the unit vector.
+    void
+    init_unit_vector_rlm();
+
   public:
     /// Default constructor.
     SHT(device_t pu__, int lmax__, int mesh_type__ = 0);
@@ -108,6 +124,23 @@ class SHT // TODO: better name
     /// Check the transformations.
     void
     check() const;
+
+    /// Non-zero elements \f$ \langle R_{\ell_1 m_1} | \hat r_x | R_{\ell_2 m_2} \rangle \f$ of a unit vector component.
+    /** Only the elements with \f$ \ell_1 = \ell_2 \pm 1 \f$ don't vanish. They define the gradient of a function
+     *  expanded in real spherical harmonics:
+     *  \f[
+     *      \nabla f(r) R_{\ell m} =
+     *        \sum_{m'} \langle R_{\ell+1 m'} | \hat {\bf r} | R_{\ell m} \rangle
+     *        \Big( f'(r) - \frac{\ell}{r} f(r) \Big) R_{\ell+1 m'} +
+     *        \sum_{m'} \langle R_{\ell-1 m'} | \hat {\bf r} | R_{\ell m} \rangle
+     *        \Big( f'(r) + \frac{\ell+1}{r} f(r) \Big) R_{\ell-1 m'}
+     *  \f]
+     */
+    inline auto const&
+    unit_vector_rlm(int x__) const
+    {
+        return unit_vector_rlm_[x__];
+    }
 
     /// Perform a backward transformation from spherical harmonics to spherical coordinates.
     /** \f[

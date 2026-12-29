@@ -18,6 +18,7 @@
 #include <array>
 #include <typeinfo>
 #include "radial/spline.hpp"
+#include "radial/spline_derivative.hpp"
 #include "core/sht/sht.hpp"
 #include "core/math_tools.hpp"
 
@@ -610,19 +611,82 @@ gradient(Spheric_function<function_domain_t::spectral, std::complex<double>> con
     return g;
 }
 
+/// Radial part of the gradient in real spherical harmonics.
+/** For the first lmmax__ components of the function f' - l f / r (columns lm) and f' + (l + 1) f / r (columns
+ *  lmmax__ + lm) are computed. They contribute to the (l + 1) and (l - 1) components of the gradient. */
+inline auto
+gradient_radial_part(Spheric_function<function_domain_t::spectral, double> const& f__, int lmmax__)
+{
+    auto& rgrid  = f__.radial_grid();
+    int nr       = rgrid.num_points();
+    auto l_by_lm = sf::l_by_lm(sf::lmax(lmmax__));
+
+    mdarray<double, 2> result({2 * lmmax__, nr});
+    /* the second half of the result holds the derivatives at first */
+    spline_derivative(rgrid, lmmax__, &f__(0, 0), f__.angular_domain_size(), &result(lmmax__, 0), 2 * lmmax__);
+    for (int ir = 0; ir < nr; ir++) {
+        double const x_inv = rgrid.x_inv(ir);
+        double const* f    = &f__(0, ir);
+        double* up         = &result(0, ir);
+        double* dn         = &result(lmmax__, ir);
+        for (int lm = 0; lm < lmmax__; lm++) {
+            double const df = dn[lm];
+            double const fr = f[lm] * x_inv;
+            up[lm]          = df - l_by_lm[lm] * fr;
+            dn[lm]          = df + (l_by_lm[lm] + 1) * fr;
+        }
+    }
+    return result;
+}
+
+/// Add one component of the gradient to the first lmmax_out__ components of a function.
+inline void
+add_gradient_component(SHT const& sht__, int x__, mdarray<double, 2> const& radial_part__, int lmmax_out__,
+                       Spheric_function<function_domain_t::spectral, double>& g__)
+{
+    int lmmax_in = static_cast<int>(radial_part__.size(0) / 2);
+    /* select matrix elements; lm2 becomes an index in the array of radial parts */
+    std::vector<sht::unit_vector_element> elements;
+    for (auto e : sht__.unit_vector_rlm(x__)) {
+        if (e.lm1 < lmmax_out__ && e.lm2 < lmmax_in) {
+            if (e.lm1 < e.lm2) {
+                e.lm2 += lmmax_in;
+            }
+            elements.push_back(e);
+        }
+    }
+    for (int ir = 0; ir < g__.radial_grid().num_points(); ir++) {
+        double const* r = &radial_part__(0, ir);
+        double* g       = &g__(0, ir);
+        for (auto const& e : elements) {
+            g[e.lm1] += e.coef * r[e.lm2];
+        }
+    }
+}
+
+/// Gradient of the function in real spherical harmonics.
+/** The lmax of SHT must not be smaller than that of the function. */
+inline auto
+gradient(SHT const& sht__, Spheric_function<function_domain_t::spectral, double> const& f__)
+{
+    int lmmax = f__.angular_domain_size();
+    if (lmmax > sht__.lmmax()) {
+        RTE_THROW("lmax of SHT is too small");
+    }
+    auto radial_part = gradient_radial_part(f__, lmmax);
+    Spheric_vector_function<function_domain_t::spectral, double> g(lmmax, f__.radial_grid());
+    for (int x : {0, 1, 2}) {
+        g[x].zero();
+        add_gradient_component(sht__, x, radial_part, lmmax, g[x]);
+    }
+    return g;
+}
+
 /// Gradient of the function in real spherical harmonics.
 inline auto
 gradient(Spheric_function<function_domain_t::spectral, double> const& f__)
 {
-    int lmax = sf::lmax(f__.angular_domain_size());
-    SHT sht(device_t::CPU, lmax);
-    auto zf = convert(f__);
-    auto zg = gradient(zf);
-    Spheric_vector_function<function_domain_t::spectral, double> g(f__.angular_domain_size(), f__.radial_grid());
-    for (int x : {0, 1, 2}) {
-        g[x] = convert(zg[x]);
-    }
-    return g;
+    return gradient(SHT(device_t::CPU, sf::lmax(f__.angular_domain_size())), f__);
 }
 
 /// Divergence of the vector function in complex spherical harmonics.
@@ -640,19 +704,28 @@ divergence(Spheric_vector_function<function_domain_t::spectral, std::complex<dou
     return g;
 }
 
+/// Divergence of the vector function in real spherical harmonics.
+/** The lmax of SHT must not be smaller than that of the function. */
 inline auto
-divergence(Spheric_vector_function<function_domain_t::spectral, double> const& vf)
+divergence(SHT const& sht__, Spheric_vector_function<function_domain_t::spectral, double> const& vf__)
 {
-    Spheric_function<function_domain_t::spectral, double> g(vf.angular_domain_size(), vf.radial_grid());
+    int lmmax = vf__.angular_domain_size();
+    if (lmmax > sht__.lmmax()) {
+        RTE_THROW("lmax of SHT is too small");
+    }
+    Spheric_function<function_domain_t::spectral, double> g(lmmax, vf__.radial_grid());
     g.zero();
-
     for (int x : {0, 1, 2}) {
-        auto zf  = convert(vf[x]);
-        auto zf1 = gradient(zf);
-        auto f2  = convert(zf1[x]);
-        g += f2;
+        add_gradient_component(sht__, x, gradient_radial_part(vf__[x], lmmax), lmmax, g);
     }
     return g;
+}
+
+/// Divergence of the vector function in real spherical harmonics.
+inline auto
+divergence(Spheric_vector_function<function_domain_t::spectral, double> const& vf__)
+{
+    return divergence(SHT(device_t::CPU, sf::lmax(vf__.angular_domain_size())), vf__);
 }
 
 } // namespace sirius
