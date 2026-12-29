@@ -5780,7 +5780,7 @@ sirius_nlcg_params(void* const* gs_handler__, void* const* ks_handler__, double 
 
                 sirius::Energy energy(kset, density, potential);
 
-                sirius::Hamiltonian0<double> H0(potential, false);
+                sirius::Hamiltonian0<double> H0(potential);
 
                 sirius::UltrasoftPrecond us_precond(kset, ctx, H0.Q());
                 sirius::Overlap_operators<sirius::S_k<std::complex<double>>> S(kset, ctx, H0.Q());
