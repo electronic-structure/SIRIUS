@@ -32,6 +32,7 @@ struct task_t
     static const int ground_state_new_vcrelax = 6;
     static const int fixed_mag                = 7;
     static const int plot_wf                  = 8;
+    static const int molecular_dynamics       = 9;
 };
 
 void
@@ -148,6 +149,23 @@ compare_with_reference(Simulation_context& ctx, json const& result, std::string 
             ctx.comm().abort(5);
         }
     }
+    if (result.count("md_steps") && dict_ref["ground_state"].count("md_steps")) {
+        auto& s1 = result["md_steps"];
+        auto& s2 = dict_ref["ground_state"]["md_steps"];
+        bool ok  = (s1.size() == s2.size());
+        for (size_t i = 0; ok && i < s1.size(); i++) {
+            /* a worse initial guess does not change the converged result, therefore the first residual of the density
+             * is also checked; it can be smaller than the reference value */
+            ok = std::abs(s1[i]["energy"].get<double>() - s2[i]["energy"].get<double>()) < 1e-5 &&
+                 s1[i]["initial_rms"].get<double>() < 1.5 * s2[i]["initial_rms"].get<double>();
+        }
+        if (!ok) {
+            std::cout << "MD steps are different!" << std::endl;
+            std::cout << "  reference: " << s2 << "\n";
+            std::cout << "  computed: " << s1 << "\n";
+            ctx.comm().abort(6);
+        }
+    }
     if (result.count("stress") && dict_ref["ground_state"].count("stress")) {
         double diff{0};
         auto s1 = result["stress"].get<std::vector<std::vector<double>>>();
@@ -240,6 +258,12 @@ ground_state(Simulation_context& ctx, int task_id, cmd_args const& args, int wri
                           << "+---------------------------------------------------------+" << std::endl;
                 break;
             }
+            case task_t::molecular_dynamics: {
+                ctx.out() << "+--------------------+" << std::endl
+                          << "| molecular dynamics |" << std::endl
+                          << "+--------------------+" << std::endl;
+                break;
+            }
             default: {
                 break;
             }
@@ -316,6 +340,19 @@ ground_state(Simulation_context& ctx, int task_id, cmd_args const& args, int wri
         case task_t::ground_state_new_vcrelax: {
             result = lr.find(ctx.cfg().vcsqnm().num_steps(), ctx.cfg().vcsqnm().forces_tol(),
                              ctx.cfg().vcsqnm().stress_tol());
+            break;
+        }
+        case task_t::molecular_dynamics: {
+            auto extrapolate = args.value<std::string>("extrapolate", "wf+rho");
+            std::unique_ptr<md::MDExtrapolation> extrapolation;
+            if (extrapolate == "wf" || extrapolate == "rho" || extrapolate == "wf+rho") {
+                extrapolation = std::make_unique<md::LinearWfcExtrapolation>(extrapolate != "rho", extrapolate != "wf");
+            } else if (extrapolate != "none") {
+                RTE_THROW("wrong type of extrapolation: " + extrapolate);
+            }
+            result           = lr.md(args.value<int>("num_md_steps", 5), args.value<double>("dt2_over_m", 0.01),
+                                     extrapolation.get());
+            result["forces"] = get_forces(dft);
             break;
         }
         default: {
@@ -670,7 +707,8 @@ run_tasks(Task_input& input)
         case task_t::ground_state_new:
         case task_t::ground_state_restart:
         case task_t::ground_state_new_relax:
-        case task_t::ground_state_new_vcrelax: {
+        case task_t::ground_state_new_vcrelax:
+        case task_t::molecular_dynamics: {
             run_gs_task(input, task_id);
             break;
         }
@@ -703,6 +741,9 @@ main(int argn, char** argv)
                    {"task=", "{int} task id"},
                    {"aiida_output", "write output for AiiDA"},
                    {"test_against=", "{string} json file with reference values"},
+                   {"num_md_steps=", "{int} number of molecular dynamics steps"},
+                   {"dt2_over_m=", "{double} square of the time step divided by the mass of the atoms (a.u.)"},
+                   {"extrapolate=", "{string} initial guess of the MD steps: none, wf, rho or wf+rho"},
                    {"repeat_update=", "{int} number of times to repeat update()"},
                    {"fpe", "enable check of floating-point exceptions using GNUC library"},
                    {"control.processing_unit=", ""},

@@ -48,3 +48,9 @@ salloc -N4 -C gpu --time=60:00 -A csstaff
 | test32 | SrVO3   | \[2, 2, 2\] | USPP, PAW & NC | GGA (PBE)| non-magnetic | testing the parsing of UPF v2 files with pugixml |
 | test33 | Fe      | \[4, 4, 4\] | full-potential | GGA (PBE)| non-collinear | test non-collinear magnetic ground state |
 
+Molecular dynamics tests are run only by `ctest`, because they need additional command line arguments (see `apps/mini_app/CMakeLists.txt`).
+They compare the total energy of each step and check that the first density residual of each step, i.e. the quality of the extrapolated initial guess, does not get worse.
+
+| Folder | Structure | K-points | Potential type | XC type | Magnetism | Remarks |
+|-|-|-|-|-|-|-|
+| md01 | Fe | \[2, 2, 2\] | USPP | LDA (PZ) | FM collinear | - displaced atom, 5 steps <br> - extrapolation of wave-functions (`wf`) <br> - extrapolation of wave-functions and density (`wf_rho`) |

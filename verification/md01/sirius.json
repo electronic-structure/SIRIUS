@@ -1,0 +1,53 @@
+{
+    "control" : {
+        "processing_unit" : "cpu",
+        "verbosity" : 1
+    },
+
+    "parameters" : {
+        "electronic_structure_method" : "pseudopotential",
+        "xc_functionals" : ["XC_LDA_X", "XC_LDA_C_PZ"],
+        "smearing_width" : 0.02,
+        "use_symmetry" : true,
+        "num_mag_dims" : 1,
+        "gk_cutoff" : 6.0,
+        "pw_cutoff" : 25.00,
+        "energy_tol" : 1e-8,
+        "density_tol" : 1e-6,
+        "num_dft_iter" : 100,
+        "ngridk" : [2, 2, 2]
+    },
+
+    "iterative_solver" : {
+        "energy_tolerance" : 1e-8,
+        "residual_tolerance" : 1e-6,
+        "num_steps" : 20,
+        "subspace_size" : 4,
+        "type" : "davidson",
+        "converge_by_energy" : 1
+    },
+
+    "mixer" : {
+        "beta" : 0.5,
+        "max_history" : 6,
+        "use_hartree" : true
+    },
+
+    "unit_cell" : {
+        "lattice_vectors" : [
+            [5.5415878223, 0, 0],
+            [0, 5.5415878223, 0],
+            [0, 0, 5.5415878223]
+        ],
+        "atom_types" : ["Fe"],
+        "atom_files" : {
+            "Fe" : "fe_lda_v1.5.uspp.F.UPF.json"
+        },
+        "atoms" : {
+            "Fe" : [
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                [0.47, 0.52, 0.53, 0.0, 0.0, 1.0]
+            ]
+        }
+    }
+}

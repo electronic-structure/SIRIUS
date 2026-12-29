@@ -15,6 +15,7 @@
 #define __LATTICE_RELAXATION_HPP__
 
 #include "dft_ground_state.hpp"
+#include "md_extrapolation.hpp"
 #include "core/json.hpp"
 #if defined(SIRIUS_VCSQNM)
 #include "vcsqnm/periodic_optimizer.hpp"
@@ -178,6 +179,68 @@ class Lattice_relaxation
 #else
         RTE_THROW("not compiled with vcsqnm support");
 #endif
+        return result;
+    }
+
+    /// Move the atoms with a constant time step, starting at rest.
+    /** Verlet integration with the same mass M for all atoms:
+     *  \f[
+     *    {\bf r}_{n+1} = 2 {\bf r}_{n} - {\bf r}_{n-1} + \frac{\Delta t^2}{M} {\bf F}_{n}
+     *  \f]
+     *  This is not meant for production runs. It provides a smooth trajectory to test the initial guess for the next
+     *  time step; the steps of the geometry optimization are too irregular for that.
+     *
+     *  \param [in] num_steps__     Number of ground state calculations.
+     *  \param [in] dt2_over_m__    Square of the time step divided by the mass in atomic units.
+     *  \param [in] extrapolation__ Generates the initial guess; if it is null, the last density and wave-functions are
+     *                              used.
+     *  \return Result of the last ground state calculation and a summary of all steps in "md_steps". */
+    nlohmann::json
+    md(int num_steps__, double dt2_over_m__, md::MDExtrapolation* extrapolation__)
+    {
+        auto& ctx    = const_cast<Simulation_context&>(dft_.ctx());
+        auto& uc     = ctx.unit_cell();
+        auto& inp    = ctx.cfg().parameters();
+        const int na = uc.num_atoms();
+
+        nlohmann::json result;
+        auto steps = nlohmann::json::array();
+
+        /* Cartesian displacements of the atoms in the last step */
+        std::vector<r3::vector<double>> dr(na);
+
+        for (int istep = 0; istep < num_steps__; istep++) {
+            RTE_OUT(ctx.out()) << "MD step " << istep + 1 << " out of " << num_steps__ << std::endl;
+
+            result = dft_.find(inp.density_tol(), inp.energy_tol(), ctx.cfg().iterative_solver().energy_tolerance(),
+                               inp.num_dft_iter(), false);
+            if (!result["converged"].get<bool>()) {
+                RTE_THROW("ground state is not converged");
+            }
+            auto& forces = dft_.forces().calc_forces_total();
+
+            steps.push_back({{"energy", result["energy"]["total"]},
+                             {"initial_rms", result["rms_history"][0]},
+                             {"num_scf_iterations", result["rms_history"].size()}});
+
+            if (istep + 1 == num_steps__) {
+                break;
+            }
+            if (extrapolation__) {
+                extrapolation__->push_back_history(dft_.k_point_set(), dft_.density(), dft_.potential());
+            }
+            for (int ia = 0; ia < na; ia++) {
+                for (int x : {0, 1, 2}) {
+                    dr[ia][x] += (istep == 0 ? 0.5 : 1.0) * dt2_over_m__ * forces(x, ia);
+                }
+                uc.atom(ia).set_position(uc.atom(ia).position() + uc.get_fractional_coordinates(dr[ia]));
+            }
+            dft_.update();
+            if (extrapolation__) {
+                extrapolation__->extrapolate(dft_.k_point_set(), dft_.density(), dft_.potential());
+            }
+        }
+        result["md_steps"] = steps;
         return result;
     }
 };
