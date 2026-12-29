@@ -2296,6 +2296,9 @@ sirius_set_atom_type_hubbard(void* const* handler__, char const* label__, int co
                     // let's build the local hubbard section instead
                     //
 
+                    // TODO: only J__[0] is passed on; J__[1] (B or E2) and J__[2] (E3) are ignored and
+                    // Atom_type::read_hubbard_input() uses their default values
+
                     json elem;
 
                     elem["atom_type"]               = label__;
