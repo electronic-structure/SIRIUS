@@ -107,8 +107,10 @@ $ spack build-env $SPEC -- make -j$(nproc)
 
 ### Code formatting
 The C++ sources are formatted with `clang-format`, which is run through [pre-commit](https://pre-commit.com). The same
-check runs in CI for each pull request. Install `pre-commit` (e.g. `pip install pre-commit`) and enable the hook once per clone:
+check runs in CI for each pull request. Install `pre-commit`, e.g. with [uv](https://docs.astral.sh/uv/), and enable the hook
+once per clone:
 ```bash
+$ uv tool install pre-commit
 $ pre-commit install --allow-missing-config
 ```
 `pre-commit` downloads the required version of `clang-format` by itself. With `--allow-missing-config`, commits still work
