@@ -101,7 +101,7 @@ struct Fft_piece
 /* short transforms */
 
 /// cos(2 pi k / r) for the products of short transforms.
-constexpr double
+STACKED_CONSTEXPR double
 dft_cos(int r, int k)
 {
     if (r == 6) {
@@ -123,7 +123,7 @@ dft_cos(int r, int k)
 }
 
 /// sin(2 pi k / r) for the products of short transforms.
-constexpr double
+STACKED_CONSTEXPR double
 dft_sin(int r, int k)
 {
     if (r == 6) {

@@ -28,7 +28,7 @@ constexpr int tile_threads = 64;
 /// Shared memory in complex numbers: tiles of A and B.
 constexpr int tile_shared = 2 * tile_size * tile_size;
 
-constexpr int
+STACKED_CONSTEXPR int
 num_tiles(int n)
 {
     return (n + tile_size - 1) / tile_size;

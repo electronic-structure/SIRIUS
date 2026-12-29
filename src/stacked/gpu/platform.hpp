@@ -33,9 +33,11 @@
 
 #if defined(__CUDACC__)
 #define STACKED_DEVICE __device__ __forceinline__
+#define STACKED_CONSTEXPR __host__ __device__ constexpr
 #define STACKED_UNROLL _Pragma("unroll")
 #else
 #define STACKED_DEVICE inline
+#define STACKED_CONSTEXPR constexpr
 #define STACKED_UNROLL
 #endif
 
