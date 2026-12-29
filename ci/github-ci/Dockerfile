@@ -23,9 +23,10 @@ RUN apt -y install libomp-19-dev
 #    tar zxvf cmake.tar.gz --strip-components=1 -C /usr
 
 # get latest version of spack
-RUN git clone -b releases/v1.0 https://github.com/spack/spack.git
+RUN git clone -b releases/v1.2 https://github.com/spack/spack.git
 
 RUN git clone https://github.com/spack/spack-packages.git
+# 8 January 2026
 RUN git -C spack-packages checkout 5f20b9190596e0b875141e8cee03f0d3847ad65c
 RUN spack repo set --destination /spack-packages --scope system builtin
 
