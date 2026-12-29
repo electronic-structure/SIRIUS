@@ -729,9 +729,7 @@ class Backend_cuda : public Backend
             while (max_bands > 1 && piece_bytes(max_bands) > limit) {
                 max_bands /= 2;
             }
-            if (piece_bytes(max_bands) > limit) {
-                throw std::bad_alloc();
-            }
+            /* a single band larger than this limit still gets its chance in work_allocate() */
 
             for (int first = 0; first < e.nvec; first += max_bands) {
                 p.nband = std::min(max_bands, e.nvec - first);
