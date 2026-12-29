@@ -309,7 +309,7 @@ LinearWfcExtrapolation::push_back_history(K_point_set& kset__, Density const& de
     if (extrapolate_rho_ && !ctx.full_potential()) {
         rho_.push_back_history(density__);
     }
-    if (!extrapolate_wf_ || !is_supported(ctx)) {
+    if (!(extrapolate_wf_ || extrapolate_rho_) || !is_supported(ctx)) {
         history_.clear();
         return;
     }
@@ -327,7 +327,8 @@ LinearWfcExtrapolation::push_back_history(K_point_set& kset__, Density const& de
     }
 
     history_.push_front(std::move(state));
-    if (history_.size() > 2) {
+    /* a single state is only re-orthonormalized at the new positions */
+    if (history_.size() > (extrapolate_wf_ ? 2 : 1)) {
         history_.pop_back();
     }
 }

@@ -7794,7 +7794,7 @@ sirius_create_md_extrapolation:
     wave_functions:
       type: bool
       attr: in, optional
-      doc: Extrapolate wave-functions and subspace Hamiltonian (default is true).
+      doc: Extrapolate wave-functions and subspace Hamiltonian; otherwise the last wave-functions are used (default is true).
     density:
       type: bool
       attr: in, optional

@@ -7423,7 +7423,7 @@ end subroutine sirius_get_xc_geometry_derivatives
 !
 !> @brief Create an object for the extrapolation of wave-functions and density between molecular dynamics steps.
 !> @param [out] md_handler Handler of the newly created MD extrapolation object.
-!> @param [in] wave_functions Extrapolate wave-functions and subspace Hamiltonian (default is true).
+!> @param [in] wave_functions Extrapolate wave-functions and subspace Hamiltonian; otherwise the last wave-functions are used (default is true).
 !> @param [in] density Extrapolate density and magnetization instead of computing them from the wave-functions (default is false).
 !> @param [out] error_code Error code.
 subroutine sirius_create_md_extrapolation(md_handler,wave_functions,density,error_code)

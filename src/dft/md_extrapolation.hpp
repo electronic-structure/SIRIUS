@@ -109,7 +109,9 @@ class LinearDensityExtrapolation
  *  band energies. With a finite smearing width the same is true for f(H).
  *
  *  Optionally, the density computed from the extrapolated wave-functions is replaced by the extrapolated density, see
- *  LinearDensityExtrapolation. Both can be used independently.
+ *  LinearDensityExtrapolation. Both can be used independently. If only the density is extrapolated, the last
+ *  wave-functions are kept and re-orthonormalized: together with an accurate density they are a much better guess than
+ *  atomic orbitals.
  */
 class LinearWfcExtrapolation : public MDExtrapolation
 {
