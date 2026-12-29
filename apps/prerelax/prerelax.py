@@ -9,7 +9,8 @@
 
     prerelax.py in.jsonl out.jsonl --model orb --device cuda
 
-Every line of the stream is a sirius.json dictionary (or a path to one) with the additional keys "id" and "task".
+Every line of the stream is a sirius.json dictionary (or {"path": ..} of one) with the additional keys "id" and "task",
+as for sirius.stream.
 Lattice and positions of the crystals that ask for a relaxation are improved with a machine-learned potential, many
 crystals per model call. Two keys are added to the line:
 
@@ -33,8 +34,8 @@ import numpy as np
 BOHR = 0.52917721067  # Angstrom
 HA2EV = 27.21138505
 
-TASK_RELAX_ATOMS = 5
-TASK_RELAX_CELL = 6
+# names of sirius.stream and numbers of sirius.scf
+TASKS = {"relax_atoms": "relax_atoms", "relax_cell": "relax_cell", "5": "relax_atoms", "6": "relax_cell"}
 
 GPA = 0.0062415091258832585  # eV/A^3
 
@@ -86,6 +87,12 @@ def _element_of_file(fname):
         return m.group(1).capitalize() if m else None
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
+
+
+def relaxation_task(entry, default=None):
+    """'relax_atoms', 'relax_cell' or None if the crystal is not to be relaxed."""
+    task = entry.get("task", default)
+    return TASKS.get(str(task).lower().replace("-", "_").replace(" ", "_"))
 
 
 class Crystal:
@@ -475,10 +482,8 @@ def make_hint(modes, h, source, model_name):
     }
 
 
-def prerelax(crystal, inp, model, opt):
+def prerelax(crystal, inp, model, opt, relax_cell=True):
     """Generator for one crystal: yields lists of geometries, receives lists of results, returns the new dictionary."""
-    task = inp.get("task")
-    relax_cell = task == TASK_RELAX_CELL
     note = {"status": "kept", "model": model.name}
     cautions = []
     out = dict(inp)
@@ -601,35 +606,53 @@ def _check_result(crystal, z, kinds, n_ops, modes, q, lattice, pos, frac, e0, e1
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def merge(target, patch):
+    """RFC 7396, the same as in sirius.stream."""
+    if not isinstance(patch, dict):
+        return patch
+    target = dict(target) if isinstance(target, dict) else {}
+    for k, v in patch.items():
+        if v is None:
+            target.pop(k, None)
+        else:
+            target[k] = merge(target.get(k), v)
+    return target
+
+
+def absolute_species(entry, folder):
+    """Make the names of species files independent of the place of the stream."""
+    files = entry.get("unit_cell", {}).get("atom_files", {})
+    if files:
+        entry["unit_cell"]["atom_files"] = {
+            k: v if "{" in v else os.path.normpath(os.path.join(os.path.abspath(folder), v)) for k, v in files.items()
+        }
+
+
 def read_entry(line, base_dir):
-    """Input dictionary of a line. Files are read and their relative paths made absolute."""
-    text = line.strip()
-    entry = json.loads(text) if text[:1] in '{["' else text
-    extra = {}
-    if isinstance(entry, dict) and "unit_cell" not in entry:
-        for key in ("input", "path", "file"):
-            if isinstance(entry.get(key), str):
-                extra = {k: v for k, v in entry.items() if k != key}
-                entry = entry[key]
-                break
-    if isinstance(entry, str):
-        fname = os.path.join(base_dir, entry)
-        with open(fname) as f:
-            entry = json.load(f)
-        base_dir = os.path.dirname(os.path.abspath(fname))
-        files = entry.get("unit_cell", {}).get("atom_files", {})
-        for k, v in files.items():
-            files[k] = os.path.join(base_dir, v)
-        entry.update(extra)
+    """Input dictionary of a line and the folder of its species files.
+
+    A line with "path" (a file or a folder with sirius.json) is replaced by the content of the file, its other keys are
+    merged over it.
+    """
+    entry = json.loads(line)
     if not isinstance(entry, dict):
         raise ValueError("not a dictionary")
+    if "path" in entry:
+        fname = os.path.join(base_dir, entry["path"])
+        if os.path.isdir(fname):
+            fname = os.path.join(fname, "sirius.json")
+        with open(fname) as f:
+            content = json.load(f)
+        entry = merge(content, {k: v for k, v in entry.items() if k != "path"})
+        base_dir = os.path.dirname(os.path.abspath(fname))
+        absolute_species(entry, base_dir)
     return entry, base_dir
 
 
 class Job:
     """One line of the stream on its way through the batch."""
 
-    def __init__(self, line, base_dir, model, opt, tasks):
+    def __init__(self, line, base_dir, model, opt, default_task, move):
         self.output = line.rstrip("\n")
         self.gen = None
         self.request = None
@@ -639,16 +662,19 @@ class Job:
         self.model = model
         try:
             self.inp, base = read_entry(line, base_dir)
+            if move:
+                absolute_species(self.inp, base)
         except (ValueError, OSError, AttributeError, TypeError) as e:
             # the engine has to report it
             self.reason = str(e)
             return
-        if self.inp.get("task") not in tasks:
+        task = relaxation_task(self.inp, default_task)
+        if task is None:
             self.status, self.reason = "kept", "task is not a relaxation"
             self._write(dict(self.inp, prerelax={"status": "kept", "reason": self.reason}))
             return
         try:
-            self.gen = prerelax(Crystal(self.inp, base), self.inp, model, opt)
+            self.gen = prerelax(Crystal(self.inp, base), self.inp, model, opt, task == "relax_cell")
             self._advance(None)
         except Exception as e:
             self._refuse(e)
@@ -714,8 +740,11 @@ def evaluate(model, geometries, max_atoms):
     return results
 
 
-def run_stream(lines, model, opt=None, base_dir=".", max_atoms=1000, tasks=(5, 6), log=None):
-    """Generator over the output lines, in the order of the input."""
+def run_stream(lines, model, opt=None, base_dir=".", max_atoms=1000, default_task=None, move=False, log=None):
+    """Generator over the output lines, in the order of the input.
+
+    default_task is for lines without "task"; with move the names of species files are made absolute.
+    """
     opt = opt or Options()
     lines = iter(lines)
     queue = []  # jobs in input order; finished ones wait here for their turn
@@ -730,7 +759,7 @@ def run_stream(lines, model, opt=None, base_dir=".", max_atoms=1000, tasks=(5, 6
                 break
             if not line.strip():
                 continue
-            job = Job(line, base_dir, model, opt, tasks)
+            job = Job(line, base_dir, model, opt, default_task, move)
             queue.append(job)
             if not job.done:
                 active.append(job)
@@ -764,7 +793,7 @@ def main(argv=None):
     p.add_argument("--device", default="cpu", help="cpu or cuda (default: %(default)s)")
     p.add_argument("--dtype", default=None, help="float64 or float32 (default: that of the model)")
     p.add_argument("--max-atoms", type=int, default=1000, help="atoms per model call (default: %(default)s)")
-    p.add_argument("--tasks", default="5,6", help="tasks to work on (default: %(default)s)")
+    p.add_argument("--task", default="energy", help="task of lines without \"task\", as for sirius.stream")
     p.add_argument("--no-hessian", action="store_true", help="do not write relax_hint")
     p.add_argument("--hessian-only", action="store_true", help="write relax_hint but keep all geometries")
     p.add_argument("--any-functional", action="store_true", help="also move crystals with an unknown XC functional")
@@ -791,8 +820,10 @@ def main(argv=None):
     fin = sys.stdin if a.input == "-" else open(a.input)
     fout = sys.stdout if a.output == "-" else open(a.output, "w")
     base = "." if a.input == "-" else os.path.dirname(os.path.abspath(a.input))
+    # names of species files are relative to the folder of the stream
+    move = a.output == "-" or os.path.dirname(os.path.abspath(a.output)) != os.path.abspath(base)
     with fin, fout:
-        for line in run_stream(fin, model, opt, base, a.max_atoms, tuple(int(t) for t in a.tasks.split(",")), log):
+        for line in run_stream(fin, model, opt, base, a.max_atoms, a.task, move, log):
             fout.write(line + "\n")
             fout.flush()
     print(", ".join(f"{v} {k}" for k, v in sorted(count.items())), file=sys.stderr)

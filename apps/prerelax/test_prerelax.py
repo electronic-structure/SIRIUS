@@ -275,7 +275,7 @@ def unchanged(d, out, status="refused"):
 
 
 def test_unreadable_lines_pass_unchanged():
-    lines = ["{broken", "no_such_file.json", '"other.json"', "[1, 2]"]
+    lines = ["{broken", '{"path": "no_such_file.json"}', '"text"', "[1, 2]", '{"path": 3}']
     assert list(pr.run_stream(lines, MorseModel())) == lines
 
 
@@ -380,13 +380,25 @@ def test_paths_and_main(tmp_path, monkeypatch):
     del d["id"], d["task"]
     d["unit_cell"]["atom_files"] = {"Na": "na.json", "Cl": "cl.json"}
     (tmp_path / "a" / "sirius.json").write_text(json.dumps(d))
-    lines = ["a/sirius.json", json.dumps({"id": 7, "task": 6, "path": "a/sirius.json"})]
+    lines = [json.dumps({"path": "a/sirius.json"})]
+    over = {"parameters": {"ngridk": [3, 3, 3]}}
+    lines.append(json.dumps({"id": 7, "task": "relax_cell", "path": "a/sirius.json", **over}))
+    lines.append(json.dumps({"id": 8, "task": "relax-cell", "path": "a"}))
     (tmp_path / "in.jsonl").write_text("\n".join(lines) + "\n\n")
     assert pr.main([str(tmp_path / "in.jsonl"), str(tmp_path / "out.jsonl"), "--model", "morse"]) == 0
     out = [json.loads(l) for l in open(tmp_path / "out.jsonl")]
-    assert len(out) == 2
+    assert len(out) == 3
     assert out[0]["prerelax"]["status"] == "kept"  # no task
     assert out[1]["id"] == 7 and out[1]["prerelax"]["status"] == "relaxed"
+    assert out[1]["parameters"] == {"xc_functionals": PBE, "ngridk": [3, 3, 3]}
+    assert out[2]["prerelax"]["status"] == "relaxed" and "path" not in out[2]
+    # the species files are found also when the stream moves to another folder
+    d = nacl(task="relax_cell")
+    d["unit_cell"]["atom_files"] = {"Na": "a/na.json", "Cl": "a/cl.json"}
+    (tmp_path / "in.jsonl").write_text(json.dumps(d))
+    pr.main([str(tmp_path / "in.jsonl"), str(tmp_path / "a" / "out.jsonl"), "--model", "morse"])
+    moved = json.loads((tmp_path / "a" / "out.jsonl").read_text())
+    assert moved["unit_cell"]["atom_files"]["Cl"] == str(tmp_path / "a" / "cl.json")
     assert out[1]["unit_cell"]["atom_files"]["Na"] == str(tmp_path / "a" / "na.json")
 
 

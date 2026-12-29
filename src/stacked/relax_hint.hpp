@@ -24,16 +24,136 @@
 namespace sirius {
 namespace stacked {
 
+/// Hessian of a cheap model from the "relax_hint" entry of the stream, as a full matrix.
+/** \param [in] hint__   the entry "relax_hint", see apps/prerelax/README.md; the matrix is meant for the geometry of
+ *                       the same line. Null or empty: the guess is returned.
+ *  \param [in] na__     number of atoms; they are ordered as in Unit_cell.
+ *  \param [in] cell__   false if the variables have no strain.
+ *  \param [in] guess__  positive definite matrix that is used in the directions which the model says nothing about, so
+ *                       that nothing the DFT forces ask for is ever frozen.
+ *  \return Positive definite, symmetric matrix of the variables of Geometry_optimizer: 3 * na Cartesian positions in
+ *          the reference cell (bohr), then the strain xx, yy, zz, sqrt(2) yz, sqrt(2) xz, sqrt(2) xy. Unit: Ha.
+ *
+ *  Throws std::runtime_error if the hint doesn't fit to the crystal. */
+inline std::vector<double>
+hessian_from_hint(nlohmann::json const& hint__, int na__, bool cell__, std::vector<double> const& guess__)
+{
+    if (hint__.is_null() || hint__.empty()) {
+        return guess__;
+    }
+    int const n = 3 * na__ + (cell__ ? 6 : 0);
+    auto check  = [](bool ok__, char const* what__) {
+        if (!ok__) {
+            throw std::runtime_error(std::string("relax_hint: ") + what__);
+        }
+    };
+    check(static_cast<int>(guess__.size()) == n * n, "wrong size of the guess");
+
+    std::vector<std::vector<double>> strain, h0;
+    std::vector<std::vector<std::vector<double>>> atoms;
+    try {
+        check(hint__.at("format").get<int>() == 1, "unknown format");
+        hint__.at("strain").get_to(strain);
+        hint__.at("atoms").get_to(atoms);
+        hint__.at("hessian").get_to(h0);
+    } catch (nlohmann::json::exception const& e) {
+        throw std::runtime_error(std::string("relax_hint: ") + e.what());
+    }
+    size_t const nm = h0.size();
+    check(strain.size() == nm && atoms.size() == nm, "wrong number of modes");
+
+    /* modes as vectors; a mode has either strain or displacements, without a cell the first kind is left out */
+    std::vector<std::vector<double>> mode;
+    std::vector<size_t> idx;
+    for (size_t k = 0; k < nm; k++) {
+        check(strain[k].size() == 6 && static_cast<int>(atoms[k].size()) == na__ && h0[k].size() == nm,
+              "wrong dimensions");
+        std::vector<double> v(n, 0);
+        for (int ia = 0; ia < na__; ia++) {
+            check(atoms[k][ia].size() == 3, "wrong dimensions");
+            for (int x : {0, 1, 2}) {
+                v[3 * ia + x] = atoms[k][ia][x];
+            }
+        }
+        for (int i = 0; i < 6; i++) {
+            if (cell__) {
+                v[3 * na__ + i] = strain[k][i] * (i < 3 ? 1 : std::sqrt(2.0));
+            } else if (strain[k][i] != 0) {
+                v.clear();
+                break;
+            }
+        }
+        if (!v.empty()) {
+            mode.push_back(v);
+            idx.push_back(k);
+        }
+    }
+
+    /* The modes come orthogonal. Dual vectors d_k = m_k / |m_k|^2 give the amplitudes q_k = d_k x. */
+    size_t const m = mode.size();
+    std::vector<double> norm2(m, 0);
+    for (size_t k = 0; k < m; k++) {
+        std::vector<double> overlap(k);
+        for (size_t l = 0; l <= k; l++) {
+            double s{0};
+            for (int i = 0; i < n; i++) {
+                s += mode[k][i] * mode[l][i];
+            }
+            if (l == k) {
+                check(s > 0 && std::isfinite(s), "a mode is zero");
+                norm2[k] = s;
+            } else {
+                overlap[l] = s;
+            }
+        }
+        for (size_t l = 0; l < k; l++) {
+            check(std::abs(overlap[l]) < 1e-6 * std::sqrt(norm2[k] * norm2[l]), "modes are not orthogonal");
+        }
+    }
+
+    /* remove the space of the modes from the guess on both sides: g = (1 - P) guess (1 - P) */
+    auto g = guess__;
+    for (int side : {0, 1}) {
+        for (size_t k = 0; k < m; k++) {
+            for (int j = 0; j < n; j++) {
+                auto at = [&](int i) -> double& { return side ? g[j + n * i] : g[i + n * j]; };
+                double s{0};
+                for (int i = 0; i < n; i++) {
+                    s += mode[k][i] * at(i);
+                }
+                for (int i = 0; i < n; i++) {
+                    at(i) -= mode[k][i] * s / norm2[k];
+                }
+            }
+        }
+    }
+    /* add D^T H D */
+    for (size_t l = 0; l < m; l++) {
+        std::vector<double> v(n, 0);
+        for (size_t k = 0; k < m; k++) {
+            double const a = 0.5 * (h0[idx[k]][idx[l]] + h0[idx[l]][idx[k]]) / norm2[k] / norm2[l];
+            check(std::isfinite(a), "matrix is not finite");
+            for (int i = 0; i < n; i++) {
+                v[i] += a * mode[k][i];
+            }
+        }
+        for (int j = 0; j < n; j++) {
+            for (int i = 0; i < n; i++) {
+                g[i + n * j] += v[i] * mode[l][j];
+            }
+        }
+    }
+    return g;
+}
+
 /// Quasi-Newton relaxation with an initial Hessian from the "relax_hint" entry of the stream.
 /** The unknowns are a symmetric strain e and displacements u around the starting geometry (lattice h with vectors as
  *  columns, positions r):
  *
  *      h' = (1 + e) h,   r' = (1 + e) (r + u)
  *
- *  They are collected in one vector y = (s e_xx, s e_yy, s e_zz, sqrt(2) s e_yz, sqrt(2) s e_xz, sqrt(2) s e_xy, u)
- *  with s = sqrt(N) (V/N)^(1/3), so that all components are lengths of similar meaning. The model gives the Hessian in
- *  the space of symmetric modes; the rest of the space gets a plain guess, so nothing that the DFT forces ask for is
- *  ever frozen. The model only shapes the steps: the minimum is where the DFT forces and stress vanish.
+ *  They are collected in one vector y = (u, s e_xx, s e_yy, s e_zz, sqrt(2) s e_yz, sqrt(2) s e_xz, sqrt(2) s e_xy)
+ *  with s = sqrt(N) (V/N)^(1/3), so that all components are lengths of similar meaning. The model only shapes the steps: the minimum is where the DFT forces and stress vanish.
  *
  *  step() has the same arguments and sign conventions as vcsqnm::PES_optimizer::periodic_optimizer. The object is only
  *  used by one crystal and has no other state. */
@@ -65,9 +185,10 @@ class Hinted_optimizer
     static Eigen::Matrix3d
     strain(Eigen::VectorXd const& y__, double scale__)
     {
-        double const a = std::sqrt(0.5);
+        double const a                = std::sqrt(0.5);
+        Eigen::Matrix<double, 6, 1> s = y__.tail(6);
         Eigen::Matrix3d e;
-        e << y__[0], a * y__[5], a * y__[4], a * y__[5], y__[1], a * y__[3], a * y__[4], a * y__[3], y__[2];
+        e << s[0], a * s[5], a * s[4], a * s[5], s[1], a * s[3], a * s[4], a * s[3], s[2];
         return e / scale__;
     }
 
@@ -90,62 +211,19 @@ class Hinted_optimizer
     void
     init_hessian(nlohmann::json const& hint__)
     {
-        b_ = default_curvature * Eigen::MatrixXd::Identity(dim(), dim());
-        if (hint__.is_null() || hint__.empty()) {
-            return;
+        int const n = 3 * na_ + (relax_cell_ ? 6 : 0);
+        std::vector<double> h(n * n, 0);
+        for (int i = 0; i < n; i++) {
+            h[i + n * i] = default_curvature * (i < 3 * na_ ? 1 : scale_ * scale_);
         }
-        if (hint__.at("format").get<int>() != 1) {
-            throw std::runtime_error("unknown format of relax_hint");
-        }
-        auto strain = hint__.at("strain").get<std::vector<std::vector<double>>>();
-        auto atoms  = hint__.at("atoms").get<std::vector<std::vector<std::vector<double>>>>();
-        auto h      = hint__.at("hessian").get<std::vector<std::vector<double>>>();
-        int const n = static_cast<int>(h.size());
-        auto check  = [](bool ok__) {
-            if (!ok__) {
-                throw std::runtime_error("relax_hint has wrong dimensions");
-            }
-        };
-        check(static_cast<int>(strain.size()) == n && static_cast<int>(atoms.size()) == n);
-
-        Eigen::MatrixXd m = Eigen::MatrixXd::Zero(dim(), n);
-        Eigen::MatrixXd hm(n, n);
-        for (int k = 0; k < n; k++) {
-            check(strain[k].size() == 6 && static_cast<int>(atoms[k].size()) == na_ &&
-                  static_cast<int>(h[k].size()) == n);
-            for (int i = 0; i < 6; i++) {
-                m(i, k) = strain[k][i] * scale_ * (i < 3 ? 1 : std::sqrt(2.0));
-            }
-            for (int ia = 0; ia < na_; ia++) {
-                check(atoms[k][ia].size() == 3);
-                for (int x : {0, 1, 2}) {
-                    m(6 + 3 * ia + x, k) = atoms[k][ia][x];
-                }
-            }
-            for (int j = 0; j < n; j++) {
-                hm(k, j) = h[k][j];
+        h = hessian_from_hint(hint__, na_, relax_cell_, h);
+        /* for a fixed cell the strain only needs some positive number */
+        b_ = Eigen::MatrixXd::Identity(dim(), dim());
+        for (int j = 0; j < n; j++) {
+            for (int i = 0; i < n; i++) {
+                b_(i, j) = h[i + n * j] / (i < 3 * na_ ? 1 : scale_) / (j < 3 * na_ ? 1 : scale_);
             }
         }
-        if (n == 0) {
-            return;
-        }
-        Eigen::MatrixXd g = m.transpose() * m;
-        Eigen::LDLT<Eigen::MatrixXd> ldlt(g);
-        /* rows of mi are the dual vectors of the modes: q = mi * y */
-        Eigen::MatrixXd mi = ldlt.solve(m.transpose());
-        Eigen::MatrixXd p  = m * mi;
-        Eigen::MatrixXd b1 = default_curvature * (Eigen::MatrixXd::Identity(dim(), dim()) - 0.5 * (p + p.transpose())) +
-                             0.5 * mi.transpose() * (hm + hm.transpose()) * mi;
-        if (!b1.allFinite()) {
-            throw std::runtime_error("relax_hint is not finite");
-        }
-        if (!relax_cell_) {
-            /* the hint may be that of a full relaxation */
-            b1.topRows(6).setZero();
-            b1.leftCols(6).setZero();
-            b1.topLeftCorner(6, 6).setIdentity();
-        }
-        b_ = b1;
     }
 
     Eigen::VectorXd
@@ -156,12 +234,12 @@ class Hinted_optimizer
         g.setZero();
         if (relax_cell_) {
             /* dE/de = V sigma (1 + e)^-1 */
-            g.head(6) = pack(-stress__ * t.inverse() * std::abs((t * lat0_).determinant())) / scale_;
+            g.tail(6) = pack(-stress__ * t.inverse() * std::abs((t * lat0_).determinant())) / scale_;
         }
         Eigen::MatrixXd f = -t * f__;
         /* a net force is noise; the crystal should not drift */
         f.colwise() -= f.rowwise().mean().eval();
-        g.tail(3 * na_) = Eigen::Map<Eigen::VectorXd>(f.data(), 3 * na_);
+        g.head(3 * na_) = Eigen::Map<Eigen::VectorXd>(f.data(), 3 * na_);
         return g;
     }
 
@@ -171,7 +249,7 @@ class Hinted_optimizer
     {
         double d = strain(s__, std::sqrt(static_cast<double>(na_))).norm();
         for (int ia = 0; ia < na_; ia++) {
-            d = std::max(d, s__.segment<3>(6 + 3 * ia).norm());
+            d = std::max(d, s__.segment<3>(3 * ia).norm());
         }
         return d;
     }
@@ -216,7 +294,7 @@ class Hinted_optimizer
     Eigen::MatrixXd
     positions() const
     {
-        Eigen::MatrixXd u = Eigen::Map<Eigen::MatrixXd const>(y_.data() + 6, 3, na_);
+        Eigen::MatrixXd u = Eigen::Map<Eigen::MatrixXd const>(y_.data(), 3, na_);
         return (Eigen::Matrix3d::Identity() + strain(y_, scale_)) * (r0_ + u);
     }
 
