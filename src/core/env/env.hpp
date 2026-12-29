@@ -48,7 +48,8 @@ template <typename T>
 inline T const*
 get_value_ptr(std::string const& name__)
 {
-    static std::map<std::string, std::unique_ptr<T>> map_name;
+    /* one cache per thread, because several simulations can run at once */
+    static thread_local std::map<std::string, std::unique_ptr<T>> map_name;
     if (map_name.count(name__) == 0) {
         /* first time the function is called */
         const char* raw_str = std::getenv(name__.c_str());

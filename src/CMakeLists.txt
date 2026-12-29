@@ -69,6 +69,7 @@ set(_SOURCES
   "radial/radial_integrals.cpp"
   "radial/radial_solver.cpp"
   "radial/radial_grid.cpp"
+  "radial/radial_table_cache.cpp"
   "mixer/mixer_functions.cpp"
   "nlcglib/adaptor.cpp"
   "context/config.cpp"
@@ -98,6 +99,11 @@ set(_SOURCES
   "core/memory.cpp"
   "core/typedefs.cpp"
   "sirius_init.cpp"
+  "stacked/backend.cpp"
+  "stacked/backend_cpu.cpp"
+  "stacked/band_solver.cpp"
+  "stacked/crystal_bands.cpp"
+  "stacked/valence_density.cpp"
   )
 
 

@@ -279,6 +279,8 @@ class Simulation_context : public Simulation_parameters
     mutable std::shared_ptr<::spla::Context> spla_ctx_{new ::spla::Context{SPLA_PU_HOST}};
 
     std::ostream* output_stream_{nullptr};
+    /// Stream for the suppressed output; each simulation has its own, because a stream is not thread-safe.
+    mutable null_stream_t null_stream_;
     std::ofstream output_file_stream_;
 
     /// External pointers to periodic functions.
@@ -884,7 +886,7 @@ Simulation_context::out(int level__) const
     if (this->verbosity() >= level__) {
         return this->out();
     } else {
-        return null_stream();
+        return null_stream_;
     }
 }
 

@@ -18,11 +18,18 @@ namespace sirius {
 
 namespace mpi {
 
+std::recursive_mutex&
+comm_mutex()
+{
+    static std::recursive_mutex mutex_;
+    return mutex_;
+}
+
 int
 num_ranks_per_node()
 {
-    static int num_ranks{-1};
-    if (num_ranks == -1) {
+    /* thread-safe initialization of a static variable; the value never changes */
+    static int const num_ranks = []() {
         char name[MPI_MAX_PROCESSOR_NAME];
         int len;
         CALL_MPI(MPI_Get_processor_name, (name, &len));
@@ -47,8 +54,8 @@ num_ranks_per_node()
                 break;
             }
         }
-        num_ranks = std::max(n, m);
-    }
+        return std::max(n, m);
+    }();
 
     return num_ranks;
 }
@@ -58,10 +65,12 @@ get_device_id(int num_devices__)
 {
     static int id{-1};
     if (num_devices__ == 0) {
-        return id;
+        return -1;
     }
+    /* the first thread computes the value, the others wait for it */
+    static std::mutex mutex_;
+    std::lock_guard<std::mutex> lock(mutex_);
     if (id == -1) {
-        #pragma omp single
         {
             int r = mpi::Communicator::world().rank();
             char name[MPI_MAX_PROCESSOR_NAME];

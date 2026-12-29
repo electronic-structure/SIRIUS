@@ -191,6 +191,22 @@ void FORTRAN(ctrmm)(ftn_char            SIDE,
                     ftn_len             TRANSA_len,
                     ftn_len             DIAG_len);
 
+void FORTRAN(ztrsm)(ftn_char            SIDE,
+                    ftn_char            UPLO,
+                    ftn_char            TRANSA,
+                    ftn_char            DIAG,
+                    ftn_int*            M,
+                    ftn_int*            N,
+                    ftn_double_complex* ALPHA,
+                    ftn_double_complex* A,
+                    ftn_int*            LDA,
+                    ftn_double_complex* B,
+                    ftn_int*            LDB,
+                    ftn_len             SIDE_len,
+                    ftn_len             UPLO_len,
+                    ftn_len             TRANSA_len,
+                    ftn_len             DIAG_len);
+
 void FORTRAN(ztrmm)(ftn_char            SIDE,
                     ftn_char            UPLO,
                     ftn_char            TRANSA,

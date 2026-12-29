@@ -6,15 +6,28 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <mutex>
 #include "memory.hpp"
 
 namespace sirius {
+
+#if defined(SIRIUS_USE_MEMORY_POOL)
+std::mutex&
+memory_pool_mutex()
+{
+    static std::mutex mutex_;
+    return mutex_;
+}
+#endif
 
 /// Return a memory pool.
 /** A memory pool is created when this function called for the first time. */
 memory_pool&
 get_memory_pool(memory_t M__)
 {
+    /* several simulations can run at once, each in its own thread; references to map elements stay valid */
+    static std::mutex mutex_;
+    std::lock_guard<std::mutex> lock(mutex_);
     static std::map<memory_t, memory_pool> memory_pool_;
     if (memory_pool_.count(M__) == 0) {
         memory_pool_.emplace(M__, memory_pool(M__));

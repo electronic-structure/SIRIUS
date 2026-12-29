@@ -1217,6 +1217,14 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
 
     generate_valence<T>(ks__, lapw_basis__);
 
+    complete<T>(ks__, lapw_basis__, symmetrize__, add_core__, transform_to_rg__);
+}
+
+template <typename T>
+void
+Density::complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
+                  bool transform_to_rg__)
+{
     if (kinetic_density_) {
         auto tau = generate_smooth_kinetic_density<T>(ks__);
         for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
@@ -1513,17 +1521,7 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
         RTE_WARNING(s);
     }
 
-    density_matrix_->zero();
-
-    if (occupation_matrix_) {
-        occupation_matrix_->zero();
-    }
-
-    /* zero density and magnetization */
-    zero();
-    for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
-        rho_mag_coarse_[i]->zero();
-    }
+    zero_valence();
 
     auto mem = ctx_.processing_unit() == device_t::CPU ? memory_t::host : memory_t::device;
 
@@ -1565,6 +1563,45 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
         add_k_point_contribution_rg(kp, wf_fft);
     }
 
+    complete_valence();
+
+    /* for muffin-tin part */
+    if (ctx_.full_potential()) {
+        generate_valence_mt(*lapw_basis__);
+    }
+}
+
+void
+Density::generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__)
+{
+    PROFILE("sirius::Density::generate_from_smooth_valence");
+
+    if (ctx_.full_potential()) {
+        RTE_THROW("smooth valence density is defined only for pseudopotentials");
+    }
+    complete_valence();
+    complete<double>(ks__, nullptr, symmetrize__, true, true);
+}
+
+void
+Density::zero_valence()
+{
+    density_matrix_->zero();
+
+    if (occupation_matrix_) {
+        occupation_matrix_->zero();
+    }
+
+    /* zero density and magnetization */
+    zero();
+    for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
+        rho_mag_coarse_[i]->zero();
+    }
+}
+
+void
+Density::complete_valence()
+{
     for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ia++) {
         ctx_.comm().allreduce(density_matrix(ia).at(memory_t::host), static_cast<int>(density_matrix(ia).size()));
     }
@@ -1616,11 +1653,6 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
               << "  difference : " << std::scientific << std::abs(nel - unit_cell_.num_electrons()) << std::endl;
             RTE_WARNING(s);
         }
-    }
-
-    /* for muffin-tin part */
-    if (ctx_.full_potential()) {
-        generate_valence_mt(*lapw_basis__);
     }
 }
 

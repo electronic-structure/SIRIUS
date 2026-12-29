@@ -326,6 +326,13 @@ class Local_operator
         return v0_[ispn__];
     }
 
+    /// Effective potential on the coarse FFT grid (PP-PW case): 0 - V + Bz, 1 - V - Bz, 2 - Bx, 3 - By.
+    inline auto const&
+    veff(int j__) const
+    {
+        return *veff_vec_[j__];
+    }
+
     T
     vtau0(int ispn__) const
     {

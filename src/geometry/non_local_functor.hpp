@@ -38,6 +38,12 @@ add_k_point_contribution_nonlocal(Potential& potential__, Beta_projectors_base<T
         return;
     }
 
+    for (int iat = 0; iat < uc.num_atom_types(); iat++) {
+        if (uc.atom_type(iat).num_atoms() && uc.atom_type(iat).spin_orbit_coupling()) {
+            RTE_THROW("stress and forces with SO coupling are not upported");
+        }
+    }
+
     auto& bp = kp__.beta_projectors();
 
     double main_two_factor{-2};
@@ -90,10 +96,6 @@ add_k_point_contribution_nonlocal(Potential& potential__, Beta_projectors_base<T
                     int iat  = uc.atom(ia).type_id();
 
                     auto& d_mtrx = potential__.d_mtrx(ia);
-
-                    if (uc.atom(ia).type().spin_orbit_coupling()) {
-                        RTE_THROW("stress and forces with SO coupling are not upported");
-                    }
 
                     /* helper lambda to calculate for sum loop over bands for different beta_phi and dij combinations*/
                     auto for_bnd = [&](int ibf, int jbf, std::complex<real_type<F>> dij, real_type<F> qij,
