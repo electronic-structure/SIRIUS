@@ -102,7 +102,6 @@ set(_SOURCES
   "stacked/backend.cpp"
   "stacked/backend_cpu.cpp"
   "stacked/crystal.cpp"
-  "stacked/crystal_bands_host.cpp"
   "stacked/geometry_optimizer.cpp"
   "stacked/stream.cpp"
   )

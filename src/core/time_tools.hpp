@@ -29,8 +29,10 @@ timestamp(std::string fmt)
 
     char buf[128];
 
-    tm* ptm = localtime(&t.tv_sec);
-    strftime(buf, sizeof(buf), fmt.c_str(), ptm);
+    /* localtime() returns a pointer to a buffer shared by all threads */
+    tm tm1;
+    localtime_r(&t.tv_sec, &tm1);
+    strftime(buf, sizeof(buf), fmt.c_str(), &tm1);
     return std::string(buf);
 }
 

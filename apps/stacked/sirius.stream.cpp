@@ -14,6 +14,7 @@
  *  child, the parent writes it down as failed and starts a new child for the rest of the list.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstring>
@@ -245,7 +246,10 @@ append_line(std::string const& fname__, std::string line__)
 void
 append_result(Options const& o__, json const& result__)
 {
-    append_line(o__.output, result__.dump(-1, ' ', false, json::error_handler_t::replace));
+    auto s = result__.dump(-1, ' ', false, json::error_handler_t::replace);
+    /* some versions of the library put nested arrays on separate lines; line breaks in strings are escaped */
+    s.erase(std::remove(s.begin(), s.end(), '\n'), s.end());
+    append_line(o__.output, s);
 }
 
 /// Names of crystals which are in the output already. The end of a line that was cut by a crash is repaired.
@@ -586,7 +590,9 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 json d;
                 d["id"]        = c__.id();
                 d["unit_cell"] = p["unit_cell"];
-                append_line(checkpoint_name(o__), d.dump());
+                auto s         = d.dump();
+                s.erase(std::remove(s.begin(), s.end(), '\n'), s.end());
+                append_line(checkpoint_name(o__), s);
             }
         };
 
