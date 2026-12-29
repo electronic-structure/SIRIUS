@@ -17,6 +17,7 @@
 #include "core/la/eigenproblem.hpp"
 #include "core/la/linalg.hpp"
 #include "dft/md_extrapolation.hpp"
+#include "function3d/make_periodic_function.hpp"
 #include "hamiltonian/hamiltonian.hpp"
 
 namespace sirius {
@@ -220,15 +221,95 @@ extrapolate(Hamiltonian0<double> const& H0__, K_point<double>& kp__, state_t con
     }
 }
 
+/// Plane-wave coefficients of the superposition of atomic densities at the current atomic positions.
+auto
+atomic_density(Simulation_context const& ctx__)
+{
+    auto q        = ctx__.gvec().shells_len();
+    auto const ff = ctx__.ri().ps_rho_->values(q, ctx__.comm());
+    return make_periodic_function<true>(ctx__.unit_cell(), ctx__.gvec(), ctx__.phase_factors_t(), ff);
+}
+
 } // namespace
 
 void
-LinearWfcExtrapolation::push_back_history(K_point_set& kset__, Potential& potential__)
+LinearDensityExtrapolation::push_back_history(Density const& density__)
+{
+    PROFILE("sirius::md::push_back_history|rho");
+
+    auto& ctx          = density__.ctx();
+    const double omega = ctx.unit_cell().omega();
+    auto const rho_at  = atomic_density(ctx);
+
+    state_t state;
+    for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
+        auto& f = density__.component(j).rg();
+        std::vector<std::complex<double>> v(ctx.gvec().count());
+        #pragma omp parallel for
+        for (int ig = 0; ig < ctx.gvec().count(); ig++) {
+            v[ig] = omega * (f.f_pw_local(ig) - (j == 0 ? rho_at[ig] : 0.0));
+        }
+        state.f_pw.push_back(std::move(v));
+    }
+    for (int ia = 0; ia < ctx.unit_cell().num_atoms(); ia++) {
+        auto& dm = density__.density_matrix(ia);
+        state.dm.emplace_back(dm.size());
+        for (size_t i = 0; i < dm.size(); i++) {
+            state.dm.back()[i] = dm[i];
+        }
+    }
+
+    history_.push_front(std::move(state));
+    if (history_.size() > 2) {
+        history_.pop_back();
+    }
+}
+
+bool
+LinearDensityExtrapolation::extrapolate(Density& density__) const
+{
+    if (history_.empty()) {
+        return false;
+    }
+
+    PROFILE("sirius::md::extrapolate|rho");
+
+    auto& ctx          = density__.ctx();
+    const double omega = ctx.unit_cell().omega();
+    auto const rho_at  = atomic_density(ctx);
+
+    auto& cur = history_.front();
+    /* with a single time step x_{n} - x_{n-1} is zero */
+    auto& prev = history_.back();
+
+    for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
+        auto& f = density__.component(j).rg();
+        #pragma omp parallel for
+        for (int ig = 0; ig < ctx.gvec().count(); ig++) {
+            f.f_pw_local(ig) = (2.0 * cur.f_pw[j][ig] - prev.f_pw[j][ig]) / omega + (j == 0 ? rho_at[ig] : 0.0);
+        }
+        f.fft_transform(1);
+    }
+    for (int ia = 0; ia < ctx.unit_cell().num_atoms(); ia++) {
+        auto& dm = density__.density_matrix(ia);
+        for (size_t i = 0; i < dm.size(); i++) {
+            dm[i] = 2.0 * cur.dm[ia][i] - prev.dm[ia][i];
+        }
+    }
+    density__.generate_paw_density();
+    return true;
+}
+
+void
+LinearWfcExtrapolation::push_back_history(K_point_set& kset__, Density const& density__, Potential& potential__)
 {
     PROFILE("sirius::md::push_back_history");
 
     auto& ctx = kset__.ctx();
-    if (!is_supported(ctx)) {
+    if (extrapolate_rho_ && !ctx.full_potential()) {
+        rho_.push_back_history(density__);
+    }
+    if (!extrapolate_wf_ || !is_supported(ctx)) {
         history_.clear();
         return;
     }
@@ -257,11 +338,9 @@ LinearWfcExtrapolation::extrapolate(K_point_set& kset__, Density& density__, Pot
     PROFILE("sirius::md::extrapolate");
 
     auto& ctx = kset__.ctx();
-    if (history_.empty() || !is_supported(ctx)) {
-        return false;
-    }
 
-    {
+    const bool wf_done = !history_.empty() && is_supported(ctx);
+    if (wf_done) {
         /* only S-operator is used here */
         Hamiltonian0<double> H0(potential__);
         for (auto it : kset__.spl_num_kpoints()) {
@@ -274,16 +353,25 @@ LinearWfcExtrapolation::extrapolate(K_point_set& kset__, Density& density__, Pot
                 md::extrapolate<std::complex<double>>(H0, kp, cur, prev);
             }
         }
+        kset__.sync_band<double, sync_band_t::energy>();
+        kset__.find_band_occupancies<double>();
+        /* also generates the quantities which are not extrapolated: occupation matrix and kinetic energy density */
+        density__.generate<double>(kset__, ctx.use_symmetry(), true, true);
     }
 
-    kset__.sync_band<double, sync_band_t::energy>();
-    kset__.find_band_occupancies<double>();
-    density__.generate<double>(kset__, ctx.use_symmetry(), true, true);
-    potential__.generate(density__, ctx.use_symmetry(), true);
+    const bool rho_done = rho_.extrapolate(density__);
 
-    RTE_OUT(ctx.out(1)) << "initial guess from " << history_.size()
-                        << " previous time step(s), Fermi energy : " << kset__.energy_fermi() << std::endl;
-    return true;
+    if (wf_done || rho_done) {
+        potential__.generate(density__, ctx.use_symmetry(), true);
+    }
+    if (wf_done) {
+        RTE_OUT(ctx.out(1)) << "initial guess from " << history_.size()
+                            << " previous time step(s), Fermi energy : " << kset__.energy_fermi() << std::endl;
+    }
+    if (rho_done) {
+        RTE_OUT(ctx.out(1)) << "initial density is extrapolated" << std::endl;
+    }
+    return wf_done;
 }
 
 } // namespace md

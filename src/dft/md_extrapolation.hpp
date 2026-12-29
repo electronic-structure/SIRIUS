@@ -14,6 +14,7 @@
 #ifndef __MD_EXTRAPOLATION_HPP__
 #define __MD_EXTRAPOLATION_HPP__
 
+#include <complex>
 #include <deque>
 #include <map>
 #include <memory>
@@ -37,15 +38,49 @@ class MDExtrapolation
     /// Store the converged ground state of the current time step.
     /** Must be called before the atoms are moved: the overlap operator depends on the atomic positions. */
     virtual void
-    push_back_history(K_point_set& kset__, Potential& potential__) = 0;
+    push_back_history(K_point_set& kset__, Density const& density__, Potential& potential__) = 0;
 
     /// Generate the initial guess for the new atomic positions from the stored time steps.
     /** Must be called after the ground state was updated with the new atomic positions. Wave-functions, band energies,
      *  occupancies, density and potential are replaced.
      *
-     *  \return False if there is no history; in this case nothing is changed. */
+     *  \return False if the wave-functions were not extrapolated and have to be initialized by the caller. */
     virtual bool
     extrapolate(K_point_set& kset__, Density& density__, Potential& potential__) const = 0;
+};
+
+/// Linear extrapolation of the density (pseudopotential case).
+/** The largest part of the change of the density in a time step is the charge moving together with the atoms. It is
+ *  described by the superposition of atomic densities \f$ \rho^{at}_{n} \f$, which is known at the new positions. Only
+ *  the remaining deformation density is extrapolated:
+ *  \f[
+ *    \tilde \rho = \rho^{at}_{n+1} + 2 \delta_{n} - \delta_{n-1}, \quad \delta_{n} = \rho_{n} - \rho^{at}_{n}
+ *  \f]
+ *  The plane-wave coefficients are multiplied by the unit cell volume before the extrapolation, such that the charge is
+ *  also conserved if the cell changes. Magnetization and the density matrices of the ultrasoft and PAW atoms, which are
+ *  defined in the frame of the atom, are extrapolated linearly. If only one time step is known, \f$ \delta_{n} \f$ is
+ *  used.
+ */
+class LinearDensityExtrapolation
+{
+  public:
+    void
+    push_back_history(Density const& density__);
+
+    /// Replace the density; return false if there is no history.
+    bool
+    extrapolate(Density& density__) const;
+
+  private:
+    struct state_t
+    {
+        /// Local plane-wave coefficients of the deformation density and magnetization times the unit cell volume.
+        std::vector<std::vector<std::complex<double>>> f_pw;
+        /// Density matrices of all atoms.
+        std::vector<std::vector<std::complex<double>>> dm;
+    };
+    /// Last two time steps, the most recent is the first.
+    std::deque<state_t> history_;
 };
 
 /// Linear extrapolation of the wave-functions and of the subspace Hamiltonian.
@@ -72,12 +107,21 @@ class MDExtrapolation
  *  Eigen-vectors of \f$ \tilde H \f$ rotate the wave-functions, and its eigen-values determine the Fermi level and the
  *  occupancies. H is a smooth function of time also when bands cross and at degeneracies, in contrast to the sorted
  *  band energies. With a finite smearing width the same is true for f(H).
+ *
+ *  Optionally, the density computed from the extrapolated wave-functions is replaced by the extrapolated density, see
+ *  LinearDensityExtrapolation. Both can be used independently.
  */
 class LinearWfcExtrapolation : public MDExtrapolation
 {
   public:
+    explicit LinearWfcExtrapolation(bool wave_functions__ = true, bool density__ = false)
+        : extrapolate_wf_(wave_functions__)
+        , extrapolate_rho_(density__)
+    {
+    }
+
     void
-    push_back_history(K_point_set& kset__, Potential& potential__) override;
+    push_back_history(K_point_set& kset__, Density const& density__, Potential& potential__) override;
 
     bool
     extrapolate(K_point_set& kset__, Density& density__, Potential& potential__) const override;
@@ -94,6 +138,9 @@ class LinearWfcExtrapolation : public MDExtrapolation
     };
 
   private:
+    bool extrapolate_wf_;
+    bool extrapolate_rho_;
+    LinearDensityExtrapolation rho_;
     /// Last two time steps, the most recent is the first. States of the local k-points are stored in the host memory.
     std::deque<std::map<int, kp_state_t>> history_;
 };

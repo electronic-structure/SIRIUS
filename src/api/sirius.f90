@@ -7423,32 +7423,54 @@ end subroutine sirius_get_xc_geometry_derivatives
 !
 !> @brief Create an object for the extrapolation of wave-functions and density between molecular dynamics steps.
 !> @param [out] md_handler Handler of the newly created MD extrapolation object.
+!> @param [in] wave_functions Extrapolate wave-functions and subspace Hamiltonian (default is true).
+!> @param [in] density Extrapolate density and magnetization instead of computing them from the wave-functions (default is false).
 !> @param [out] error_code Error code.
-subroutine sirius_create_md_extrapolation(md_handler,error_code)
+subroutine sirius_create_md_extrapolation(md_handler,wave_functions,density,error_code)
 implicit none
 !
 type(sirius_md_extrapolation_handler), target, intent(out) :: md_handler
+logical, optional, target, intent(in) :: wave_functions
+logical, optional, target, intent(in) :: density
 integer, optional, target, intent(out) :: error_code
 !
 type(C_PTR) :: md_handler_ptr
+type(C_PTR) :: wave_functions_ptr
+logical(C_BOOL), target :: wave_functions_c_type
+type(C_PTR) :: density_ptr
+logical(C_BOOL), target :: density_c_type
 type(C_PTR) :: error_code_ptr
 !
 interface
-subroutine sirius_create_md_extrapolation_aux(md_handler,error_code)&
+subroutine sirius_create_md_extrapolation_aux(md_handler,wave_functions,density,&
+&error_code)&
 &bind(C, name="sirius_create_md_extrapolation")
 use, intrinsic :: ISO_C_BINDING
 type(C_PTR), value :: md_handler
+type(C_PTR), value :: wave_functions
+type(C_PTR), value :: density
 type(C_PTR), value :: error_code
 end subroutine
 end interface
 !
 md_handler_ptr = C_NULL_PTR
 md_handler_ptr = C_LOC(md_handler%handler_ptr_)
+wave_functions_ptr = C_NULL_PTR
+if (present(wave_functions)) then
+wave_functions_c_type = wave_functions
+wave_functions_ptr = C_LOC(wave_functions_c_type)
+endif
+density_ptr = C_NULL_PTR
+if (present(density)) then
+density_c_type = density
+density_ptr = C_LOC(density_c_type)
+endif
 error_code_ptr = C_NULL_PTR
 if (present(error_code)) then
 error_code_ptr = C_LOC(error_code)
 endif
-call sirius_create_md_extrapolation_aux(md_handler_ptr,error_code_ptr)
+call sirius_create_md_extrapolation_aux(md_handler_ptr,wave_functions_ptr,density_ptr,&
+&error_code_ptr)
 end subroutine sirius_create_md_extrapolation
 
 !
@@ -7496,7 +7518,7 @@ end subroutine sirius_md_store
 !> Must be called after sirius_update_ground_state().
 !> @param [in] md_handler MD extrapolation handler.
 !> @param [in] gs_handler Ground state handler.
-!> @param [out] done False if extrapolation is not possible; the subspace has to be initialized by the caller.
+!> @param [out] done False if the wave-functions were not extrapolated; the subspace has to be initialized by the caller.
 !> @param [out] error_code Error code.
 subroutine sirius_md_extrapolate(md_handler,gs_handler,done,error_code)
 implicit none

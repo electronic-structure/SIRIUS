@@ -7791,6 +7791,14 @@ sirius_create_md_extrapolation:
       type: md_handler
       attr: out, required
       doc: Handler of the newly created MD extrapolation object.
+    wave_functions:
+      type: bool
+      attr: in, optional
+      doc: Extrapolate wave-functions and subspace Hamiltonian (default is true).
+    density:
+      type: bool
+      attr: in, optional
+      doc: Extrapolate density and magnetization instead of computing them from the wave-functions (default is false).
     error_code:
       type: int
       attr: out, optional
@@ -7798,11 +7806,13 @@ sirius_create_md_extrapolation:
 @api end
 */
 void
-sirius_create_md_extrapolation(void** md_handler__, int* error_code__)
+sirius_create_md_extrapolation(void** md_handler__, bool const* wave_functions__, bool const* density__,
+                               int* error_code__)
 {
     call_sirius(
             [&]() {
-                md::MDExtrapolation* md = new md::LinearWfcExtrapolation();
+                md::MDExtrapolation* md = new md::LinearWfcExtrapolation(get_value(wave_functions__, true),
+                                                                          get_value(density__, false));
                 *md_handler__           = new any_ptr(md);
             },
             error_code__);
@@ -7834,7 +7844,7 @@ sirius_md_store(void* const* md_handler__, void* const* gs_handler__, int* error
     call_sirius(
             [&]() {
                 auto& gs = get_gs(gs_handler__);
-                get_md(md_handler__).push_back_history(gs.k_point_set(), gs.potential());
+                get_md(md_handler__).push_back_history(gs.k_point_set(), gs.density(), gs.potential());
             },
             error_code__);
 }
@@ -7856,7 +7866,7 @@ sirius_md_extrapolate:
     done:
       type: bool
       attr: out, required
-      doc: False if extrapolation is not possible; the subspace has to be initialized by the caller.
+      doc: False if the wave-functions were not extrapolated; the subspace has to be initialized by the caller.
     error_code:
       type: int
       attr: out, optional
