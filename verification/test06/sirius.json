@@ -48,7 +48,7 @@
         "atom_types" : ["Fe"],
 
         "atom_files" : {
-            "Fe" : "fe_lda_v1.5.uspp.F.UPF.json"
+            "Fe" : "../pseudos/fe_lda_v1.5.uspp.F.UPF.json"
         },
 
         "atoms" : {

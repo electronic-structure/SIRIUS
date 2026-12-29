@@ -50,8 +50,8 @@
             "Si"
         ],
         "atom_files": {
-            "Fe": "Fe.json",
-            "Si": "Si.json"
+            "Fe": "../pseudos/Fe.nc.upf.json",
+            "Si": "../pseudos/Si.nc.upf.json"
         },
         "atoms": {
             "Fe": [

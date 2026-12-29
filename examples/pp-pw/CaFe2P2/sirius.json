@@ -31,9 +31,9 @@
 
     "unit_cell": {
         "atom_files": {
-            "Ca": "ca_lda_v1.uspp.F.UPF.json",
-            "Fe": "fe_lda_v1.5.uspp.F.UPF.json",
-            "P": "p_lda_v1.5.uspp.F.UPF.json"
+            "Ca": "../pseudos/ca_lda_v1.uspp.F.UPF.json",
+            "Fe": "../pseudos/fe_lda_v1.5.uspp.F.UPF.json",
+            "P": "../pseudos/p_lda_v1.5.uspp.F.UPF.json"
         },
         "atom_types": [
             "P",

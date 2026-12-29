@@ -41,9 +41,9 @@
         "atom_types" : ["Sr", "V", "O"],
 
         "atom_files" : {
-            "Sr" : "Sr.pbe-spn-kjpaw_psl.1.0.0.UPF",
-            "V"  : "V.pbe-spnl-rrkjus_psl.1.0.0.UPF",
-            "O"  : "O_pd_nc_sr_pbe_standard_0.4.1.upf"
+            "Sr" : "../pseudos/Sr.pbe-spn-kjpaw_psl.1.0.0.UPF",
+            "V"  : "../pseudos/V.pbe-spnl-rrkjus_psl.1.0.0.UPF",
+            "O"  : "../pseudos/O_pd_nc_sr_pbe_standard_0.4.1.upf"
         },
 
         "atoms" : {

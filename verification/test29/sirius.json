@@ -554,8 +554,8 @@
   "unit_cell": {
     "atom_coordinate_units": "lattice",
     "atom_files": {
-      "Ni": "Ni.json",
-      "O": "O.json"
+      "Ni": "../pseudos/ni_pbesol_v1.4.uspp.F.UPF.json",
+      "O": "../pseudos/O.pbesol-n-kjpaw_psl.0.1.UPF.json"
     },
     "atom_types": [
       "Ni",

@@ -1,6 +1,6 @@
 A collection of small tests to check different types of calculations.
 
-Pseudopotentials used by more than one test are stored in `pseudos/` and referenced in `sirius.json` as
+All pseudopotentials are stored in `pseudos/` and referenced in `sirius.json` as
 `../pseudos/<file>`. The paths are relative to the working directory: run a test from inside its own directory, and copy
 `pseudos/` along with it if you move it elsewhere.
 
