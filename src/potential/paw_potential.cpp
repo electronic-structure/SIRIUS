@@ -60,9 +60,9 @@ Potential::init_PAW()
         int nr       = type.radial_grid().num_points();
         auto weights = Spline<double>(type.radial_grid()).integration_weights();
 
-        paw_dij_data_[iat] = std::make_unique<PAW_dij_data>(PAW_dij_data{
-                Gaunt_coefficients<double>(lmax, 2 * lmax, lmax, SHT::gaunt_rrr), mdarray<double, 2>({npair, nr}),
-                mdarray<double, 3>({2 * lmax + 1, npair, nr})});
+        paw_dij_data_[iat] = std::make_unique<PAW_dij_data>(
+                PAW_dij_data{Gaunt_coefficients<double>(lmax, 2 * lmax, lmax, SHT::gaunt_rrr),
+                             mdarray<double, 2>({npair, nr}), mdarray<double, 3>({2 * lmax + 1, npair, nr})});
         auto& data = *paw_dij_data_[iat];
         for (int ir = 0; ir < nr; ir++) {
             for (int irb2 = 0; irb2 < nbrf; irb2++) {
@@ -311,8 +311,8 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
 
     auto& atom_type = atom.type();
 
-    auto& dij_data  = *paw_dij_data_[atom_type.id()];
-    auto& GC        = dij_data.gaunt;
+    auto& dij_data = *paw_dij_data_[atom_type.id()];
+    auto& GC       = dij_data.gaunt;
 
     int lmax  = 2 * atom_type.indexr().lmax();
     int lmmax = sf::lmmax(lmax);
