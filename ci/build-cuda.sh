@@ -9,9 +9,9 @@ spack config --scope=spack add config:build_stage:/dev/shm/spack-stage
 # we might need to install dependencies too, e.g. nlcglib in case of API changes
 spack config --scope=spack add config:install_tree:root:/dev/shm/spack-stage
 
-# Build from a copy of the sources in the stage directory, which is part of the artifact. ctest runs in the source
-# directory (verification/, python_module/): the checkout of this job may be wiped by another job of the same runner.
-srcdir=/dev/shm/spack-stage/sirius-src
+# Build from a copy of the sources: ctest runs the verification tests in the source directory, and the checkout of this
+# job may be wiped by another job of the same runner. Only the files needed by ctest are added to the artifact.
+srcdir=/dev/shm/sirius-src
 mkdir -p $srcdir
 cp -a ./. $srcdir
 
@@ -43,4 +43,6 @@ fi
 # the tar pipe below expects a relative path
 # builddir=$(spack -e ./spack-env location -b sirius)
 # create a symlink to spack build directory (keep in artifacts)
-tar -cf builddir.tar /dev/shm/spack-stage
+# ctest needs verification/ and ci/mpi-ctest.sh from the sources, but no object files (CMakeFiles)
+test_inputs=($srcdir/verification $srcdir/ci/mpi-ctest.sh)
+tar -cf builddir.tar --exclude=CMakeFiles /dev/shm/spack-stage "${test_inputs[@]}"
