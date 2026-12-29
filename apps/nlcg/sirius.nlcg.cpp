@@ -236,7 +236,8 @@ main(int argn, char** argv)
 
     run_tasks(args);
 
-    sirius::finalize(1);
+    /* no device reset: the static destructors of rocFFT still use the device */
+    sirius::finalize(true /* MPI finalize */, false /* device reset */);
 
     return 0;
 }
