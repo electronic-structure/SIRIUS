@@ -100,6 +100,8 @@ set(_SOURCES
   "sirius_init.cpp"
   "stacked/backend.cpp"
   "stacked/backend_cpu.cpp"
+  "stacked/band_solver.cpp"
+  "stacked/crystal_bands.cpp"
   )
 
 
