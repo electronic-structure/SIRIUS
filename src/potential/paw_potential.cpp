@@ -11,6 +11,8 @@
  *  \brief Generate PAW potential.
  */
 
+#include <exception>
+
 #include "potential.hpp"
 #include "symmetry/symmetrize_mt_function.hpp"
 
@@ -60,10 +62,29 @@ Potential::generate_PAW_effective_potential(Density const& density)
     paw_hartree_total_energy_ = 0.0;
 
     /* calculate xc and hartree for atoms */
-    for (auto it : unit_cell_.spl_num_paw_atoms()) {
-        auto ia = unit_cell_.paw_atom_index(it.i);
-        paw_hartree_total_energy_ +=
-                calc_PAW_local_potential(ia, density.paw_ae_density(ia), density.paw_ps_density(ia));
+    int n_paw_atoms_loc = unit_cell_.spl_num_paw_atoms().local_size();
+    /* sum the energies in fixed order to be independent of the number of threads */
+    std::vector<double> e_hartree(n_paw_atoms_loc, 0);
+    /* an exception must not leave the parallel region */
+    std::exception_ptr eptr;
+    PROFILE_START("sirius::Potential::generate_PAW_effective_potential|local");
+    #pragma omp parallel for
+    for (int ialoc = 0; ialoc < n_paw_atoms_loc; ialoc++) {
+        try {
+            auto ia = unit_cell_.paw_atom_index(
+                    unit_cell_.spl_num_paw_atoms().global_index(paw_atom_index_t::local(ialoc)));
+            e_hartree[ialoc] = calc_PAW_local_potential(ia, density.paw_ae_density(ia), density.paw_ps_density(ia));
+        } catch (...) {
+            #pragma omp critical(paw_local_potential)
+            eptr = std::current_exception();
+        }
+    }
+    PROFILE_STOP("sirius::Potential::generate_PAW_effective_potential|local");
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
+    for (auto e : e_hartree) {
+        paw_hartree_total_energy_ += e;
     }
     comm_.allreduce(&paw_hartree_total_energy_, 1);
 
@@ -90,7 +111,6 @@ Potential::generate_PAW_effective_potential(Density const& density)
     sirius::symmetrize_mt_function(unit_cell_, ctx_.rotm_rlm(), ctx_.mpi_grid_mt_sym(), 0, ps_comp);
 
     /* calculate PAW Dij matrix */
-    int n_paw_atoms_loc = unit_cell_.spl_num_paw_atoms().local_size();
     #pragma omp parallel for
     for (int ialoc = 0; ialoc < n_paw_atoms_loc; ialoc++) {
         auto i  = unit_cell_.spl_num_paw_atoms().global_index(paw_atom_index_t::local(ialoc));
