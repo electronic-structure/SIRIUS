@@ -16,6 +16,7 @@
 
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <cstring>
 #include <functional>
@@ -271,6 +272,12 @@ get_unique_ptr(size_t n__, memory_t M__)
                                                           [M__](void* ptr) { deallocate(ptr, M__); });
 }
 
+#if defined(SIRIUS_USE_MEMORY_POOL)
+/// Serializes the access to the memory pools, because Umpire pools are not thread-safe.
+std::mutex&
+memory_pool_mutex();
+#endif
+
 //// Memory pool.
 /** This class stores list of allocated memory blocks. Each of the blocks can be divided into subblocks. When subblock
  *  is deallocated it is merged with previous or next free subblock in the memory block. If this was the last subblock
@@ -403,6 +410,7 @@ memory_pool::allocate(size_t num_elements__)
         return nullptr;
     }
 
+    std::lock_guard<std::mutex> lock(memory_pool_mutex());
     return static_cast<T*>(memory_pool_allocator_.allocate(num_elements__ * sizeof(T)));
 #else
     return sirius::allocate<T>(num_elements__, M_);
@@ -417,6 +425,7 @@ memory_pool::free(void* ptr__)
         return;
     }
 
+    std::lock_guard<std::mutex> lock(memory_pool_mutex());
     memory_pool_allocator_.deallocate(ptr__);
 #else
     deallocate(ptr__, M_);
@@ -430,6 +439,7 @@ memory_pool::clear()
         return;
     }
 #if defined(SIRIUS_USE_MEMORY_POOL)
+    std::lock_guard<std::mutex> lock(memory_pool_mutex());
     memory_pool_allocator_.release();
 #endif
 }
