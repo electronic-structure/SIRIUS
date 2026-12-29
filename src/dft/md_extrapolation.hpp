@@ -58,8 +58,8 @@ class MDExtrapolation
  *  \f]
  *  The plane-wave coefficients are multiplied by the unit cell volume before the extrapolation, such that the charge is
  *  also conserved if the cell changes. Magnetization and the density matrices of the ultrasoft and PAW atoms, which are
- *  defined in the frame of the atom, are extrapolated linearly. If only one time step is known, \f$ \delta_{n} \f$ is
- *  used.
+ *  defined in the frame of the atom, are extrapolated linearly, unless the magnetization is already known from
+ *  extrapolated wave-functions. If only one time step is known, \f$ \delta_{n} \f$ is used.
  */
 class LinearDensityExtrapolation
 {
@@ -68,8 +68,11 @@ class LinearDensityExtrapolation
     push_back_history(Density const& density__);
 
     /// Replace the density; return false if there is no history.
+    /** \param [in] keep_magnetization__ Replace only the charge density. The magnetization does not follow the atoms by
+     *  itself, it has no counterpart in the superposition of atomic densities. If extrapolated wave-functions are
+     *  available, the magnetization computed from them is more accurate. */
     bool
-    extrapolate(Density& density__) const;
+    extrapolate(Density& density__, bool keep_magnetization__) const;
 
   private:
     struct state_t

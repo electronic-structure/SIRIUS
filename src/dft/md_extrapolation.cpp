@@ -266,7 +266,7 @@ LinearDensityExtrapolation::push_back_history(Density const& density__)
 }
 
 bool
-LinearDensityExtrapolation::extrapolate(Density& density__) const
+LinearDensityExtrapolation::extrapolate(Density& density__, bool keep_magnetization__) const
 {
     if (history_.empty()) {
         return false;
@@ -282,7 +282,7 @@ LinearDensityExtrapolation::extrapolate(Density& density__) const
     /* with a single time step x_{n} - x_{n-1} is zero */
     auto& prev = history_.back();
 
-    for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
+    for (int j = 0; j < (keep_magnetization__ ? 1 : ctx.num_mag_dims() + 1); j++) {
         auto& f = density__.component(j).rg();
         #pragma omp parallel for
         for (int ig = 0; ig < ctx.gvec().count(); ig++) {
@@ -292,8 +292,19 @@ LinearDensityExtrapolation::extrapolate(Density& density__) const
     }
     for (int ia = 0; ia < ctx.unit_cell().num_atoms(); ia++) {
         auto& dm = density__.density_matrix(ia);
-        for (size_t i = 0; i < dm.size(); i++) {
-            dm[i] = 2.0 * cur.dm[ia][i] - prev.dm[ia][i];
+        auto dm1 = [&](size_t i) { return 2.0 * cur.dm[ia][i] - prev.dm[ia][i]; };
+        if (keep_magnetization__ && ctx.num_mag_dims()) {
+            /* replace only the sum of the up-up and dn-dn blocks */
+            const size_t n = dm.size(0) * dm.size(1);
+            for (size_t i = 0; i < n; i++) {
+                auto d = 0.5 * (dm1(i) + dm1(i + n) - dm[i] - dm[i + n]);
+                dm[i] += d;
+                dm[i + n] += d;
+            }
+        } else {
+            for (size_t i = 0; i < dm.size(); i++) {
+                dm[i] = dm1(i);
+            }
         }
     }
     density__.generate_paw_density();
@@ -360,7 +371,7 @@ LinearWfcExtrapolation::extrapolate(K_point_set& kset__, Density& density__, Pot
         density__.generate<double>(kset__, ctx.use_symmetry(), true, true);
     }
 
-    const bool rho_done = rho_.extrapolate(density__);
+    const bool rho_done = rho_.extrapolate(density__, wf_done && extrapolate_wf_);
 
     if (wf_done || rho_done) {
         potential__.generate(density__, ctx.use_symmetry(), true);
