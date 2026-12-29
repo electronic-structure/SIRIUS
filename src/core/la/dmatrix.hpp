@@ -38,6 +38,15 @@ operator<<(std::ostream& out, std::complex<T> z)
 }
 } // namespace fmt
 
+/// Matrix distribution for a matrix that is stored on each rank.
+inline auto
+create_local_spla_distribution()
+{
+    /* SPLA duplicates the communicator */
+    std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
+    return spla::MatrixDistribution::create_mirror(MPI_COMM_SELF);
+}
+
 /// Distributed matrix.
 template <typename T>
 class dmatrix : public matrix<T>
@@ -68,7 +77,7 @@ class dmatrix : public matrix<T>
     ftn_int descriptor_[9];
 
     /// Matrix distribution used for SPLA library functions
-    spla::MatrixDistribution spla_dist_{spla::MatrixDistribution::create_mirror(MPI_COMM_SELF)};
+    spla::MatrixDistribution spla_dist_{create_local_spla_distribution()};
 
     costa::grid_layout<T> grid_layout_;
 

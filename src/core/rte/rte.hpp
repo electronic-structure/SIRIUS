@@ -27,6 +27,14 @@ namespace sirius {
 /// Run-time error and warning handling.
 namespace rte {
 
+/// Destination of the warnings of the calling thread; standard output by default.
+inline std::ostream*&
+warning_stream()
+{
+    static thread_local std::ostream* out{nullptr};
+    return out;
+}
+
 inline void
 message_impl(bool fatal__, const char* func__, const char* file__, int line__, std::string const& msg__)
 {
@@ -43,7 +51,7 @@ message_impl(bool fatal__, const char* func__, const char* file__, int line__, s
     if (fatal__) {
         throw std::runtime_error(s.str());
     } else {
-        std::cout << s.str() << std::endl;
+        (warning_stream() ? *warning_stream() : std::cout) << s.str() << std::endl;
     }
 }
 

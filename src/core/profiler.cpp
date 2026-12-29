@@ -20,6 +20,6 @@ std::vector<power::Event> power::Profile::events_;
 ::rt_graph::Timer global_rtgraph_timer;
 
 #if defined(SIRIUS_TX)
-acc::txprofiler::Timer global_tx_timer;
+thread_local acc::txprofiler::Timer global_tx_timer;
 #endif
 } // namespace sirius
