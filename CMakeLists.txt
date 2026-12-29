@@ -40,6 +40,7 @@ option(BUILD_TESTING                  "build test executables" OFF) # override d
 option(SIRIUS_USE_VCSQNM              "use variable cell stabilized quasi Newton method" OFF)
 option(SIRIUS_USE_DFTD3               "Enable the dft-d3 contribution" OFF)
 option(SIRIUS_USE_DFTD4               "Enable the dft-d4 contribution" OFF)
+option(SIRIUS_STACKED_CUDA_STANDIN    "test only: run the CUDA backend of the stacked engine on the CPU" OFF)
 set(SIRIUS_GPU_MEMORY_ALIGMENT "512" CACHE STRING "memory alignment of the GPU")
 set(SIRIUS_USE_FP32 "AUTO" CACHE STRING "Enable single precision support.")
 
@@ -221,6 +222,10 @@ endif(SIRIUS_USE_DLAF)
 if(SIRIUS_USE_ELPA)
   find_package(Elpa REQUIRED)
 endif(SIRIUS_USE_ELPA)
+
+if(SIRIUS_STACKED_CUDA_STANDIN AND (SIRIUS_USE_CUDA OR SIRIUS_USE_ROCM))
+  message(FATAL_ERROR "SIRIUS_STACKED_CUDA_STANDIN is for builds without a GPU")
+endif()
 
 if(SIRIUS_USE_MAGMA)
   find_package(MAGMA REQUIRED)

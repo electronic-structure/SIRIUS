@@ -19,6 +19,10 @@
 
 namespace sirius::stacked {
 
+/// True if there is a device which can be used.
+bool
+have_cuda_device() noexcept;
+
 /// Create the CUDA backend on the current device. Throws std::runtime_error if there is no usable device.
 /** Needs only the CUDA toolkit libraries; the GPU state of src/core/acc is not used. One device memory block is
  *  reserved at once. Environment variables:

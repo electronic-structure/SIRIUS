@@ -1438,8 +1438,7 @@ class Backend_cuda : public Backend
         check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
         fft_chunk_ = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
 
-        int num_devices{0};
-        if (cudaGetDeviceCount(&num_devices) != cudaSuccess || num_devices == 0) {
+        if (!have_cuda_device()) {
             throw std::runtime_error("stacked engine: no CUDA device");
         }
         CALL_CUDA(cudaGetDevice, (&device_));
@@ -1984,6 +1983,13 @@ class Backend_cuda : public Backend
         stats_.bytes_peak      = user_.used();
     }
 };
+
+bool
+have_cuda_device() noexcept
+{
+    int n{0};
+    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+}
 
 std::unique_ptr<Backend>
 make_backend_cuda()
