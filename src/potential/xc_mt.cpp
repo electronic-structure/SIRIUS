@@ -115,18 +115,20 @@ xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vec
                 /* add remaining term to Vxc */
                 vxc_tp -= 2.0 * grad_vsigma_grad_rho_tp;
             } else {
-                Spheric_vector_function<function_domain_t::spectral, double> vsigma_grad_rho_lm(sht__.lmmax(), rgrid__);
+                /* components of the divergence up to l are determined by the components of the vector up to l + 1 */
+                int lmax = std::min(sf::lmax(vxc_lm__.angular_domain_size()) + 1, sht__.lmax());
+                Spheric_vector_function<function_domain_t::spectral, double> vsigma_grad_rho_lm(sf::lmmax(lmax),
+                                                                                                rgrid__);
                 for (int x : {0, 1, 2}) {
                     auto vsigma_grad_rho_tp = vsigma_tp * grad_rho_tp[x];
                     transform(sht__, vsigma_grad_rho_tp, vsigma_grad_rho_lm[x]);
                 }
-                auto div_vsigma_grad_rho_tp = transform(sht__, divergence(sht__, vsigma_grad_rho_lm));
-                /* add remaining term to Vxc */
-                vxc_tp -= 2.0 * div_vsigma_grad_rho_tp;
+                /* add remaining term to Vxc; the divergence is already expanded in Rlm */
+                vxc_lm__ += (-2.0 * ixc.weight()) * divergence(sht__, vsigma_grad_rho_lm);
             }
         }
-        exc_lm__ += ixc.weight() * transform(sht__, exc_tp);
-        vxc_lm__ += ixc.weight() * transform(sht__, vxc_tp);
+        exc_lm__ += ixc.weight() * transform(sht__, exc_tp, exc_lm__.angular_domain_size());
+        vxc_lm__ += ixc.weight() * transform(sht__, vxc_tp, vxc_lm__.angular_domain_size());
     } // ixc
 }
 
@@ -326,11 +328,11 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
         }
         /* convert magnetic field back to Rlm */
         for (int j = 0; j < num_mag_dims__; j++) {
-            *vxc__[j + 1] += ixc.weight() * transform(sht__, bxc_tp[j]);
+            *vxc__[j + 1] += ixc.weight() * transform(sht__, bxc_tp[j], vxc__[j + 1]->angular_domain_size());
         }
         /* forward transform from (theta, phi) to Rlm */
-        *vxc__[0] += ixc.weight() * transform(sht__, vxc_tp);
-        exc__ += ixc.weight() * transform(sht__, exc_tp);
+        *vxc__[0] += ixc.weight() * transform(sht__, vxc_tp, vxc__[0]->angular_domain_size());
+        exc__ += ixc.weight() * transform(sht__, exc_tp, exc__.angular_domain_size());
     } // ixc
 }
 

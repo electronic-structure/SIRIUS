@@ -542,7 +542,18 @@ inline void
 transform(SHT const& sht__, Spheric_function<function_domain_t::spatial, T> const& f__,
           Spheric_function<function_domain_t::spectral, T>& g__)
 {
-    sht__.forward_transform(&f__(0, 0), f__.radial_grid().num_points(), sht__.lmmax(), sht__.lmmax(), &g__(0, 0));
+    sht__.forward_transform(&f__(0, 0), f__.radial_grid().num_points(),
+                            std::min(sht__.lmmax(), g__.angular_domain_size()), g__.angular_domain_size(), &g__(0, 0));
+}
+
+/// Transform to spectral domain and compute only the first lmmax components.
+template <typename T>
+inline auto
+transform(SHT const& sht__, Spheric_function<function_domain_t::spatial, T> const& f__, int lmmax__)
+{
+    Spheric_function<function_domain_t::spectral, T> g(lmmax__, f__.radial_grid());
+    transform(sht__, f__, g);
+    return g;
 }
 
 /// Transform to spectral domain.
@@ -550,9 +561,7 @@ template <typename T>
 inline auto
 transform(SHT const& sht__, Spheric_function<function_domain_t::spatial, T> const& f__)
 {
-    Spheric_function<function_domain_t::spectral, T> g(sht__.lmmax(), f__.radial_grid());
-    transform(sht__, f__, g);
-    return g;
+    return transform(sht__, f__, sht__.lmmax());
 }
 
 /// Gradient of the function in complex spherical harmonics.
