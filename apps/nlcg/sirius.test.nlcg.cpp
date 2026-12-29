@@ -387,7 +387,8 @@ main(int argn, char** argv)
 
     // int my_rank = Communicator::world().rank();
 
-    sirius::finalize(1);
+    /* no device reset: the static destructors of rocFFT still use the device */
+    sirius::finalize(true /* MPI finalize */, false /* device reset */);
 
     // if (my_rank == 0)  {
     //     const auto timing_result = ::utils::global_rtgraph_timer.process();
