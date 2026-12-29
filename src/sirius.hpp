@@ -84,8 +84,8 @@ using json = nlohmann::json;
     - \b verification - verification tests
     - .clang-format - source code formatting rules
     - CMakeLists.txt - CMake file of the project
-    - check_format.py, check_format.x - scripts to check source code formatting
-    - clang_format.x - script to apply Clang format to a file
+    - apply_format.x - script to apply Clang format to all source files
+    - .pre-commit-config.yaml - pre-commit hooks which apply Clang format to the source files
 
 */
 
@@ -327,7 +327,8 @@ Below are some basic style rules that we follow:
     \endcode
 
 We use clang-format utility to enforce the basic formatting style. Please have a look at .clang-format config file
-in the source root folder for the definitions and use helper script 'clang_format.x'.
+in the source root folder for the definitions. The formatting is applied by a pre-commit hook: run 'pre-commit install' once
+to enable it for each commit, or 'pre-commit run --all-files' to format the whole source tree.
 
 <b>Class naming convention.</b>
 
