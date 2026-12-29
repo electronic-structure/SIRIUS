@@ -393,24 +393,36 @@ class Eigensolver_lapack : public Eigensolver
         }
 
         PROFILE("Eigensolver_lapack|back_transformation");
-        #pragma omp parallel for schedule(static, 1) num_threads(num_chunks) reduction(max : err)
-        for (int i = 0; i < num_chunks; i++) {
-            ftn_int ncol = chunk_begin(i + 1) - chunk_begin(i);
-            auto zi      = z + static_cast<size_t>(ldz) * chunk_begin(i);
-            ftn_int info1{0};
-            ztype work_size;
-            ftn_int lwork1{-1};
-            FORTRAN(zunmtr)("L", "U", "N", &n__, &ncol, a, &lda, tau.data(), zi, &ldz, &work_size, &lwork1, &info1, 1,
-                            1, 1);
-            lwork1 = static_cast<ftn_int>(work_size.real());
-            std::vector<ztype> work1(lwork1);
-            FORTRAN(zunmtr)("L", "U", "N", &n__, &ncol, a, &lda, tau.data(), zi, &ldz, work1.data(), &lwork1, &info1, 1,
-                            1, 1);
-            ztype alpha{1};
-            FORTRAN(ztrsm)("L", "U", "N", "N", &n__, &ncol, &alpha, b, &ldb, zi, &ldz, 1, 1, 1, 1);
-            err = std::max(err, std::abs(info1));
+        /* Same as zunmtr and ztrsm. zunmtr can't be called by several threads with the same matrix, because some versions
+         * of LAPACK temporarily overwrite the diagonal elements of the reflectors. This might also be the case for zlarft,
+         * therefore the triangular factors of the block reflectors are computed before the parallel region. */
+        ftn_int const num_reflectors = n__ - 1;
+        ftn_int const nbr{32};
+        std::vector<ztype> tfac(static_cast<size_t>(nbr) * (num_reflectors + nbr));
+        /* reflectors of zhetrd for uplo = 'U' start in the second column */
+        auto v = [&](ftn_int i) { return a + static_cast<size_t>(lda) * (i + 1); };
+        for (ftn_int i = 0; i < num_reflectors; i += nbr) {
+            ftn_int ib = std::min(nbr, num_reflectors - i);
+            ftn_int m  = i + ib;
+            ftn_int ldt{nbr};
+            FORTRAN(zlarft)("B", "C", &m, &ib, v(i), &lda, &tau[i], &tfac[static_cast<size_t>(nbr) * i], &ldt, 1, 1);
         }
-        return err;
+        #pragma omp parallel for schedule(static, 1) num_threads(num_chunks)
+        for (int j = 0; j < num_chunks; j++) {
+            ftn_int ncol = chunk_begin(j + 1) - chunk_begin(j);
+            auto zj      = z + static_cast<size_t>(ldz) * chunk_begin(j);
+            std::vector<ztype> work1(static_cast<size_t>(ncol) * nbr);
+            for (ftn_int i = 0; i < num_reflectors; i += nbr) {
+                ftn_int ib = std::min(nbr, num_reflectors - i);
+                ftn_int m  = i + ib;
+                ftn_int ldt{nbr};
+                FORTRAN(zlarfb)("L", "N", "B", "C", &m, &ncol, &ib, v(i), &lda, &tfac[static_cast<size_t>(nbr) * i],
+                                &ldt, zj, &ldz, work1.data(), &ncol, 1, 1, 1, 1);
+            }
+            ztype alpha{1};
+            FORTRAN(ztrsm)("L", "U", "N", "N", &n__, &ncol, &alpha, b, &ldb, zj, &ldz, 1, 1, 1, 1);
+        }
+        return 0;
     }
 
     /// wrapper for solving a generalized eigen-value problem for N lowest eigen-pairs.
