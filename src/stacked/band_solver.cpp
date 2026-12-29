@@ -36,6 +36,30 @@ namespace {
 
 using Impl = Crystal_bands::Impl;
 
+/// Same pseudo-random numbers as random<double>(), but without a global state.
+class Random
+{
+  private:
+    uint32_t a_;
+
+  public:
+    explicit Random(uint32_t seed__ = 123456)
+        : a_{seed__}
+    {
+    }
+
+    double
+    operator()()
+    {
+        a_ = (a_ ^ 61) ^ (a_ >> 16);
+        a_ = a_ + (a_ << 3);
+        a_ = a_ ^ (a_ >> 4);
+        a_ = a_ * 0x27d4eb2d;
+        a_ = a_ ^ (a_ >> 15);
+        return static_cast<double>(a_) / std::numeric_limits<uint32_t>::max();
+    }
+};
+
 /* Work arrays start at a multiple of 64 bytes. */
 inline size_t
 align(size_t n__)
@@ -167,7 +191,8 @@ struct Group
     int ik{0};
     Problem_size size;
     Work_layout layout;
-    size_t bytes_total{0}; // in complex numbers
+    /* size of the memory in complex numbers */
+    size_t num_elements{0};
     complex_t* memory{nullptr};
     complex_t* projectors{nullptr};
     int num_active{0};
@@ -345,8 +370,8 @@ class Stacked_solver
             auto X  = p->phi_col(p->N);
             auto bX = p->bphi_col(p->N);
             projection_jobs(c, p->g->ik, p->g->projectors, p->n, X, bX, p->np, project);
-            inner.push_back(make_gemm('C', 'N', p->N + p->n, p->n, p->m, 1.0, p->phi, p->m, X, p->m, 0.0, p->gram,
-                                      p->cap));
+            inner.push_back(
+                    make_gemm('C', 'N', p->N + p->n, p->n, p->m, 1.0, p->phi, p->m, X, p->m, 0.0, p->gram, p->cap));
             if (c.has_q && p->np) {
                 coupling_jobs(c, p->g->ik, p->ispn, true, p->n, bX, p->np, p->small1, p->np, pass1, pass2);
                 inner_q.push_back(make_gemm('C', 'N', p->N + p->n, p->n, p->np, 1.0, p->bphi, p->np, p->small1, p->np,
@@ -354,8 +379,8 @@ class Stacked_solver
             }
             auto M = p->gram + p->N;
             if (p->N) {
-                schur.push_back(make_gemm('C', 'N', p->n, p->n, p->N, -1.0, p->gram, p->cap, p->gram, p->cap, 1.0, M,
-                                          p->cap));
+                schur.push_back(
+                        make_gemm('C', 'N', p->n, p->n, p->N, -1.0, p->gram, p->cap, p->gram, p->cap, 1.0, M, p->cap));
             }
             if (get_norm__) {
                 copy.push_back(make_copy(1, M, p->cap + 1, p->n, exchange_.data() + p->exchange, 1));
@@ -419,8 +444,8 @@ class Stacked_solver
             }
             auto X = p->phi_col(p->N);
             if (p->N) {
-                project.push_back(make_gemm('N', 'N', p->m, p->n, p->N, -1.0, p->phi, p->m, p->gram, p->cap, 1.0, X,
-                                            p->m));
+                project.push_back(
+                        make_gemm('N', 'N', p->m, p->n, p->N, -1.0, p->phi, p->m, p->gram, p->cap, 1.0, X, p->m));
             }
             int n1 = p->n - first;
             rotate.push_back(make_gemm('N', 'N', p->m, n1, p->n, 1.0, X, p->m,
@@ -510,13 +535,13 @@ class Stacked_solver
                     p->again = true;
                     continue;
                 }
-                p->again = ratio < min_ratio ||
-                           (p->num_pass == 1 && p->g->c->ctx.cfg().iterative_solver().extra_ortho());
-                auto X   = p->phi_col(p->N);
-                auto bX  = p->bphi_col(p->N);
+                p->again =
+                        ratio < min_ratio || (p->num_pass == 1 && p->g->c->ctx.cfg().iterative_solver().extra_ortho());
+                auto X  = p->phi_col(p->N);
+                auto bX = p->bphi_col(p->N);
                 if (p->N) {
-                    project.push_back(make_gemm('N', 'N', p->m, p->n, p->N, -1.0, p->phi, p->m, p->gram, p->cap, 1.0, X,
-                                                p->m));
+                    project.push_back(
+                            make_gemm('N', 'N', p->m, p->n, p->N, -1.0, p->phi, p->m, p->gram, p->cap, 1.0, X, p->m));
                 }
                 trsm.push_back({p->m, p->n, p->gram + p->N, p->cap, X, p->m});
                 /* otherwise projections are computed again */
@@ -550,21 +575,13 @@ class Stacked_solver
     {
         auto& kd = p__.g->c->k[p__.g->ik];
         std::vector<complex_t> x(static_cast<size_t>(p__.m) * p__.n);
-        uint32_t a = 123456 + 7919 * p__.num_fill;
-        auto rnd   = [&a]() {
-            a = (a ^ 61) ^ (a >> 16);
-            a = a + (a << 3);
-            a = a ^ (a >> 4);
-            a = a * 0x27d4eb2d;
-            a = a ^ (a >> 15);
-            return static_cast<double>(a) / std::numeric_limits<uint32_t>::max() - 0.5;
-        };
+        Random random(123456 + 7919 * p__.num_fill);
         for (int j = 0; j < p__.n; j++) {
             for (int s = 0; s < p__.g->c->num_sc; s++) {
                 for (int ig = 0; ig < kd.ngk; ig++) {
                     double ekin = 0.5 * kd.kp->gkvec().gkvec_cart(gvec_index_t::local(ig)).length2();
-                    double re   = rnd();
-                    double im   = rnd();
+                    double re   = random() - 0.5;
+                    double im   = random() - 0.5;
                     x[ig + kd.ngk * s + static_cast<size_t>(p__.m) * j] = complex_t(re, im) / (1 + ekin * ekin);
                 }
             }
@@ -649,8 +666,8 @@ class Stacked_solver
         std::vector<Heevd_job> heevd;
         for (auto p : list__) {
             int nr = p->N - p->L;
-            copy.push_back(make_copy(nr, p->hmlt + p->L + static_cast<size_t>(p->cap) * p->L, p->cap, nr, p->evec,
-                                     p->cap));
+            copy.push_back(
+                    make_copy(nr, p->hmlt + p->L + static_cast<size_t>(p->cap) * p->L, p->cap, nr, p->evec, p->cap));
             Heevd_job j;
             j.n   = nr;
             j.a   = p->evec;
@@ -663,7 +680,7 @@ class Stacked_solver
         b_.copy(copy);
         b_.heevd(heevd);
         for (size_t i = 0; i < heevd.size(); i++) {
-            auto p = list__[i];
+            auto p  = list__[i];
             auto& e = heevd[i].eval;
             if (heevd[i].info || !std::all_of(e.begin(), e.end(), [](double x) { return std::isfinite(x); })) {
                 p->fail("failed to diagonalize the Hamiltonian matrix");
@@ -735,8 +752,8 @@ class Stacked_solver
                 exchange_host_[p->exchange + i] = -p->eval[p->sel[i]];
             }
             select.push_back(j);
-            make_psi.push_back(make_gemm('N', 'N', p->m, ns, nr, 1.0, p->phi_col(p->L), p->m, p->rot, p->cap, 0.0,
-                                         p->tmp1, p->m));
+            make_psi.push_back(
+                    make_gemm('N', 'N', p->m, ns, nr, 1.0, p->phi_col(p->L), p->m, p->rot, p->cap, 0.0, p->tmp1, p->m));
             make_psi.push_back(make_gemm('N', 'N', p->m, ns, nr, 1.0, p->hloc_col(p->L), p->m, p->rot, p->cap, 0.0,
                                          p->tmp2, p->m));
             if (p->np) {
@@ -837,8 +854,7 @@ class Stacked_solver
                 j.dst    = p->tmp1;
                 j.ld_dst = p->m;
                 pack.push_back(j);
-                unpack.push_back(
-                        make_copy(p->m, p->tmp1, p->m, p->n, p->phi_col(p->restart ? p->nb : p->N), p->m));
+                unpack.push_back(make_copy(p->m, p->tmp1, p->m, p->n, p->phi_col(p->restart ? p->nb : p->N), p->m));
             }
             std::copy(p->eval.begin(), p->eval.end(), p->eval_old.begin());
         }
@@ -861,8 +877,8 @@ class Stacked_solver
         for (auto p : list__) {
             int nr = p->N - p->L;
             int n  = p->nb - p->L;
-            rotate1.push_back(make_gemm('N', 'N', p->m, n, nr, 1.0, p->phi_col(p->L), p->m, p->evec, p->cap, 0.0,
-                                        p->tmp1, p->m));
+            rotate1.push_back(
+                    make_gemm('N', 'N', p->m, n, nr, 1.0, p->phi_col(p->L), p->m, p->evec, p->cap, 0.0, p->tmp1, p->m));
             copy1.push_back(make_copy(p->m, p->tmp1, p->m, n, p->phi_col(p->L), p->m));
             rotate2.push_back(make_gemm('N', 'N', p->m, n, nr, 1.0, p->hloc_col(p->L), p->m, p->evec, p->cap, 0.0,
                                         p->tmp1, p->m));
@@ -951,16 +967,12 @@ class Stacked_solver
                     *ctx.ri().ps_atomic_wf_, phi);
         }
 
-        /* same generator as random_uint32(), but without a global state */
         std::vector<double> noise(4096);
-        uint32_t a = 123456;
+        Random random;
+        /* the normal code starts with the second number */
+        random();
         for (auto& e : noise) {
-            a = (a ^ 61) ^ (a >> 16);
-            a = a + (a << 3);
-            a = a ^ (a >> 4);
-            a = a * 0x27d4eb2d;
-            a = a ^ (a >> 15);
-            e = 1e-5 * (static_cast<double>(a) / std::numeric_limits<uint32_t>::max());
+            e = 1e-5 * random();
         }
 
         std::vector<complex_t> result(static_cast<size_t>(g__.size.m) * num_phi * c.num_sc, complex_t(0, 0));
@@ -980,7 +992,8 @@ class Stacked_solver
             }
             /* pure up- and dn- spinors */
             for (int s = 0; s < c.num_sc; s++) {
-                std::copy(src, src + ngk, result.data() + static_cast<size_t>(g__.size.m) * (i + num_phi * s) + ngk * s);
+                std::copy(src, src + ngk,
+                          result.data() + static_cast<size_t>(g__.size.m) * (i + num_phi * s) + ngk * s);
             }
         }
         return result;
@@ -1073,20 +1086,20 @@ class Stacked_solver
                     break;
                 }
                 if (init_) {
-                    int n    = std::min(c.num_starting_functions(), g.size.m);
-                    g.layout = Work_layout(g.size, std::max(n, g.size.nb), std::max(n, g.size.nb), false);
+                    int n          = std::min(c.num_starting_functions(), g.size.m);
+                    g.layout       = Work_layout(g.size, std::max(n, g.size.nb), std::max(n, g.size.nb), false);
                     g.layout.block = n;
                 } else {
                     g.layout = Work_layout(g.size, subspace_capacity(c.ctx, g.size), g.size.nb, true);
                 }
-                g.num_active  = c.num_spin_steps;
-                g.bytes_total = align(c.k[ik].projectors.size()) + g.layout.total * c.num_spin_steps;
+                g.num_active   = c.num_spin_steps;
+                g.num_elements = align(c.k[ik].projectors.size()) + g.layout.total * c.num_spin_steps;
                 groups.push_back(g);
             }
         }
         size_t total{0};
         for (auto& g : groups) {
-            total += g.bytes_total;
+            total += g.num_elements;
             for (int ispn = 0; ispn < g.c->num_spin_steps; ispn++) {
                 Problem p;
                 p.g    = &g;
@@ -1121,9 +1134,9 @@ class Stacked_solver
 
             std::deque<Group*> waiting;
             for (auto& g : groups) {
-                if (g.req->error.empty() && g.bytes_total > arena->size()) {
+                if (g.req->error.empty() && g.num_elements > arena->size()) {
                     std::stringstream s;
-                    s << "not enough device memory: one k-point needs " << (g.bytes_total * sizeof(complex_t) >> 20)
+                    s << "not enough device memory: one k-point needs " << (g.num_elements * sizeof(complex_t) >> 20)
                       << " MB, " << (arena->size() * sizeof(complex_t) >> 20) << " MB are available";
                     g.req->error = s.str();
                 }
@@ -1140,7 +1153,7 @@ class Stacked_solver
                         it = waiting.erase(it);
                         continue;
                     }
-                    g.memory = arena->allocate(g.bytes_total);
+                    g.memory = arena->allocate(g.num_elements);
                     if (g.memory) {
                         this->enter(g, problems, entered);
                         it = waiting.erase(it);
@@ -1188,7 +1201,7 @@ class Stacked_solver
                 for (auto p : all) {
                     if (p->failed() || p->done) {
                         if (--p->g->num_active == 0) {
-                            arena->deallocate(p->g->memory, p->g->bytes_total);
+                            arena->deallocate(p->g->memory, p->g->num_elements);
                         }
                     } else {
                         active.push_back(p);

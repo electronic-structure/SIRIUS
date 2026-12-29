@@ -178,9 +178,8 @@ struct Crystal_bands::Impl
 /// Append jobs which compute C = D B or C = Q B, where B [np, n] are projections; for a zero matrix C is set to zero.
 /** Jobs of the second list must be executed after the first one. */
 void
-coupling_jobs(Crystal_bands::Impl const& crystal__, int ik__, int ispn__, bool overlap__, int n__,
-              complex_t const* b__, int ldb__, complex_t* c__, int ldc__, std::vector<Gemm_job>& pass1__,
-              std::vector<Gemm_job>& pass2__);
+coupling_jobs(Crystal_bands::Impl const& crystal__, int ik__, int ispn__, bool overlap__, int n__, complex_t const* b__,
+              int ldb__, complex_t* c__, int ldc__, std::vector<Gemm_job>& pass1__, std::vector<Gemm_job>& pass2__);
 
 /// Append jobs which compute B = <p|phi>; p is the device copy of projectors.
 void

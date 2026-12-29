@@ -93,8 +93,8 @@ Crystal_bands::device_bytes(Simulation_context const& ctx__, K_point_set const& 
             size_t nh = num_hubbard_projectors(ctx__);
             result += nh * nh * ns * sizeof(complex_t);
         }
-        result += solver_work_bytes(ctx__, {static_cast<int>(ngk) * nsc, static_cast<int>(np) * nsc,
-                                            ctx__.num_bands()});
+        result +=
+                solver_work_bytes(ctx__, {static_cast<int>(ngk) * nsc, static_cast<int>(np) * nsc, ctx__.num_bands()});
     }
     return result;
 }
@@ -405,9 +405,8 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
 }
 
 void
-coupling_jobs(Crystal_bands::Impl const& crystal__, int ik__, int ispn__, bool overlap__, int n__,
-              complex_t const* b__, int ldb__, complex_t* c__, int ldc__, std::vector<Gemm_job>& pass1__,
-              std::vector<Gemm_job>& pass2__)
+coupling_jobs(Crystal_bands::Impl const& crystal__, int ik__, int ispn__, bool overlap__, int n__, complex_t const* b__,
+              int ldb__, complex_t* c__, int ldc__, std::vector<Gemm_job>& pass1__, std::vector<Gemm_job>& pass2__)
 {
     auto make_jobs = [&](std::vector<Crystal_bands::Impl::Block> const& blocks, bool first,
                          std::vector<Gemm_job>& jobs) {
