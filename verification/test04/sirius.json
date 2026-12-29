@@ -56,8 +56,8 @@
             "atom_types" : ["Li", "F"],
 
             "atom_files" : {
-                "Li" : "Li.pz-s-kjpaw_psl.0.2.1.UPF.json",
-                "F"  : "F.pz-n-kjpaw_psl.0.1.UPF.json"
+                "Li" : "../pseudos/Li.pz-s-kjpaw_psl.0.2.1.UPF.json",
+                "F"  : "../pseudos/F.pz-n-kjpaw_psl.0.1.UPF.json"
             },
 
             "atoms" : {

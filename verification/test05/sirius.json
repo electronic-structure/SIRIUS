@@ -57,7 +57,7 @@
 
         "atom_types" : ["Ni", "O"],
 
-        "atom_files" : {"Ni" : "ni_lda_v1.4.uspp.F.UPF.json", "O" : "o_lda_v1.2.uspp.F.UPF.json"},
+        "atom_files" : {"Ni" : "ni_lda_v1.4.uspp.F.UPF.json", "O" : "../pseudos/o_lda_v1.2.uspp.F.UPF.json"},
 
         "atoms" : { "Ni" : [ [0,    0,    0,    0,  0,  2], 
                              [0.5, 0.5, 0.5,    0,  0, -2] 
