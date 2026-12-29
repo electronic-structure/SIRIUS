@@ -16,6 +16,7 @@
 * [Installation](#installation)
   * [Configuring SIRIUS](#configuring-sirius)
   * [Developing and debugging SIRIUS](#developing-and-debugging-sirius)
+  * [Code formatting](#code-formatting)
   * [Manual installation](#manual-installation)
   * [Installation on Piz Daint](#installation-on-piz-daint)
 * [Accelerating DFT codes](#accelerating-dft-codes)
@@ -102,6 +103,23 @@ $ export SPEC="sirius@develop build_type=Debug +cuda"
 $ spack install --only=dependencies $SPEC
 $ spack build-env $SPEC -- cmake ..
 $ spack build-env $SPEC -- make -j$(nproc)
+```
+
+### Code formatting
+The C++ sources are formatted with `clang-format`, which is run through [pre-commit](https://pre-commit.com). The same
+check runs in CI for each pull request. Install `pre-commit` (e.g. `pip install pre-commit`) and enable the hook once per clone:
+```bash
+$ pre-commit install --allow-missing-config
+```
+`pre-commit` downloads the required version of `clang-format` by itself. With `--allow-missing-config`, commits still work
+on branches that don't contain `.pre-commit-config.yaml`.
+
+The hook checks the staged files at each `git commit`. If it has to reformat a file, the commit is aborted and the changes are
+left in the working tree: add them with `git add` and commit again.
+
+To format all source files without committing, run
+```bash
+$ pre-commit run --all-files
 ```
 
 ### Manual installation
