@@ -485,6 +485,7 @@ DFT_ground_state::print_info(std::ostream& out__) const
     double one_elec_en = evalsum1 - (evxc + evha + ebxc);
 
     if (ctx_.electronic_structure_method() == electronic_structure_method_t::pseudopotential) {
+        one_elec_en -= potential_.energy_vtau(density_);
         one_elec_en -= potential_.PAW_one_elec_energy(density_);
         one_elec_en -= hub_one_elec;
     }

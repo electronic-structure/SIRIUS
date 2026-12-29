@@ -13,7 +13,7 @@
 using namespace sirius;
 
 auto
-meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::string solver = "exact")
+meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::string solver = "exact", bool paw = false)
 {
     auto conf                          = R"({"parameters": {
         "electronic_structure_method": "pseudopotential", "use_symmetry": false,
@@ -26,6 +26,10 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
     conf["parameters"]["gamma_point"]  = gamma;
     conf["parameters"]["num_mag_dims"] = mag;
     conf["iterative_solver"]["type"]   = solver;
+    if (paw) {
+        conf["parameters"]["pw_cutoff"] = 6.0;
+        conf["parameters"]["gk_cutoff"] = 1.9;
+    }
     if (mag) {
         conf["parameters"]["fixed_mag"] = 0.4;
     }
@@ -36,7 +40,7 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
     ctx->unit_cell().set_lattice_vectors({{8, 0, 0}, {0, 9, 0}, {0, 0, 10}});
     auto& type = ctx->unit_cell().add_atom_type("He");
     type.zn(2);
-    type.set_radial_grid(radial_grid_t::lin_exp, 400, 0.0, 20.0, 6);
+    type.set_radial_grid(radial_grid_t::lin_exp, 400, paw ? 1e-5 : 0.0, paw ? 5.0 : 20.0, 6);
     std::vector<double> v(400), rho(400), orbital(400);
     for (int ir = 0; ir < 400; ir++) {
         double r    = type.radial_grid(ir);
@@ -48,16 +52,46 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
     type.ps_total_charge_density(rho);
     type.ps_core_charge_density(std::vector<double>(400, 0));
     type.add_ps_atomic_wf(1, angular_momentum(0), orbital);
-    type.d_mtrx_ion(matrix<double>({0, 0}));
+    if (paw) {
+        type.is_paw(true);
+        std::vector<double> ae(400), ps(400), beta(400), q(400), core(400), tau(400);
+        for (int ir = 0; ir < 400; ++ir) {
+            double r = type.radial_grid(ir);
+            ae[ir]   = r * std::exp(-r * r);
+            ps[ir]   = r * std::exp(-0.8 * r * r);
+            beta[ir] = r * std::exp(-2 * r * r);
+            // Zero monopole keeps the trial PW rotations normalized in the PAW metric.
+            q[ir]    = 0.05 * r * r * (0.75 - r * r) * std::exp(-2 * r * r);
+            core[ir] = 0.02 * std::exp(-3 * r * r);
+            tau[ir]  = 0.03 * std::exp(-3 * r * r);
+        }
+        type.add_beta_radial_function(angular_momentum(0), beta);
+        type.add_q_radial_function(0, 0, 0, q);
+        matrix<double> dion({1, 1});
+        dion.zero();
+        type.d_mtrx_ion(dion);
+        type.add_ae_paw_wf(ae);
+        type.add_ps_paw_wf(ps);
+        type.ps_core_charge_density(core);
+        type.ps_core_kinetic_density(tau);
+        type.paw_ae_core_charge_density(core);
+        type.paw_ae_core_kinetic_density(tau);
+        type.paw_wf_occ({2.0});
+    } else {
+        type.d_mtrx_ion(matrix<double>({0, 0}));
+    }
     ctx->unit_cell().add_atom("He", {0.2, 0.3, 0.4});
+    if (paw && scf) {
+        ctx->unit_cell().add_atom("He", {0.7, 0.8, 0.9});
+    }
     ctx->initialize();
     return ctx;
 }
 
 int
-test_meta_gga(bool gamma, int mag, bool parallel_fft)
+test_meta_gga(bool gamma, int mag, bool parallel_fft, bool paw)
 {
-    auto ctx = meta_context(gamma, mag, parallel_fft);
+    auto ctx = meta_context(gamma, mag, parallel_fft, false, "exact", paw);
     K_point_set ks(*ctx);
     if (gamma) {
         ks.add_kpoint({0, 0, 0}, 1);
@@ -111,7 +145,8 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft)
         density.generate<double>(ks, false, true, true);
         potential.generate(density, false, true);
         return density.kinetic_density().scalar().integrate().total + 0.5 * potential.energy_vha() +
-               energy_vloc(density, potential) + potential.energy_exc(density) + potential.ewald_energy();
+               energy_vloc(density, potential) + potential.energy_exc(density) + potential.ewald_energy() +
+               potential.PAW_total_energy(density);
     };
     double energy = evaluate(0);
     // Evaluate the same weighted functional directly with Libxc, independently
@@ -119,13 +154,27 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft)
     int nr = ctx->spfft<double>().local_slice_size(), ns = ctx->num_spins(), ng = ns == 1 ? 1 : 3;
     std::vector<double> rho(nr * ns), tau(nr * ns), sigma(nr * ng), lapl(nr * ns, 0), eps(nr);
     std::vector<Smooth_periodic_vector_function<double>> grad;
+    mdarray<std::complex<double>, 2> q;
+    if (paw) {
+        q = density.generate_rho_aug();
+        check("nonzero on-site XC", std::abs(potential.PAW_xc_total_energy(density)) > 1e-10 ? 0 : 1, 0);
+    }
     for (int s = 0; s < ns; s++) {
         Smooth_periodic_function<double> n(ctx->spfft<double>(), ctx->gvec_fft_sptr());
+        if (paw) {
+            for (int ig = 0; ig < ctx->gvec().count(); ++ig) {
+                n.f_pw_local(ig) = (q(ig, 0) + (mag ? (1.0 - 2 * s) * q(ig, 1) : 0)) / double(ns);
+            }
+            n.fft_transform(1);
+        }
         for (int ir = 0; ir < nr; ir++) {
+            double correction = paw ? density.rho_pseudo_core().value(ir) / ns - n.value(ir) : 0;
             n.value(ir) =
-                    (density.rho().rg().value(ir) + (ns == 1 ? 0 : (1 - 2 * s) * density.mag(0).rg().value(ir))) / ns;
+                    (density.rho().rg().value(ir) + (ns == 1 ? 0 : (1 - 2 * s) * density.mag(0).rg().value(ir))) / ns +
+                    correction;
             rho[ns * ir + s] = n.value(ir);
             tau[ns * ir + s] = (density.kinetic_density().scalar().rg().value(ir) +
+                                (paw ? density.tau_pseudo_core().value(ir) : 0) +
                                 (ns == 1 ? 0 : (1 - 2 * s) * density.kinetic_density().vector(0).rg().value(ir))) /
                                ns;
         }
@@ -171,7 +220,7 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft)
     check("weighted Libxc energy", std::abs(reference - potential.energy_exc(density)), 2e-13);
     check("tau contribution nonzero", std::abs(potential.energy_vtau(density)) > 1e-6 ? 0 : 1, 0);
 
-    if (!gamma) {
+    if (!gamma && !paw) {
         auto file = "meta_gga_restart_" + std::to_string(ctx->comm().size()) + ".h5";
         ctx->create_storage_file(file);
         density.save(file);
@@ -242,16 +291,28 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft)
         rejected = true;
     }
     check("collective invalid tau rejection", rejected ? 0 : 1, 0);
+    if (paw) {
+        if (ctx->comm().rank() == 0) {
+            ctx->unit_cell().atom_type(0).ps_core_kinetic_density({0.1});
+        }
+        rejected = false;
+        try {
+            Potential incomplete(*ctx);
+        } catch (std::exception const&) {
+            rejected = true;
+        }
+        check("collective incomplete PAW core rejection", rejected ? 0 : 1, 0);
+    }
     return failures;
 }
 
 int
-test_meta_scf(int mag, bool parallel_fft)
+test_meta_scf(int mag, bool parallel_fft, bool paw)
 {
     int failures{0};
     double reference{0};
     for (auto solver : {"exact", "davidson"}) {
-        auto ctx = meta_context(false, mag, parallel_fft, true, solver);
+        auto ctx = meta_context(false, mag, parallel_fft, true, solver, paw);
         K_point_set ks(*ctx);
         ks.add_kpoint({0.1, -0.1, 0.07}, 1);
         ks.initialize();
@@ -262,7 +323,7 @@ test_meta_scf(int mag, bool parallel_fft)
         auto const& d = ground.density();
         auto const& p = ground.potential();
         double direct = d.kinetic_density().scalar().integrate().total + 0.5 * p.energy_vha() + energy_vloc(d, p) +
-                        p.energy_exc(d) + p.ewald_energy();
+                        p.energy_exc(d) + p.ewald_energy() + p.PAW_total_energy(d);
         double error  = std::abs(direct - ks_energy(*ctx, ks, d, p));
         failures += !std::isfinite(error) || error > 2e-7;
         if (ctx->cfg().iterative_solver().type() == "exact") {
@@ -360,9 +421,11 @@ main(int argc, char** argv)
     sirius::initialize(1);
     bool parallel = mpi::Communicator::world().size() > 1;
     int result    = call_test("Libxc meta-GGA capabilities", test_meta_capabilities);
-    result += call_test("Libxc meta-GGA orbital derivative, Gamma", test_meta_gga, true, 0, parallel);
-    result += call_test("Libxc meta-GGA orbital derivative, collinear", test_meta_gga, false, 1, parallel);
-    result += call_test("Libxc meta-GGA SCF", test_meta_scf, parallel ? 1 : 0, parallel);
+    result += call_test("Libxc meta-GGA orbital derivative, Gamma", test_meta_gga, true, 0, parallel, false);
+    result += call_test("Libxc meta-GGA orbital derivative, collinear", test_meta_gga, false, 1, parallel, false);
+    result += call_test("Libxc meta-GGA SCF", test_meta_scf, parallel ? 1 : 0, parallel, false);
+    result += call_test("PAW meta-GGA orbital derivative", test_meta_gga, false, 1, parallel, true);
+    result += call_test("PAW meta-GGA SCF", test_meta_scf, parallel ? 1 : 0, parallel, true);
     sirius::finalize();
     return std::min(result, 1);
 }

@@ -104,13 +104,40 @@ Potential::Potential(Simulation_context& ctx__)
                 ctx_.cfg().parameters().veff_pw_cutoff() > 0) {
                 RTE_THROW("Libxc meta-GGA SCF currently requires CPU scalar/collinear fp64 orbitals");
             }
-            if (ctx_.full_potential() || unit_cell_.num_paw_atoms()) {
-                RTE_THROW("Libxc meta-GGA currently supports norm-conserving PW calculations only");
+            if ((ctx_.full_potential() || unit_cell_.num_paw_atoms()) &&
+                (ctx_.use_symmetry() || ctx_.cfg().settings().sht_coverage() != 0 ||
+                 ctx_.cfg().parameters().extra_charge() != 0)) {
+                RTE_THROW("PAW/LAPW meta-GGA requires a neutral cell, Lebedev quadrature and disabled symmetry");
+            }
+            if (ctx_.full_potential() &&
+                (ctx_.cfg().control().use_second_variation() || ctx_.cfg().iterative_solver().type() != "exact" ||
+                 ctx_.valence_relativity() != relativity_t::none ||
+                 (unit_cell_.num_core_electrons() && ctx_.core_relativity() != relativity_t::none))) {
+                RTE_THROW("LAPW meta-GGA requires nonrelativistic states and an exact single-variation solve");
+            }
+            if (unit_cell_.num_paw_atoms()) {
+                paw_meta_fields_.resize(unit_cell_.num_atom_types());
             }
             for (int iat = 0; iat < unit_cell_.num_atom_types(); iat++) {
                 auto const& type = unit_cell_.atom_type(iat);
-                if (type.augment() || type.spin_orbit_coupling()) {
-                    RTE_THROW("Libxc meta-GGA requires scalar norm-conserving pseudopotentials");
+                if (ctx_.full_potential()) {
+                    continue;
+                }
+                if (type.spin_orbit_coupling() || type.augment() != type.is_paw()) {
+                    RTE_THROW("Libxc meta-GGA requires scalar norm-conserving or charge-augmented PAW setups");
+                }
+                if (type.is_paw()) {
+                    type.check_ps_core_kinetic_density();
+                    type.paw_ae_core_kinetic_density();
+                    auto const& rho = type.paw_ae_core_charge_density();
+                    if (rho.size() != static_cast<size_t>(type.num_mt_points()) || type.radial_grid().first() <= 0 ||
+                        std::any_of(rho.begin(), rho.end(), [](double v) { return !std::isfinite(v) || v < 0; })) {
+                        RTE_THROW("PAW meta-GGA requires a finite AE core density on a positive radial grid");
+                    }
+                    // The Bloechl PAW energy excludes the compensation charge from both XC representations.
+                    paw_meta_fields_[iat][0] = std::make_unique<PAW_local_fields>(type, true, false);
+                    paw_meta_fields_[iat][1] = std::make_unique<PAW_local_fields>(type, false, false);
+                    continue;
                 }
                 auto const& core = type.ps_core_charge_density();
                 if (std::any_of(core.begin(), core.end(), [](double v) { return v != 0; })) {
@@ -118,6 +145,11 @@ Potential::Potential(Simulation_context& ctx__)
                 }
             }
             for (auto& functional : xc_func_) {
+                auto flags = functional.handler()->info->flags;
+                if (!(flags & XC_FLAGS_HAVE_EXC) || !(flags & XC_FLAGS_HAVE_VXC) || !(flags & XC_FLAGS_3D) ||
+                    (flags & XC_FLAGS_VV10)) {
+                    RTE_THROW("Libxc meta-GGA requires semilocal 3D terms with both energy and potential");
+                }
                 if (functional.is_meta_gga()) {
                     // Validate capabilities without evaluating any grid points.
                     functional.get_meta(0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -315,6 +347,10 @@ Potential::generate(Density const& density__, bool use_symmetry__, bool transfor
     PROFILE("sirius::Potential::generate");
     power::Profile p1("generate_pot");
 
+    if (use_symmetry__ && kinetic_potential_ && !external_xc_registered_ &&
+        (ctx_.full_potential() || unit_cell_.num_paw_atoms())) {
+        RTE_THROW("PAW/LAPW meta-GGA cannot symmetrize XC operators independently of their quadrature");
+    }
     if (!ctx_.full_potential()) {
         /* save current effective potential */
         for (size_t ig = 0; ig < effective_potential().rg().f_pw_local().size(); ig++) {

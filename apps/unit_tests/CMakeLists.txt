@@ -14,7 +14,11 @@ endforeach()
 set_tests_properties(test_kinetic_density test_meta_gga test_external_xc PROPERTIES TIMEOUT 120)
 add_test(NAME test_lapw_xc_scf_collinear COMMAND test_lapw_xc_scf collinear)
 add_test(NAME test_lapw_xc_scf_core COMMAND test_lapw_xc_scf core)
-set_tests_properties(test_lapw_xc_scf test_lapw_xc_scf_collinear test_lapw_xc_scf_core PROPERTIES TIMEOUT 120
+add_test(NAME test_lapw_meta_gga COMMAND test_lapw_xc_scf scalar meta)
+add_test(NAME test_lapw_meta_gga_collinear COMMAND test_lapw_xc_scf collinear meta)
+add_test(NAME test_lapw_meta_gga_core COMMAND test_lapw_xc_scf core meta)
+set_tests_properties(test_lapw_xc_scf test_lapw_xc_scf_collinear test_lapw_xc_scf_core
+                     test_lapw_meta_gga test_lapw_meta_gga_collinear test_lapw_meta_gga_core PROPERTIES TIMEOUT 120
                      ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_radial_core_xc PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 if(MPIEXEC_EXECUTABLE)

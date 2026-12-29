@@ -12,6 +12,7 @@
  */
 
 #include "potential.hpp"
+#include "xc_mt_meta.hpp"
 #include "symmetry/symmetrize_mt_function.hpp"
 
 namespace sirius {
@@ -58,6 +59,7 @@ Potential::generate_PAW_effective_potential(Density const& density)
     paw_ps_exc_->zero();
 
     paw_hartree_total_energy_ = 0.0;
+    paw_meta_energy_          = 0;
 
     /* calculate xc and hartree for atoms */
     for (auto it : unit_cell_.spl_num_paw_atoms()) {
@@ -97,7 +99,7 @@ Potential::generate_PAW_effective_potential(Density const& density)
         auto ia = unit_cell_.paw_atom_index(i);
         calc_PAW_local_Dij(ia, d_mtrx_paw_[i]);
     }
-    if (ctx_.cb().external_xc_) {
+    if (kinetic_potential_) {
         // Remove Q*Vxc from the nonlocal operator. Keeping the correction in the
         // PAW matrix also removes it from the one-electron double-counting term.
         xc_potential_->rg().fft_transform(-1);
@@ -118,6 +120,55 @@ Potential::generate_PAW_effective_potential(Density const& density)
                 d[i] -= qxc[ia][i];
             }
         }
+    }
+    if (!paw_meta_fields_.empty()) {
+        // Each atom contributes E_xc[AE] - E_xc[PS] and its derivative with respect to the projector matrix.
+        std::vector<double> energies(n_paw_atoms_loc);
+        std::exception_ptr failure;
+        #pragma omp parallel for
+        for (int ialoc = 0; ialoc < n_paw_atoms_loc; ialoc++) {
+            try {
+                auto ipaw        = unit_cell_.spl_num_paw_atoms().global_index(paw_atom_index_t::local(ialoc));
+                auto ia          = unit_cell_.paw_atom_index(ipaw);
+                auto const& type = unit_cell_.atom(ia).type();
+                auto& d          = d_mtrx_paw_[ipaw];
+                for (int part = 0; part < 2; part++) {
+                    auto const& map = *paw_meta_fields_[type.id()][part];
+                    auto fields     = map.fields(density.density_matrix(ia));
+                    auto xc         = xc_mt_meta(*sht_, xc_func_, fields[0], fields[1]);
+                    double sign     = part == 0 ? 1 : -1;
+                    energies[ialoc] += sign * xc.energy;
+                    for (int s = 0; s < ctx_.num_spins(); s++) {
+                        auto matrix = map.matrix_elements(xc.fields[0][s], xc.fields[1][s]);
+                        for (int j = 0; j < type.indexb().size(); j++) {
+                            for (int i = 0; i < type.indexb().size(); i++) {
+                                double v = sign * matrix(i, j) / ctx_.num_spins();
+                                d(i, j, 0) += v;
+                                if (ctx_.num_spins() == 2) {
+                                    d(i, j, 1) += (1 - 2 * s) * v;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+                #pragma omp critical(paw_meta_gga)
+                failure = std::current_exception();
+            }
+        }
+        // All ranks must finish the error check before broadcasting the matrices.
+        int invalid = bool(failure);
+        comm_.allreduce<int, mpi::op_t::max>(&invalid, 1);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (invalid) {
+            RTE_THROW("PAW meta-GGA failed on another context rank");
+        }
+        for (auto e : energies) {
+            paw_meta_energy_ += e;
+        }
+        comm_.allreduce(&paw_meta_energy_, 1);
     }
     for (int i = 0; i < unit_cell_.num_paw_atoms(); i++) {
         auto location = unit_cell_.spl_num_paw_atoms().location(typename paw_atom_index_t::global(i));
@@ -229,7 +280,7 @@ Potential::calc_PAW_local_potential(typename atom_index_t::global ia__, std::vec
         vxc.emplace_back(sf::lmmax(l_max), rgrid);
     }
 
-    if (!ctx_.cb().external_xc_) {
+    if (!kinetic_potential_) {
         sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, ae_density__, ae_core, vxc,
                           (*paw_ae_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl());
         for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
@@ -360,6 +411,9 @@ Potential::PAW_xc_total_energy(Density const& density__) const
 {
     if (!unit_cell_.num_paw_atoms() || ctx_.cb().external_xc_) {
         return 0;
+    }
+    if (kinetic_potential_) {
+        return paw_meta_energy_;
     }
     /* compute contribution from the core */
     double ecore{0};

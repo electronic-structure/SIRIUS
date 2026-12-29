@@ -51,6 +51,7 @@ set(_SOURCES
   "potential/xc.cpp"
   "potential/xc_functional_base.cpp"
   "potential/meta_gga.cpp"
+  "potential/xc_mt_meta.cpp"
   "potential/external_xc.cpp"
   "potential/xc_mt.cpp"
   "potential/potential.cpp"
