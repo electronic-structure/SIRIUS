@@ -111,7 +111,8 @@ hash(void const* buff, size_t size, uint64_t h = 5381)
 inline uint32_t
 random_uint32(bool reset = false)
 {
-    static uint32_t a = 123456;
+    /* one sequence per thread: the numbers must not depend on what the other threads do */
+    static thread_local uint32_t a = 123456;
     if (reset) {
         a = 123456;
     }

@@ -12,6 +12,7 @@
  */
 
 #include "radial_integrals.hpp"
+#include "radial_table_cache.hpp"
 #include "core/json.hpp"
 
 namespace sirius {
@@ -46,6 +47,19 @@ Radial_integrals_atomic_wf<jl_deriv>::generate(std::function<Spline<double> cons
             continue;
         }
 
+        Radial_table_key key(jl_deriv ? "atomic_wf_djl" : "atomic_wf");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(indexr_(iat).lmax());
+        std::vector<Spline<double>*> tables;
+        for (int i = 0; i < nwf; i++) {
+            values_(i, iat) = Spline<double>(grid_q_);
+            tables.push_back(&values_(i, iat));
+            key.add(indexr_(iat).am(rf_index(i)).l()).add(fl__(iat, i));
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
+        }
+
         /* create jl(qx) */
         #pragma omp parallel for
         for (int iq = 0; iq < nq(); iq++) {
@@ -54,8 +68,6 @@ Radial_integrals_atomic_wf<jl_deriv>::generate(std::function<Spline<double> cons
 
         /* loop over all pseudo wave-functions */
         for (int i = 0; i < nwf; i++) {
-            values_(i, iat) = Spline<double>(grid_q_);
-
             int l     = indexr_(iat).am(rf_index(i)).l();
             auto& rwf = fl__(iat, i);
 
@@ -71,6 +83,7 @@ Radial_integrals_atomic_wf<jl_deriv>::generate(std::function<Spline<double> cons
 
             values_(i, iat).interpolate();
         }
+        table.store();
     }
 }
 
@@ -93,10 +106,26 @@ Radial_integrals_aug<jl_deriv>::generate()
         /* maximum l of beta-projectors */
         int lmax_beta = atom_type.indexr().lmax();
 
+        Radial_table_key key(jl_deriv ? "aug_djl" : "aug");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(lmax_beta).add(nbrf);
+        for (int i = 0; i < nbrf; i++) {
+            key.add(atom_type.indexr(i).am.l());
+        }
+        std::vector<Spline<double>*> tables;
         for (int l = 0; l <= 2 * lmax_beta; l++) {
             for (int idx = 0; idx < nbrf * (nbrf + 1) / 2; idx++) {
                 values_(idx, l, iat) = Spline<double>(grid_q_);
+                tables.push_back(&values_(idx, l, iat));
             }
+            for (int i2 = 0; i2 < nbrf; i2++) {
+                for (int i1 = 0; i1 <= i2; i1++) {
+                    key.add(atom_type.q_radial_function(i1, i2, l));
+                }
+            }
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
         }
 
         int nq = spl_q_.local_size();
@@ -140,6 +169,7 @@ Radial_integrals_aug<jl_deriv>::generate()
                 values_(idx, l, iat).interpolate();
             }
         }
+        table.store();
     }
 }
 
@@ -157,6 +187,13 @@ Radial_integrals_rho_pseudo::generate()
 
         values_(iat) = Spline<double>(grid_q_);
 
+        Radial_table_key key("rho_pseudo");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(atom_type.ps_total_charge_density());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
         Spline<double> rho(atom_type.radial_grid(), atom_type.ps_total_charge_density());
 
         int nq = spl_q_.local_size();
@@ -169,6 +206,7 @@ Radial_integrals_rho_pseudo::generate()
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 
@@ -187,6 +225,13 @@ Radial_integrals_rho_core_pseudo<jl_deriv>::generate()
 
         values_(iat) = Spline<double>(grid_q_);
 
+        Radial_table_key key(jl_deriv ? "rho_core_djl" : "rho_core");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(atom_type.ps_core_charge_density());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
         Spline<double> ps_core(atom_type.radial_grid(), atom_type.ps_core_charge_density());
 
         int nq = spl_q_.local_size();
@@ -204,6 +249,7 @@ Radial_integrals_rho_core_pseudo<jl_deriv>::generate()
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 
@@ -221,8 +267,18 @@ Radial_integrals_beta<jl_deriv>::generate()
             continue;
         }
 
+        /* recursion for the Bessel functions starts from the maximum l, keep it in the key */
+        Radial_table_key key(jl_deriv ? "beta_djl" : "beta");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(unit_cell_.lmax());
+        std::vector<Spline<double>*> tables;
         for (int idxrf = 0; idxrf < nrb; idxrf++) {
             values_(idxrf, iat) = Spline<double>(grid_q_);
+            tables.push_back(&values_(idxrf, iat));
+            key.add(atom_type.indexr(idxrf).am.l()).add(atom_type.beta_radial_function(rf_index(idxrf)).second);
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
         }
 
         int nq = spl_q_.local_size();
@@ -249,6 +305,7 @@ Radial_integrals_beta<jl_deriv>::generate()
             unit_cell_.comm().allgather(&values_(idxrf, iat)(0), spl_q_.local_size(), spl_q_.global_offset());
             values_(idxrf, iat).interpolate();
         }
+        table.store();
     }
 }
 
@@ -286,6 +343,13 @@ Radial_integrals_vloc<jl_deriv>::generate()
 
         auto rg = atom_type.radial_grid().segment(np);
 
+        Radial_table_key key(jl_deriv ? "vloc_djl" : "vloc");
+        key.add(grid_q_).add(rg).add(vloc).add(atom_type.zn());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
         int nq = spl_q_.local_size();
         #pragma omp parallel for
         for (int iqloc = 0; iqloc < nq; iqloc++) {
@@ -317,6 +381,7 @@ Radial_integrals_vloc<jl_deriv>::generate()
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 

@@ -18,7 +18,8 @@ namespace sirius {
 null_stream_t&
 null_stream()
 {
-    static null_stream_t null_stream__;
+    /* formatting flags of a stream are not thread-safe */
+    static thread_local null_stream_t null_stream__;
     return null_stream__;
 }
 

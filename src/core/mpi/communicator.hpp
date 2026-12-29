@@ -24,6 +24,7 @@
 #include <cstring>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -39,6 +40,12 @@ num_ranks_per_node();
 /// Get GPU device id associated with the current rank.
 int
 get_device_id(int num_devices__);
+
+/// Guards the creation of communicators and of the objects that duplicate a communicator (SpFFT, SPLA).
+/** Several simulations can run at once in different threads, but MPI allows only one collective call at a time
+ *  on the same parent communicator (such as MPI_COMM_SELF). */
+std::recursive_mutex&
+comm_mutex();
 
 #define CALL_MPI(func__, args__)                                                                                       \
     {                                                                                                                  \
@@ -279,6 +286,7 @@ struct mpi_comm_deleter
         int mpi_finalized_flag;
         MPI_Finalized(&mpi_finalized_flag);
         if (!mpi_finalized_flag) {
+            std::lock_guard<std::recursive_mutex> lock(comm_mutex());
             CALL_MPI(MPI_Comm_free, (comm__));
         }
         delete comm__;
@@ -388,6 +396,7 @@ class Communicator
     cart_create(int ndims__, int const* dims__, int const* periods__) const
     {
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
+        std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Cart_create, (this->native(), ndims__, dims__, periods__, 0, comm_sptr.get()));
         return Communicator(comm_sptr);
     }
@@ -396,6 +405,7 @@ class Communicator
     cart_sub(int const* remain_dims__) const
     {
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
+        std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Cart_sub, (this->native(), remain_dims__, comm_sptr.get()));
         return Communicator(comm_sptr);
     }
@@ -404,6 +414,7 @@ class Communicator
     split(int color__) const
     {
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
+        std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Comm_split, (this->native(), color__, rank(), comm_sptr.get()));
         return Communicator(comm_sptr);
     }
@@ -412,6 +423,7 @@ class Communicator
     duplicate() const
     {
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
+        std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Comm_dup, (this->native(), comm_sptr.get()));
         return Communicator(comm_sptr);
     }
@@ -494,6 +506,10 @@ class Communicator
         PROFILE("MPI_Barrier");
 #endif
         assert(this->native() != MPI_COMM_NULL);
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
         CALL_MPI(MPI_Barrier, (this->native()));
     }
 
@@ -501,6 +517,10 @@ class Communicator
     inline void
     reduce(T* buffer__, int count__, int root__) const
     {
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
         if (root__ == rank()) {
             CALL_MPI(MPI_Reduce, (MPI_IN_PLACE, buffer__, count__, type_wrapper<T>(), op_wrapper<mpi_op__>(), root__,
                                   this->native()));
@@ -544,6 +564,10 @@ class Communicator
     inline void
     allreduce(T* buffer__, int count__) const
     {
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
         CALL_MPI(MPI_Allreduce,
                  (MPI_IN_PLACE, buffer__, count__, type_wrapper<T>(), op_wrapper<mpi_op__>(), this->native()));
     }
@@ -572,6 +596,10 @@ class Communicator
     inline void
     bcast(T* buffer__, int count__, int root__) const
     {
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
 #if defined(__PROFILE_MPI)
         PROFILE("MPI_Bcast");
 #endif
@@ -623,6 +651,10 @@ class Communicator
     void
     allgather(T* buffer__, int const* recvcounts__, int const* displs__) const
     {
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
 #if defined(__PROFILE_MPI)
         PROFILE("MPI_Allgatherv");
 #endif
@@ -669,6 +701,10 @@ class Communicator
     void
     allgather(T* buffer__, int count__, int displs__) const
     {
+        /* nothing to do; MPI_COMM_SELF can be used by several threads at once */
+        if (this->size() == 1) {
+            return;
+        }
         std::vector<int> v(size() * 2);
         v[2 * rank()]     = count__;
         v[2 * rank() + 1] = displs__;
