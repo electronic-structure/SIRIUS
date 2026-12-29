@@ -99,6 +99,8 @@ set(_SOURCES
   "core/memory.cpp"
   "core/typedefs.cpp"
   "sirius_init.cpp"
+  "stacked/backend.cpp"
+  "stacked/backend_cpu.cpp"
   )
 
 
