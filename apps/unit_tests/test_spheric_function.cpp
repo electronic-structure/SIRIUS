@@ -556,6 +556,64 @@ test6()
     return 0;
 }
 
+/* Gradient and divergence in real harmonics must agree with those in complex harmonics and with Spline. */
+int
+test7()
+{
+    double diff{0};
+    for (auto grid : {radial_grid_t::exponential, radial_grid_t::power}) {
+        auto r = Radial_grid_factory<double>(grid, 700, 1e-5, 2.0, (grid == radial_grid_t::power) ? 3.0 : 1.0);
+        for (int lmax : {0, 1, 2, 6, 9}) {
+            /* larger lmax of SHT must not change the result */
+            for (int mesh_type : {0, 1}) {
+                SHT sht(device_t::CPU, lmax + 2, mesh_type);
+                int lmmax = sf::lmmax(lmax);
+                Spheric_vector_function<function_domain_t::spectral, double> f(lmmax, r);
+                for (int x : {0, 1, 2}) {
+                    for (int ir = 0; ir < r.num_points(); ir++) {
+                        for (int lm = 0; lm < lmmax; lm++) {
+                            f[x](lm, ir) = std::sin(lm + x + 1.0) * std::exp(-0.1 * (lm % 7 + 1) * r[ir]) *
+                                           std::pow(r[ir], 1 + lm % 3);
+                        }
+                    }
+                }
+                Spheric_function<function_domain_t::spectral, double> div_ref(lmmax, r);
+                div_ref.zero();
+                for (int x : {0, 1, 2}) {
+                    auto zg = gradient(convert(f[x]));
+                    auto g  = gradient(sht, f[x]);
+                    div_ref += convert(zg[x]);
+                    for (int x1 : {0, 1, 2}) {
+                        auto g_ref = convert(zg[x1]);
+                        for (int ir = 0; ir < r.num_points(); ir++) {
+                            for (int lm = 0; lm < lmmax; lm++) {
+                                diff = std::max(diff, std::abs(g_ref(lm, ir) - g[x1](lm, ir)));
+                            }
+                        }
+                    }
+                }
+                auto div = divergence(sht, f);
+                for (int ir = 0; ir < r.num_points(); ir++) {
+                    for (int lm = 0; lm < lmmax; lm++) {
+                        diff = std::max(diff, std::abs(div_ref(lm, ir) - div(lm, ir)));
+                    }
+                }
+                /* radial derivatives, including the last point */
+                mdarray<double, 2> df({lmmax, r.num_points()});
+                spline_derivative(r, lmmax, &f[0](0, 0), lmmax, &df(0, 0), lmmax);
+                for (int lm = 0; lm < lmmax; lm++) {
+                    auto s = f[0].component(lm);
+                    for (int ir = 0; ir < r.num_points(); ir++) {
+                        diff = std::max(diff, std::abs(s.deriv(1, ir) - df(lm, ir)));
+                    }
+                }
+            }
+        }
+    }
+    printf("maximum difference: %e\n", diff);
+    return (diff < 1e-9) ? 0 : 1;
+}
+
 int
 main(int argn, char** argv)
 {
@@ -568,6 +626,7 @@ main(int argn, char** argv)
     err += call_test("Gradient", test4);
     err += call_test("Many gradients", test5);
     err += call_test("MT rho", test6);
+    err += call_test("Gradient and divergence in Rlm", test7);
 
     return std::min(err, 1);
 }
