@@ -13,15 +13,15 @@ Each of them pins its own spack-packages commit, in `ci/sirius-uenv-recipe-*/con
 
 Last compared with spack-packages `9bf2c8fb37` (2026-12-29).
 
-| Package        | Difference from upstream | Why | Remove when |
-|----------------|--------------------------|-----|-------------|
-| `sirius`       | see below | The recipe has to match the source tree, e.g. new CMake options and dependencies | never, but upstream the differences with each release |
-| `dftd4`        | none, only lacks newer versions | `sirius+dftd4` needs dftd4 4.3 for the smooth cutoff and work partition (#1180) | all pins include spack-packages#6990 (2026-10-12) |
-| `simple_dftd3` | none, only lacks newer versions and `+mpi` | `sirius+dftd3` needs s-dftd3 1.6, for the same reason (#1180) | all pins include spack-packages#6990 (2026-10-12) |
-| `mctc_lib`     | none, only lacks newer versions and the refactored `shared` variant | dftd4 4.3 needs mctc-lib 0.6 | all pins include spack-packages#6990 (2026-10-12) |
-| `multicharge`  | see below | The CMake config installed by 0.5.0 is broken (#1179) | the fixes are upstream, or 0.6.0 is shown to work without them |
-| `toml_f`       | identical | Shared libraries for dftd4 (#1142) | all pins include spack-packages#5349 (2026-06-29) |
-| `jonquil`      | identical | Shared libraries for dftd4 (#1142) | all pins include spack-packages#5349 (2026-06-29) |
+| Package        | Difference from upstream                                            | Why                                                                              | Remove when                                                    |
+|----------------|---------------------------------------------------------------------|----------------------------------------------------------------------------------|----------------------------------------------------------------|
+| `sirius`       | see below                                                           | The recipe has to match the source tree, e.g. new CMake options and dependencies | never, but upstream the differences with each release          |
+| `dftd4`        | none, only lacks newer versions                                     | `sirius+dftd4` needs dftd4 4.3 for the smooth cutoff and work partition (#1180)  | all pins include spack-packages#6990 (2026-10-12)              |
+| `simple_dftd3` | none, only lacks newer versions and `+mpi`                          | `sirius+dftd3` needs s-dftd3 1.6, for the same reason (#1180)                    | all pins include spack-packages#6990 (2026-10-12)              |
+| `mctc_lib`     | none, only lacks newer versions and the refactored `shared` variant | dftd4 4.3 needs mctc-lib 0.6                                                     | all pins include spack-packages#6990 (2026-10-12)              |
+| `multicharge`  | see below                                                           | The CMake config installed by 0.5.0 is broken (#1179)                            | the fixes are upstream, or 0.6.0 is shown to work without them |
+| `toml_f`       | identical                                                           | Shared libraries for dftd4 (#1142)                                               | all pins include spack-packages#5349 (2026-06-29)              |
+| `jonquil`      | identical                                                           | Shared libraries for dftd4 (#1142)                                               | all pins include spack-packages#5349 (2026-06-29)              |
 
 ### `sirius`
 
