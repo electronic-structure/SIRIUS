@@ -44,6 +44,39 @@ Potential::init_PAW()
         d_mtrx_paw_[i] = mdarray<double, 3>({nbf, nbf, ctx_.num_mag_dims() + 1});
         d_mtrx_paw_[i].zero();
     }
+
+    /* the products of partial waves don't change: combine them with the weights of the radial integration */
+    paw_dij_data_.resize(unit_cell_.num_atom_types());
+    for (int iat = 0; iat < unit_cell_.num_atom_types(); iat++) {
+        auto& type = unit_cell_.atom_type(iat);
+        if (!type.is_paw()) {
+            continue;
+        }
+        auto& ae_wfs = type.ae_paw_wfs_array();
+        auto& ps_wfs = type.ps_paw_wfs_array();
+        int lmax     = type.indexr().lmax();
+        int nbrf     = type.num_beta_radial_functions();
+        int npair    = nbrf * (nbrf + 1) / 2;
+        int nr       = type.radial_grid().num_points();
+        auto weights = Spline<double>(type.radial_grid()).integration_weights();
+
+        paw_dij_data_[iat] = std::make_unique<PAW_dij_data>(PAW_dij_data{
+                Gaunt_coefficients<double>(lmax, 2 * lmax, lmax, SHT::gaunt_rrr), mdarray<double, 2>({npair, nr}),
+                mdarray<double, 3>({2 * lmax + 1, npair, nr})});
+        auto& data = *paw_dij_data_[iat];
+        for (int ir = 0; ir < nr; ir++) {
+            for (int irb2 = 0; irb2 < nbrf; irb2++) {
+                for (int irb1 = 0; irb1 <= irb2; irb1++) {
+                    int iq          = packed_index(irb1, irb2);
+                    data.ae(iq, ir) = weights[ir] * ae_wfs(ir, irb1) * ae_wfs(ir, irb2);
+                    for (int l = 0; l <= 2 * lmax; l++) {
+                        data.ps(l, iq, ir) = weights[ir] * (ps_wfs(ir, irb1) * ps_wfs(ir, irb2) +
+                                                            type.q_radial_function(irb1, irb2, l)(ir));
+                    }
+                }
+            }
+        }
+    }
 }
 
 void
@@ -278,47 +311,29 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
 
     auto& atom_type = atom.type();
 
-    auto& paw_ae_wfs = atom_type.ae_paw_wfs_array();
-    auto& paw_ps_wfs = atom_type.ps_paw_wfs_array();
+    auto& dij_data  = *paw_dij_data_[atom_type.id()];
+    auto& GC        = dij_data.gaunt;
 
-    /* get lm size for density */
-    int lmax  = atom_type.indexr().lmax();
-    int lmmax = sf::lmmax(2 * lmax);
-
-    auto l_by_lm = sf::l_by_lm(2 * lmax);
-
-    Gaunt_coefficients<double> GC(lmax, 2 * lmax, lmax, SHT::gaunt_rrr);
-
-    auto nbrf = atom_type.num_beta_radial_functions();
+    int lmax  = 2 * atom_type.indexr().lmax();
+    int lmmax = sf::lmmax(lmax);
+    int npair = static_cast<int>(dij_data.ae.size(0));
 
     /* store integrals here */
-    mdarray<double, 3> integrals({lmmax, nbrf * (nbrf + 1) / 2, ctx_.num_mag_dims() + 1});
-
-    auto& rgrid = atom_type.radial_grid();
+    mdarray<double, 3> integrals({lmmax, npair, ctx_.num_mag_dims() + 1});
+    integrals.zero();
 
     for (int imagn = 0; imagn < ctx_.num_mag_dims() + 1; imagn++) {
         auto& ae_atom_pot = paw_potential_->ae_component(imagn)[ia__];
         auto& ps_atom_pot = paw_potential_->ps_component(imagn)[ia__];
 
-        for (int irb2 = 0; irb2 < nbrf; irb2++) {
-            for (int irb1 = 0; irb1 <= irb2; irb1++) {
-
-                /* create array for integration */
-                std::vector<double> intdata(rgrid.num_points());
-
-                // TODO: precompute radial integrals of paw_ae_wfs and paw_ps_wfs pair products
-                for (int lm3 = 0; lm3 < lmmax; lm3++) {
-                    /* fill array */
-                    for (int irad = 0; irad < rgrid.num_points(); irad++) {
-                        double ae_part = paw_ae_wfs(irad, irb1) * paw_ae_wfs(irad, irb2);
-                        double ps_part = paw_ps_wfs(irad, irb1) * paw_ps_wfs(irad, irb2) +
-                                         atom_type.q_radial_function(irb1, irb2, l_by_lm[lm3])(irad);
-
-                        intdata[irad] = ae_atom_pot(lm3, irad) * ae_part - ps_atom_pot(lm3, irad) * ps_part;
+        for (int irad = 0; irad < atom_type.radial_grid().num_points(); irad++) {
+            for (int iq = 0; iq < npair; iq++) {
+                double const ae = dij_data.ae(iq, irad);
+                for (int l = 0, lm3 = 0; l <= lmax; l++) {
+                    double const ps = dij_data.ps(l, iq, irad);
+                    for (int m = -l; m <= l; m++, lm3++) {
+                        integrals(lm3, iq, imagn) += ae_atom_pot(lm3, irad) * ae - ps_atom_pot(lm3, irad) * ps;
                     }
-
-                    /* integrate */
-                    integrals(lm3, packed_index(irb1, irb2), imagn) = Spline<double>(rgrid, intdata).integrate(0);
                 }
             }
         }
