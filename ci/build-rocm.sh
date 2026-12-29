@@ -7,6 +7,12 @@ spack config --scope=spack add config:build_stage:/dev/shm/spack-stage
 # we might need to install dependencies too, e.g. nlcglib in case of API changes
 spack config --scope=spack add config:install_tree:root:/dev/shm/spack-stage
 
+# Build from a copy of the sources in the stage directory, which is part of the artifact. ctest runs in the source
+# directory (verification/, python_module/): the checkout of this job may be wiped by another job of the same runner.
+srcdir=/dev/shm/spack-stage/sirius-src
+mkdir -p $srcdir
+cp -a ./. $srcdir
+
 spack env create -d ./spack-env
 # add local repository with current sirius recipe
 # spack -e ./spack-env repo add $REPO
@@ -24,7 +30,7 @@ fi
 spack -e ./spack-env add cray-mpich@9.1.0+rocm
 
 # build sirius from source
-spack -e ./spack-env develop -p $PWD sirius@develop
+spack -e ./spack-env develop -p $srcdir sirius@develop
 
 # display spack.yaml
 cat ./spack-env/spack.yaml
@@ -40,6 +46,6 @@ fi
 # the tar pipe below expects a relative path
 builddir=$(spack -e ./spack-env location -b sirius)
 # create a symlink to spack build directory (keep in artifacts)
-extra=()
+extra=($srcdir)
 [[ -f /dev/shm/spack-stage/sirius-python-env.sh ]] && extra+=(/dev/shm/spack-stage/sirius-python-env.sh)
 tar -cf builddir.tar $builddir "${extra[@]}"
