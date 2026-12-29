@@ -14,7 +14,10 @@
 #ifndef __EIGENPROBLEM_HPP__
 #define __EIGENPROBLEM_HPP__
 
+#include <algorithm>
+#include <numeric>
 #include "core/memory.hpp"
+#include "core/omp.hpp"
 #include "core/profiler.hpp"
 #include "core/rte/rte.hpp"
 #include "eigensolver.hpp"
@@ -267,6 +270,149 @@ class Eigensolver_lapack : public Eigensolver
         return info;
     }
 
+    /// Solve a complex generalized eigen-value problem for the N lowest eigen-pairs.
+    /** Same algorithm as in zhegvx (reduction to standard form, tridiagonalization, bisection, inverse iteration), but the
+     *  bisection and the back transformation, which are not or only partially threaded in LAPACK, are distributed over
+     *  the OpenMP threads. In contrast to zhegvx, matrices with extremely small or large norm are not scaled. */
+    int
+    solve_threaded_(ftn_int n__, ftn_int nev__, dmatrix<std::complex<double>>& A__, dmatrix<std::complex<double>>& B__,
+                    double* eval__, dmatrix<std::complex<double>>& Z__)
+    {
+        using ztype = std::complex<double>;
+
+        auto a      = A__.at(memory_t::host);
+        auto b      = B__.at(memory_t::host);
+        auto z      = Z__.at(memory_t::host);
+        ftn_int lda = A__.ld();
+        ftn_int ldb = B__.ld();
+        ftn_int ldz = Z__.ld();
+        ftn_int ione{1};
+        ftn_int info{0};
+
+        /* number of independent chunks of eigen-pairs */
+        int const num_chunks = std::min<int>(omp_get_max_threads(), nev__);
+        auto chunk_begin     = [&](int i) { return static_cast<ftn_int>(static_cast<long>(nev__) * i / num_chunks); };
+
+        PROFILE_START("Eigensolver_lapack|reduction");
+        FORTRAN(zpotrf)("U", &n__, b, &ldb, &info, 1);
+        if (info) {
+            PROFILE_STOP("Eigensolver_lapack|reduction");
+            return n__ + info;
+        }
+        FORTRAN(zhegst)(&ione, "U", &n__, a, &lda, b, &ldb, &info, 1);
+        PROFILE_STOP("Eigensolver_lapack|reduction");
+
+        PROFILE_START("Eigensolver_lapack|tridiagonalization");
+        std::vector<double> d(n__), e(n__);
+        std::vector<ztype> tau(n__);
+        ftn_int const nb = linalg_base::ilaenv(1, "ZHETRD", "U", n__, -1, -1, -1);
+        ftn_int lwork    = std::max(1, nb * n__);
+        auto work        = get_memory_pool(memory_t::host).get_unique_ptr<ztype>(lwork);
+        FORTRAN(zhetrd)("U", &n__, a, &lda, d.data(), e.data(), tau.data(), work.get(), &lwork, &info, 1);
+        PROFILE_STOP("Eigensolver_lapack|tridiagonalization");
+
+        PROFILE_START("Eigensolver_lapack|bisection");
+        /* eigen-values and the diagonal blocks they belong to */
+        std::vector<std::vector<std::pair<ftn_int, double>>> ev(num_chunks);
+        std::vector<ftn_int> isplit(n__);
+        /* find eigen-values with the indices il, ..., iu and return the number of diagonal blocks or -1 in case of error */
+        auto bisection = [&](ftn_int il, ftn_int iu, std::vector<std::pair<ftn_int, double>>& ev__,
+                             std::vector<ftn_int>& isplit__) -> int {
+            double vl{0}, vu{0};
+            double abs_tol = 2 * linalg_base::dlamch('S');
+            ftn_int m{0}, nsplit{0}, info1{0};
+            std::vector<double> w(n__), rwork(4 * n__);
+            std::vector<ftn_int> iblock(n__), iwork(3 * n__);
+            FORTRAN(dstebz)("I", "B", &n__, &vl, &vu, &il, &iu, &abs_tol, d.data(), e.data(), &m, &nsplit, w.data(),
+                            iblock.data(), isplit__.data(), rwork.data(), iwork.data(), &info1, 1, 1);
+            ev__.clear();
+            for (int j = 0; j < m; j++) {
+                ev__.push_back({iblock[j], w[j]});
+            }
+            return (info1 || m != iu - il + 1) ? -1 : nsplit;
+        };
+        int num_blocks{1};
+        int err{0};
+        #pragma omp parallel for schedule(static, 1) num_threads(num_chunks) reduction(max : num_blocks, err)
+        for (int i = 0; i < num_chunks; i++) {
+            std::vector<ftn_int> isplit_i(n__);
+            int ns     = bisection(chunk_begin(i) + 1, chunk_begin(i + 1), ev[i], isplit_i);
+            num_blocks = std::max(num_blocks, ns);
+            err        = std::max(err, ns < 0 ? 1 : 0);
+            if (i == 0) {
+                isplit = isplit_i;
+            }
+        }
+        /* If the tridiagonal matrix decouples, equal eigen-values of different blocks can't be assigned uniquely to the
+         * chunks, and the same eigen-pair might be found twice. Find all eigen-values at once in this case. */
+        if (num_blocks > 1 && num_chunks > 1) {
+            ev.resize(1);
+            err = bisection(1, nev__, ev[0], isplit) < 0 ? 1 : 0;
+        }
+        PROFILE_STOP("Eigensolver_lapack|bisection");
+        if (err) {
+            RTE_WARNING("not all eigen-values are found");
+            return 1;
+        }
+
+        PROFILE_START("Eigensolver_lapack|inverse_iteration");
+        /* zstein needs the eigen-values grouped by diagonal block */
+        std::vector<std::pair<ftn_int, double>> ev_all;
+        for (auto const& v : ev) {
+            ev_all.insert(ev_all.end(), v.begin(), v.end());
+        }
+        std::sort(ev_all.begin(), ev_all.end());
+        std::vector<double> w(n__), rwork(5 * n__);
+        std::vector<ftn_int> iblock(n__), iwork(n__), ifail(nev__);
+        for (int i = 0; i < nev__; i++) {
+            iblock[i] = ev_all[i].first;
+            w[i]      = ev_all[i].second;
+        }
+        FORTRAN(zstein)(&n__, d.data(), e.data(), &nev__, w.data(), iblock.data(), isplit.data(), z, &ldz, rwork.data(),
+                        iwork.data(), ifail.data(), &info);
+
+        /* sort the eigen-pairs of all diagonal blocks */
+        if (!std::is_sorted(w.begin(), w.begin() + nev__)) {
+            std::vector<int> idx(nev__);
+            std::iota(idx.begin(), idx.end(), 0);
+            std::stable_sort(idx.begin(), idx.end(), [&](int i, int j) { return w[i] < w[j]; });
+            std::vector<ztype> tmp(static_cast<size_t>(n__) * nev__);
+            for (int i = 0; i < nev__; i++) {
+                std::copy_n(z + static_cast<size_t>(ldz) * idx[i], n__, &tmp[static_cast<size_t>(n__) * i]);
+                eval__[i] = w[idx[i]];
+            }
+            for (int i = 0; i < nev__; i++) {
+                std::copy_n(&tmp[static_cast<size_t>(n__) * i], n__, z + static_cast<size_t>(ldz) * i);
+            }
+        } else {
+            std::copy_n(w.begin(), nev__, eval__);
+        }
+        PROFILE_STOP("Eigensolver_lapack|inverse_iteration");
+        if (info) {
+            return info;
+        }
+
+        PROFILE("Eigensolver_lapack|back_transformation");
+        #pragma omp parallel for schedule(static, 1) num_threads(num_chunks) reduction(max : err)
+        for (int i = 0; i < num_chunks; i++) {
+            ftn_int ncol = chunk_begin(i + 1) - chunk_begin(i);
+            auto zi      = z + static_cast<size_t>(ldz) * chunk_begin(i);
+            ftn_int info1{0};
+            ztype work_size;
+            ftn_int lwork1{-1};
+            FORTRAN(zunmtr)("L", "U", "N", &n__, &ncol, a, &lda, tau.data(), zi, &ldz, &work_size, &lwork1, &info1, 1,
+                            1, 1);
+            lwork1 = static_cast<ftn_int>(work_size.real());
+            std::vector<ztype> work1(lwork1);
+            FORTRAN(zunmtr)("L", "U", "N", &n__, &ncol, a, &lda, tau.data(), zi, &ldz, work1.data(), &lwork1, &info1, 1,
+                            1, 1);
+            ztype alpha{1};
+            FORTRAN(ztrsm)("L", "U", "N", "N", &n__, &ncol, &alpha, b, &ldb, zi, &ldz, 1, 1, 1, 1);
+            err = std::max(err, std::abs(info1));
+        }
+        return err;
+    }
+
     /// wrapper for solving a generalized eigen-value problem for N lowest eigen-pairs.
     int
     solve(ftn_int matrix_size__, ftn_int nev__, dmatrix<double>& A__, dmatrix<double>& B__, double* eval__,
@@ -281,7 +427,7 @@ class Eigensolver_lapack : public Eigensolver
           double* eval__, dmatrix<std::complex<double>>& Z__) override
     {
         PROFILE("Eigensolver_lapack|zhegvx");
-        return solve_(matrix_size__, nev__, A__, B__, eval__, Z__);
+        return solve_threaded_(matrix_size__, nev__, A__, B__, eval__, Z__);
     }
 
     int
