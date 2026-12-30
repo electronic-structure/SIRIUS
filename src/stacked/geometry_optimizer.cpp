@@ -40,6 +40,14 @@ double const covalent_radius[] = {1.50, 0.31, 0.28, 1.28, 0.96, 0.84, 0.76, 0.71
                                   1.87, 1.87, 1.75, 1.70, 1.62, 1.51, 1.44, 1.41, 1.36, 1.36, 1.32, 1.45, 1.46, 1.48,
                                   1.40, 1.50, 1.50, 2.60, 2.21, 2.15, 2.06, 2.00, 1.96, 1.90, 1.87, 1.80, 1.69};
 
+/* number of electrons which take part in bonds; it is only used for the strength of springs */
+double const valence[] = {2, 1, 0.1, 1,   2,   3, 4, 3, 2, 1, 0.1, 1,   2, 3, 4, 3, 2, 1, 0.1, 1, 2, 3,   4, 5, 6,
+                          5, 5, 4.5, 4,   2.5, 2, 3, 4, 3, 2, 1,   0.1, 1, 2, 3, 4, 5, 6, 6,   6, 5, 3.5, 2, 2, 3,
+                          4, 3, 2,   1,   0.1, 1, 2, 3, 3, 3, 3,   3,   3, 3, 3, 3, 3, 3, 3,   3, 3, 3,   4, 5, 6,
+                          6, 6, 5.5, 4.5, 3,   1, 2, 2, 3, 2, 1,   0.1, 1, 2, 3, 4, 5, 5, 4,   4, 3, 3};
+
+static_assert(sizeof(valence) == sizeof(covalent_radius), "wrong number of elements");
+
 int const num_elements = static_cast<int>(sizeof(covalent_radius) / sizeof(double));
 
 /* symmetric 3x3 matrices: orthonormal basis of six matrices */
@@ -212,17 +220,28 @@ Geometry_optimizer::init_hessian(std::vector<int> const& zn__)
     /* all atoms with their neighbours in the original positions */
     auto g = geometry(x_);
 
-    auto radius = [&](int ia) {
+    auto index = [&](int ia) {
         int z = zn__[ia];
-        return covalent_radius[(z > 0 && z < num_elements) ? z : 0] * ang2bohr;
+        return (z > 0 && z < num_elements) ? z : 0;
     };
+    /* weight of a bond falls with its length as the bond valence of Pauling: exp((R - d) / 0.37 A) */
+    double const rmax{12.0};
+    auto weight = [&](int ia, int ja, double d) {
+        double r = (covalent_radius[index(ia)] + covalent_radius[index(ja)]) * ang2bohr;
+        return std::exp(-(d - r) / (0.37 * ang2bohr));
+    };
+    std::vector<double> sum(na_, 0);
+    for_neighbours(g, rmax,
+                   [&](int ia, int ja, r3::vector<double> const& d) { sum[ia] += weight(ia, ja, d.length()); });
 
-    for_neighbours(g, 12.0, [&](int ia, int ja, r3::vector<double> const& d) {
+    for_neighbours(g, rmax, [&](int ia, int ja, r3::vector<double> const& d) {
         double len = d.length();
-        /* form of T. Fischer and J. Almlof, J. Phys. Chem. 96, 9768 (1992) for a bond; half of it is a better guess
-         * for a solid; each pair is visited twice */
-        double k = 0.25 * 0.36 * std::exp(-1.944 * std::max(len - radius(ia) - radius(ja), -1.0));
-        if (k < 1e-6) {
+        /* Valence electrons of an atom are shared by its bonds and the energy of stretching is proportional to them:
+         * k * d^2 = 1.24 Ha per electron gives the bulk modulus of metals, covalent and ionic crystals within a factor
+         * of 1.4 (57 crystals, from K to diamond). Each pair is visited twice. */
+        double s = weight(ia, ja, len) * std::sqrt(valence[index(ia)] * valence[index(ja)] / sum[ia] / sum[ja]);
+        double k = 1.24 * s / len / len;
+        if (k < 1e-7) {
             return;
         }
         /* change of the distance vector with all variables: d(delta) / dx is a list of (index, 3-vector) */

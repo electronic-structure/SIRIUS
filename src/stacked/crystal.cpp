@@ -386,6 +386,7 @@ Crystal::create_context()
     dft_  = std::make_unique<DFT_ground_state>(*kset_);
 
     num_sym_start_ = ctx_->unit_cell().symmetry().size();
+    basis_lattice_ = ctx_->unit_cell().lattice_vectors();
     if (!num_sym_first_) {
         num_sym_first_ = num_sym_start_;
     }
@@ -451,6 +452,11 @@ Crystal::setup()
     dft_->density().initial_density();
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
     H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    if (job_.task != job_task_t::energy) {
+        /* forces of the first point are not known yet, usually they are large */
+        loose_          = true;
+        relax_residual_ = 200;
+    }
     begin_scf(ctx_->cfg().iterative_solver().energy_tolerance());
     next(stage_t::open, phase_t::occupancies);
 }
@@ -469,6 +475,17 @@ Crystal::begin_scf(double solver_tol__)
     rms_min_       = std::numeric_limits<double>::max();
     solver_tol_    = solver_tol__;
     scf_converged_ = false;
+
+    scf_density_tol_ = density_tol_;
+    scf_energy_tol_  = energy_tol_;
+    if (loose_) {
+        /* Errors of forces and stress are not larger than a few times the residual of the density. For an intermediate
+         * point of a relaxation it is enough to keep them well below the target and below the forces which are
+         * expected here: a step of the optimizer makes them about ten times smaller. */
+        double tol       = 0.05 * ctx_->cfg().vcsqnm().forces_tol() * std::max(1.0, 0.1 * relax_residual_);
+        scf_density_tol_ = std::max(density_tol_, std::min(1e-4, tol));
+        scf_energy_tol_  = std::max(energy_tol_, scf_density_tol_);
+    }
 }
 
 /// The whole SCF loop with the present code.
@@ -557,7 +574,7 @@ Crystal::potential()
         throw std::runtime_error(s.str());
     }
 
-    scf_converged_ = (std::abs(eold_ - etot) < energy_tol_) && (rms_ < density_tol_);
+    scf_converged_ = (std::abs(eold_ - etot) < scf_energy_tol_) && (rms_ < scf_density_tol_);
     double de      = etot - eold_;
     eold_          = etot;
 
@@ -565,8 +582,8 @@ Crystal::potential()
         if (!scf_converged_) {
             std::stringstream s;
             s << "SCF is not converged in " << max_iter_ << " steps: residual of the density " << std::scientific
-              << std::setprecision(2) << rms_ << " (target " << density_tol_ << "), last change of the energy " << de
-              << " (target " << energy_tol_ << ")";
+              << std::setprecision(2) << rms_ << " (target " << scf_density_tol_ << "), last change of the energy "
+              << de << " (target " << scf_energy_tol_ << ")";
             result_["reason"] = s.str();
         }
         next(stage_t::fetch, phase_t::end_of_scf);
@@ -714,13 +731,28 @@ Crystal::end_of_scf()
     double ftol     = cfg.forces_tol();
     double stol     = cfg.stress_tol();
     bool relaxed    = fsum < ftol && (!relax_cell || ssum < stol);
-    int max_steps   = cfg.num_steps();
     int const max_rebuilds{8};
+    relax_residual_ = std::max(fsum / ftol, relax_cell ? ssum / stol : 0.0);
+
+    /* the last point must be the same as a new calculation at this geometry */
+    bool fresh        = fresh_ || same_basis();
+    bool out_of_steps = num_relax_steps_ + 1 >= cfg.num_steps() || (fresh && num_rebuilds_ >= max_rebuilds);
+
+    if (scf_converged_ && loose_ && fresh && (relaxed || out_of_steps)) {
+        /* this can be the last point: continue SCF to the final tolerance */
+        loose_           = false;
+        scf_density_tol_ = density_tol_;
+        scf_energy_tol_  = energy_tol_;
+        H0_              = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+        next(stage_t::bands, phase_t::occupancies);
+        return;
+    }
 
     nlohmann::json h;
-    h["energy"]    = etot;
-    h["forces"]    = fsum;
-    h["scf_steps"] = iter_;
+    h["energy"]           = etot;
+    h["forces"]           = fsum;
+    h["scf_steps"]        = iter_;
+    h["density_residual"] = rms_;
     if (relax_cell) {
         h["stress"] = ssum;
         h["volume"] = uc.omega();
@@ -735,7 +767,7 @@ Crystal::end_of_scf()
         return;
     }
 
-    if (last_point_ || (relaxed && fresh_)) {
+    if (fresh && (relaxed || out_of_steps || last_point_)) {
         result_["status"] = relaxed ? "ok" : "not_converged";
         if (!relaxed) {
             std::stringstream s;
@@ -750,18 +782,10 @@ Crystal::end_of_scf()
         return;
     }
 
-    bool out_of_steps = num_relax_steps_ >= max_steps;
-
-    if (relaxed || out_of_steps || (fresh_ && num_rebuilds_ >= max_rebuilds)) {
-        /* final calculation with the basis, symmetry and k-points of the final geometry */
-        last_point_ = out_of_steps || num_rebuilds_ >= max_rebuilds;
-        if (fresh_) {
-            last_point_ = true;
-            num_relax_steps_--;
-            history_.erase(history_.size() - 1);
-            end_of_scf();
-            return;
-        }
+    if (relaxed || out_of_steps) {
+        /* go on with the basis, symmetry and k-points of the present geometry, most probably this is the last point */
+        last_point_ = out_of_steps;
+        loose_      = false;
         if (single_) {
             next(stage_t::host, phase_t::rebuild);
             return;
@@ -770,6 +794,7 @@ Crystal::end_of_scf()
         next(stage_t::close, phase_t::rebuild);
         return;
     }
+    loose_ = !single_;
 
     /* next step */
     Geometry g;
@@ -790,9 +815,10 @@ Crystal::end_of_scf()
                     result_["relax_hint"] = std::string("not used: ") + e.what();
                 }
             }
-        } else if (fresh_) {
+        } else if (new_basis_) {
             optimizer_->restart();
         }
+        new_basis_ = false;
         if (fresh_) {
             std::vector<Symmetry_operation> ops;
             for (int i = 0; i < uc.symmetry().size(); i++) {
@@ -809,6 +835,65 @@ Crystal::end_of_scf()
         }
     }
     move(g);
+}
+
+/// True if a new simulation context for the present geometry would have the same plane-waves, k-points and symmetry.
+bool
+Crystal::same_basis() const
+{
+    auto& uc = ctx_->unit_cell();
+    if (static_cast<int>(uc.symmetry().size()) != num_sym_start_) {
+        return false;
+    }
+    double diff{0};
+    for (int x : {0, 1, 2}) {
+        for (int y : {0, 1, 2}) {
+            diff = std::max(diff, std::abs(uc.lattice_vectors()(x, y) - basis_lattice_(x, y)));
+        }
+    }
+    if (diff == 0) {
+        return true;
+    }
+    if (ctx_->full_potential()) {
+        return false;
+    }
+    auto b0 = transpose(inverse(basis_lattice_)) * twopi;
+    auto b1 = transpose(inverse(uc.lattice_vectors())) * twopi;
+
+    auto same_grid = [](fft::Grid const& a, fft::Grid const& b) {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    /* no vector G + k is allowed to cross the sphere or to be on it */
+    auto same_sphere = [&](double cutoff, r3::vector<double> const& vk) {
+        auto grid = fft::get_min_grid(cutoff, b0);
+        if (!same_grid(grid, fft::get_min_grid(cutoff, b1))) {
+            return false;
+        }
+        double const eps = 1e-7 * cutoff;
+        int n[3];
+        for (int x : {0, 1, 2}) {
+            n[x] = grid[x] / 2 + 1;
+        }
+        for (int i = -n[0]; i <= n[0]; i++) {
+            for (int j = -n[1]; j <= n[1]; j++) {
+                for (int k = -n[2]; k <= n[2]; k++) {
+                    r3::vector<double> v(i + vk[0], j + vk[1], k + vk[2]);
+                    double g0 = dot(b0, v).length();
+                    double g1 = dot(b1, v).length();
+                    if ((g0 < cutoff) != (g1 < cutoff) || std::abs(g1 - cutoff) < eps || std::abs(g0 - cutoff) < eps) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        if (!same_sphere(ctx_->gk_cutoff(), kset_->get<double>(ik)->vk())) {
+            return false;
+        }
+    }
+    return same_sphere(2 * ctx_->gk_cutoff(), {0, 0, 0}) && same_sphere(ctx_->pw_cutoff(), {0, 0, 0});
 }
 
 /// Go to the next geometry, keep the basis and the k-points.
@@ -1039,7 +1124,8 @@ Crystal::rebuild()
     num_rebuilds_++;
     destroy_context();
     create_context();
-    fresh_ = true;
+    fresh_     = true;
+    new_basis_ = true;
 
     if (single_) {
         dft_->initial_state();

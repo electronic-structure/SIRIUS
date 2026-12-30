@@ -116,6 +116,10 @@ class Crystal
     double density_tol_{0};
     double energy_tol_{0};
     double ne_diff_{0};
+    /* tolerances of the SCF loop in work; for a loose one they are larger than those of the input */
+    double scf_density_tol_{0};
+    double scf_energy_tol_{0};
+    bool loose_{false};
     bool scf_converged_{false};
     bool wf_from_saved_{false};
     int num_scf_steps_{0};
@@ -131,6 +135,11 @@ class Crystal
     int num_sym_first_{0};
     /* true if the simulation context was created for the current geometry */
     bool fresh_{true};
+    /* true if the optimizer has to be told that energies are not comparable */
+    bool new_basis_{false};
+    r3::matrix<double> basis_lattice_;
+    /* the largest of forces and stress in units of their targets */
+    double relax_residual_{0};
     bool last_point_{false};
     nlohmann::json history_;
 
@@ -178,6 +187,8 @@ class Crystal
     destroy_context();
     Geometry
     geometry() const;
+    bool
+    same_basis() const;
     /// Write a geometry into the input dictionary.
     void
     set_geometry(Geometry const& g__);
