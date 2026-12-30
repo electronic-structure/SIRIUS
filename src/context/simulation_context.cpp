@@ -1213,6 +1213,11 @@ Simulation_context::update()
                 }
             }
         }
+        symmetry_pw_table_.reset();
+        if (this->comm().size() == 1 && this->num_mag_dims() != 3 && unit_cell().symmetry().size() > 1) {
+            symmetry_pw_table_ = std::make_unique<Symmetry_pw_table>(unit_cell().symmetry(), gvec_sym(),
+                                                                     sym_phase_factors_, this->num_mag_dims());
+        }
     }
 
     switch (this->processing_unit()) {

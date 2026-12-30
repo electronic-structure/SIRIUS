@@ -21,8 +21,25 @@ wigner_d_matrix(int l, double beta)
 {
     mdarray<double, 2> d_mtrx({2 * l + 1, 2 * l + 1});
 
-    long double cos_b2 = std::cos((long double)beta / 2.0L);
-    long double sin_b2 = std::sin((long double)beta / 2.0L);
+    /* Crystal symmetries have few different angles and there are up to 48 operations for each geometry. The sum below
+     * needs the extended precision, which is slow (on some machines it is emulated). */
+    thread_local std::map<std::pair<int, double>, std::vector<double>> cache;
+    if (cache.size() > 2000) {
+        cache.clear();
+    }
+    auto& d_cached = cache[std::make_pair(l, beta)];
+    if (!d_cached.empty()) {
+        std::copy(d_cached.begin(), d_cached.end(), d_mtrx.at(memory_t::host));
+        return d_mtrx;
+    }
+
+    /* powers of cos(beta/2) and sin(beta/2) */
+    std::vector<long double> cos_b2(2 * l + 1, 1.0L);
+    std::vector<long double> sin_b2(2 * l + 1, 1.0L);
+    for (int i = 1; i <= 2 * l; i++) {
+        cos_b2[i] = cos_b2[i - 1] * std::cos((long double)beta / 2.0L);
+        sin_b2[i] = sin_b2[i - 1] * std::sin((long double)beta / 2.0L);
+    }
 
     for (int m1 = -l; m1 <= l; m1++) {
         for (int m2 = -l; m2 <= l; m2++) {
@@ -33,13 +50,13 @@ wigner_d_matrix(int l, double beta)
                                     (std::sqrt(factorial<long double>(l - m1)) / factorial<long double>(l + m1 - j)) *
                                     (std::sqrt(factorial<long double>(l - m2)) / factorial<long double>(j + m2 - m1)) *
                                     (std::sqrt(factorial<long double>(l + m2)) / factorial<long double>(j));
-                    d += g * std::pow(-1, j) * std::pow(cos_b2, 2 * l + m1 - m2 - 2 * j) *
-                         std::pow(sin_b2, 2 * j + m2 - m1);
+                    d += g * ((j % 2) ? -1 : 1) * cos_b2[2 * l + m1 - m2 - 2 * j] * sin_b2[2 * j + m2 - m1];
                 }
             }
             d_mtrx(m1 + l, m2 + l) = (double)d;
         }
     }
+    d_cached.assign(d_mtrx.at(memory_t::host), d_mtrx.at(memory_t::host) + d_mtrx.size());
 
     return d_mtrx;
 }

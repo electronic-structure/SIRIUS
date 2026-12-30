@@ -32,6 +32,7 @@
 #include "radial/radial_integrals.hpp"
 #include "density/augmentation_operator.hpp"
 #include "lapw/step_function.hpp"
+#include "symmetry/symmetry_pw_table.hpp"
 
 #ifdef SIRIUS_GPU
 extern "C" void
@@ -241,6 +242,9 @@ class Simulation_context : public Simulation_parameters
 
     /// 1D phase factors of the symmetry operations.
     mdarray<std::complex<double>, 3> sym_phase_factors_;
+
+    /// Table for the symmetrization of plane-wave coefficients; empty if it is not applicable.
+    std::unique_ptr<Symmetry_pw_table> symmetry_pw_table_;
 
     /// Phase factors for atom types.
     mdarray<std::complex<double>, 2> phase_factors_t_;
@@ -607,6 +611,13 @@ class Simulation_context : public Simulation_parameters
     sym_phase_factors() const
     {
         return sym_phase_factors_;
+    }
+
+    /// Return nullptr if the general implementation has to be used.
+    inline auto const*
+    symmetry_pw_table() const
+    {
+        return symmetry_pw_table_.get();
     }
 
     inline bool

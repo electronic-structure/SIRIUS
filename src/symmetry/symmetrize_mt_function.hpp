@@ -62,48 +62,82 @@ symmetrize_mt_function(Crystal_symmetry const& sym__, std::vector<std::vector<md
     double alpha = 1.0 / sym__.size();
 
     if (nr_loc) {
-        mdarray<double, 3> ftmp({lmmax, nr_loc, num_mag_dims__ + 1}, get_memory_pool(memory_t::host));
-        /* loop over crystal symmetries */
-        for (int i = 0; i < sym__.size(); i++) {
-            /* full space-group symmetry operation is S{R|t} */
-            auto S = sym__[i].spin_rotation;
-
-            for (auto it : spl_atoms) {
-                /* get global index of the atom */
-                int ia = atom_class__.atom_id(it.i);
-                int ja = sym__[i].spg_op.inv_sym_atom[ia];
-                /* apply {R|t} part of symmetry operation to all components */
-                for (int j = 0; j < num_mag_dims__ + 1; j++) {
-                    for (int l = 0; l <= lmax; l++) {
-                        la::wrap(la::lib_t::blas)
-                                .gemm('N', 'N', 2 * l + 1, nr_loc, 2 * l + 1, &alpha, rotm__[i][l].at(memory_t::host),
-                                      rotm__[i][l].ld(), (*frlm__[j])[ja].at(memory_t::host, l * l, i0_loc),
-                                      (*frlm__[j])[ja].ld(), &la::constant<double>::zero(),
-                                      ftmp.at(memory_t::host, l * l, 0, j), ftmp.ld());
+        /* The rotations do not depend on the radial point: add them up for each pair of atoms first. The sum is one
+         * sparse matrix (it has blocks of the same l, and most of them are zero at an atom with a high symmetry). */
+        struct term_t
+        {
+            int lm1;
+            int lm2;
+            double w;
+        };
+        int nc = num_mag_dims__ + 1;
+        mdarray<double, 5> rsum({2 * lmax + 1, 2 * lmax + 1, lmax + 1, nc, nc});
+        for (auto it : spl_atoms) {
+            /* get global index of the atom */
+            int ia = atom_class__.atom_id(it.i);
+            for (int j = 0; j < na; j++) {
+                int ja = atom_class__.atom_id(j);
+                bool found{false};
+                /* loop over crystal symmetries which move atom ja to atom ia */
+                for (int i = 0; i < sym__.size(); i++) {
+                    if (sym__[i].spg_op.inv_sym_atom[ia] != ja) {
+                        continue;
                     }
-                }
-                /* always symmetrize the scalar component */
-                for (int ir = 0; ir < nr_loc; ir++) {
-                    for (int lm = 0; lm < lmmax; lm++) {
-                        fsym_loc(lm, ir + i0_loc, 0, it.li) += ftmp(lm, ir, 0);
+                    if (!found) {
+                        rsum.zero();
+                        found = true;
                     }
-                }
-                /* apply S part to [0, 0, z] collinear vector */
-                if (num_mag_dims__ == 1) {
-                    for (int ir = 0; ir < nr_loc; ir++) {
-                        for (int lm = 0; lm < lmmax; lm++) {
-                            fsym_loc(lm, ir + i0_loc, 1, it.li) += ftmp(lm, ir, 1) * S(2, 2);
+                    /* full space-group symmetry operation is S{R|t}; S acts on the vector part */
+                    auto S = sym__[i].spin_rotation;
+                    for (int c2 = 0; c2 < nc; c2++) {
+                        for (int c1 = 0; c1 < nc; c1++) {
+                            double s{0};
+                            if (c1 == 0 && c2 == 0) {
+                                s = 1;
+                            } else if (c1 > 0 && c2 > 0) {
+                                s = (num_mag_dims__ == 1) ? S(2, 2) : S(c1 - 1, c2 - 1);
+                            }
+                            if (s == 0) {
+                                continue;
+                            }
+                            for (int l = 0; l <= lmax; l++) {
+                                auto const& r = rotm__[i][l];
+                                for (int m2 = 0; m2 < 2 * l + 1; m2++) {
+                                    for (int m1 = 0; m1 < 2 * l + 1; m1++) {
+                                        rsum(m1, m2, l, c1, c2) += alpha * s * r(m1, m2);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                /* apply 3x3 S-matrix to [x, y, z] vector */
-                if (num_mag_dims__ == 3) {
-                    for (int k : {0, 1, 2}) {
-                        for (int j : {0, 1, 2}) {
-                            for (int ir = 0; ir < nr_loc; ir++) {
-                                for (int lm = 0; lm < lmmax; lm++) {
-                                    fsym_loc(lm, ir + i0_loc, 1 + k, it.li) += ftmp(lm, ir, 1 + j) * S(k, j);
+                if (!found) {
+                    continue;
+                }
+                std::vector<term_t> terms;
+                for (int c2 = 0; c2 < nc; c2++) {
+                    for (int c1 = 0; c1 < nc; c1++) {
+                        terms.clear();
+                        for (int l = 0; l <= lmax; l++) {
+                            for (int m2 = 0; m2 < 2 * l + 1; m2++) {
+                                for (int m1 = 0; m1 < 2 * l + 1; m1++) {
+                                    double w = rsum(m1, m2, l, c1, c2);
+                                    /* the rest is a rounding error of a sum of numbers of the order of one */
+                                    if (std::abs(w) > 1e-14) {
+                                        terms.push_back({l * l + m1, l * l + m2, w});
+                                    }
                                 }
+                            }
+                        }
+                        if (terms.empty()) {
+                            continue;
+                        }
+                        auto const& f = (*frlm__[c2])[ja];
+                        for (int ir = 0; ir < nr_loc; ir++) {
+                            double const* x = f.at(memory_t::host, 0, ir + i0_loc);
+                            double* y       = fsym_loc.at(memory_t::host, 0, ir + i0_loc, c1, it.li);
+                            for (auto const& t : terms) {
+                                y[t.lm1] += t.w * x[t.lm2];
                             }
                         }
                     }

@@ -31,8 +31,16 @@ symmetrize_field4d(Field4D& f__)
     }
 
     /* symmetrize PW components */
-    symmetrize_pw_function(ctx.unit_cell().symmetry(), ctx.gvec_sym(), ctx.sym_phase_factors(), ctx.num_mag_dims(),
-                           f__.pw_components());
+    auto fpw = f__.pw_components();
+    if (auto const* table = ctx.symmetry_pw_table()) {
+        PROFILE("sirius::symmetrize_pw_function");
+        for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
+            table->apply(j, &fpw[j]->f_pw_local(0));
+        }
+    } else {
+        symmetrize_pw_function(ctx.unit_cell().symmetry(), ctx.gvec_sym(), ctx.sym_phase_factors(), ctx.num_mag_dims(),
+                               fpw);
+    }
 
     if (ctx.full_potential()) {
         symmetrize_mt_function(ctx.unit_cell(), ctx.rotm_rlm(), ctx.mpi_grid_mt_sym(), ctx.num_mag_dims(),
