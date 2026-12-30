@@ -51,6 +51,8 @@ struct Crystal_bands::Impl
     int num_spin_steps{1};
     int num_beta{0};
     int num_hub{0};
+    /* number of beta-projectors of all atom types */
+    int num_beta_type{0};
     /* true if S is not the unit operator */
     bool has_q{false};
 
@@ -73,11 +75,6 @@ struct Crystal_bands::Impl
         size_t gk_offset{0};
         size_t psi_offset{0};
         size_t becp_offset{0};
-        /* host: [ngk, num_beta + num_hub] */
-        std::vector<complex_t> projectors;
-        /* copy on the device, if there was enough memory for it; false: it belongs to the previous geometry */
-        Device_array<complex_t> projectors_device;
-        bool projectors_uploaded{false};
         /* host: starting functions of the band solver or empty */
         std::vector<complex_t> start;
         /* <p|psi> of the present wave-functions is known for each spin step */
@@ -94,12 +91,20 @@ struct Crystal_bands::Impl
 
     /* atom, offset of the first projector, number of projectors */
     std::vector<std::array<int, 3>> atom_beta;
+    /* for each beta-projector: function of the atom type and phase factor */
+    std::vector<int> beta_col;
+    std::vector<int> phase_col;
     /* atoms are combined into blocks of coupling matrix: first projector and number of projectors */
     std::vector<std::pair<int, int>> beta_block;
 
     std::array<int, 3> box{{0, 0, 0}};
 
     /* device arrays; all k-points one after another */
+    /* Projectors are made on the device when they are needed. This is what they are made from: beta-projectors of atom
+     * types [ngk, num_beta_type], phase factors of atoms [ngk, atom_beta.size()], Hubbard projectors [ngk, num_hub]. */
+    Device_array<complex_t> beta_type;
+    Device_array<complex_t> phase;
+    Device_array<complex_t> hubbard;
     Device_array<int> box_index;
     Device_array<double> ekin;
     /* preconditioner, the number of components is num_spins */
@@ -115,6 +120,8 @@ struct Crystal_bands::Impl
     bool has_wave_functions{false};
 
     /* host copies of device arrays on their way in one of the directions */
+    std::vector<complex_t> phase_host;
+    std::vector<complex_t> hubbard_host;
     std::vector<int> box_index_host;
     std::vector<double> ekin_host;
     std::vector<double> potential_host;
@@ -196,6 +203,17 @@ struct Crystal_bands::Impl
         return a__.data() + k[ik__].gk_offset * ctx.num_spins() + static_cast<size_t>(k[ik__].ngk) * ispn__;
     }
 
+    size_t
+    projectors_size(int ik__) const
+    {
+        return static_cast<size_t>(k[ik__].ngk) * num_projectors();
+    }
+
+    /// Append jobs which write the projectors of one k-point.
+    void
+    projector_jobs(int ik__, complex_t* dst__, std::vector<Projector_job>& beta__,
+                   std::vector<Copy_job>& hubbard__) const;
+
     /// Fill everything of the job except for the wave-functions.
     Local_job
     local_job(int ik__, int ispn__) const;
@@ -230,6 +248,10 @@ struct Crystal_bands::Impl
         return k[ik__].becp_offset + static_cast<size_t>(s.np) * s.nb * ispn__;
     }
 };
+
+/// Make the projectors of one k-point on the device.
+Device_array<complex_t>
+make_projectors(Crystal_bands::Impl const& crystal__, int ik__);
 
 /// Prepare atomic orbitals and random functions; the result is the same as in the normal code.
 std::vector<complex_t>

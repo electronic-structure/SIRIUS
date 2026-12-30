@@ -1990,6 +1990,59 @@ class Backend_cuda : public Backend
         run(Copy_kernel{items.second, prefix.second, n}, num_col);
     }
 
+    void
+    make_projectors(std::vector<Projector_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        int n{0};
+        int64_t num_col{0};
+        for (auto const& e : jobs__) {
+            int const nc = static_cast<int>(e.col.size());
+            if (e.phase_col.size() != e.col.size()) {
+                throw std::invalid_argument("stacked engine: wrong number of phase factors");
+            }
+            check_matrix(e.dst, e.m, e.m, nc, "projectors");
+            if (e.m && nc) {
+                auto r1 = std::minmax_element(e.col.begin(), e.col.end());
+                auto r2 = std::minmax_element(e.phase_col.begin(), e.phase_col.end());
+                if (*r1.first < 0 || *r2.first < 0) {
+                    throw std::invalid_argument("stacked engine: negative column index");
+                }
+                check_matrix(e.src, e.m, e.m, *r1.second + 1, "functions of atom types");
+                check_matrix(e.phase, e.m, e.m, *r2.second + 1, "phase factors");
+                n++;
+                num_col += nc;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        if (num_col > INT_MAX / 2) {
+            throw std::runtime_error("stacked engine: too much work for one launch");
+        }
+        Descriptors descr(*this, Descriptors::bytes<Projector_item>(n) + Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<int>(2 * num_col));
+        auto items  = descr.get<Projector_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        auto cols   = descr.get<int>(2 * num_col);
+        int i{0};
+        int pos{0};
+        for (auto const& e : jobs__) {
+            if (e.m && !e.col.empty()) {
+                items.first[i]  = Projector_item{e.m, dev(e.src), dev(e.phase), dev(e.dst), cols.second + 2 * pos};
+                prefix.first[i] = pos;
+                for (size_t j = 0; j < e.col.size(); j++, pos++) {
+                    cols.first[2 * pos]     = e.col[j];
+                    cols.first[2 * pos + 1] = e.phase_col[j];
+                }
+                i++;
+            }
+        }
+        descr.send();
+        run(Projector_kernel{items.second, prefix.second, n}, num_col);
+    }
+
     Backend_stats
     stats() const override
     {

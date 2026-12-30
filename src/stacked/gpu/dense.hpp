@@ -634,6 +634,55 @@ struct Copy_kernel
 };
 
 /* ---------------------------------------------------------------------------------------------------------------- */
+
+struct Projector_item
+{
+    int m;
+    zc const* src;
+    zc const* phase;
+    zc* dst;
+    /* device: for each column the source and the phase */
+    int const* col;
+};
+
+/// One block makes one projector.
+struct Projector_kernel
+{
+    static constexpr int num_threads = 128;
+
+    Projector_item const* items;
+    int const* prefix;
+    int num_items;
+
+    struct State
+    {
+        Projector_item c;
+        int j;
+    };
+
+    STACKED_DEVICE int
+    begin(int block, State& s) const
+    {
+        int i = find_job(prefix, num_items, block);
+        s.c   = items[i];
+        s.j   = block - prefix[i];
+        return 1;
+    }
+
+    STACKED_DEVICE void
+    phase(int, int tid, State const& s, void*) const
+    {
+        int64_t const m = s.c.m;
+        zc const* src   = s.c.src + m * s.c.col[2 * s.j];
+        zc const* f     = s.c.phase + m * s.c.col[2 * s.j + 1];
+        zc* dst         = s.c.dst + m * s.j;
+        for (int i = tid; i < s.c.m; i += num_threads) {
+            dst[i] = src[i] * f[i];
+        }
+    }
+};
+
+/* ---------------------------------------------------------------------------------------------------------------- */
 /* eigen-value problems: the matrices are copied into boxes of equal size N, extended by a diagonal block whose
    eigen-values lie above the spectrum */
 

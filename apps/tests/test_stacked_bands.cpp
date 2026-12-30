@@ -170,6 +170,11 @@ class Test_backend : public Backend
     {
         measure("copy", [&]() { b_.copy(jobs__); });
     }
+    void
+    make_projectors(std::vector<stacked::Projector_job> const& jobs__) override
+    {
+        measure("make_projectors", [&]() { b_.make_projectors(jobs__); });
+    }
     stacked::Backend_stats
     stats() const override
     {

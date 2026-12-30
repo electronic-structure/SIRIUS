@@ -157,6 +157,18 @@ struct Copy_job
     int ld_dst{0};
 };
 
+/// Projectors of atoms from the functions of atom types: dst(i, j) = src(i, col[j]) * phase(i, phase_col[j]).
+/** All matrices have m rows and are stored without gaps. */
+struct Projector_job
+{
+    int m{0};
+    complex_t const* src{nullptr};
+    complex_t const* phase{nullptr};
+    std::vector<int> col;
+    std::vector<int> phase_col;
+    complex_t* dst{nullptr};
+};
+
 /// Counters which show how well the work is stacked.
 struct Backend_stats
 {
@@ -221,6 +233,8 @@ class Backend
     residuals(std::vector<Residual_job>& jobs__) = 0;
     virtual void
     copy(std::vector<Copy_job> const& jobs__) = 0;
+    virtual void
+    make_projectors(std::vector<Projector_job> const& jobs__) = 0;
 
     virtual Backend_stats
     stats() const = 0;
