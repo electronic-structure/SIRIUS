@@ -413,7 +413,7 @@ def test_real_model(name):
     from prerelax_models import create_model
 
     model = create_model(name, weights=weights)
-    entries = [nacl(), rutile(a=8.7, c=5.6, u=0.305)]
+    entries = [nacl(a=10.6), rutile(a=8.7, c=5.6, u=0.305)]
     alone = [run([e], model)[0] for e in entries]
     both = run(entries, model)
     for a, b in zip(alone, both):
