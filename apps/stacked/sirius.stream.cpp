@@ -55,6 +55,8 @@ LIST is one of
                instead of the content a line can have
                  "path"  name of an input file (relative to the folder of file.jsonl);
                          other keys of the line are then merged over the content of this file
+               entries written by apps/prerelax are used: "relax_hint" (Hessian of a model for the relaxation),
+               "prerelax" (a note, it goes to the results)
   folder       every subfolder with a file sirius.json and every *.json input in the folder itself;
                the id is the name of the subfolder or of the file
   file.json    a single input
@@ -322,6 +324,26 @@ class Job_reader
         }
     }
 
+    static job_task_t
+    read_task(json const& task__)
+    {
+        /* numbers of the option --task of sirius.scf */
+        if (task__.is_number_integer()) {
+            switch (task__.get<int>()) {
+                case 0: {
+                    return job_task_t::energy;
+                }
+                case 5: {
+                    return job_task_t::relax_atoms;
+                }
+                case 6: {
+                    return job_task_t::relax_cell;
+                }
+            }
+        }
+        return get_job_task(task__.is_string() ? task__.get<std::string>() : task__.dump());
+    }
+
     static json
     read_file(fs::path const& name__)
     {
@@ -372,7 +394,7 @@ class Job_reader
                     job__.id = dict["id"].is_string() ? dict["id"].get<std::string>() : dict["id"].dump();
                 }
                 if (dict.contains("task")) {
-                    job__.task = get_job_task(dict["task"].get<std::string>());
+                    job__.task = read_task(dict["task"]);
                 }
                 auto folder = list_folder_;
                 if (dict.contains("path")) {
@@ -418,7 +440,7 @@ class Job_reader
                     continue;
                 }
                 if (dict.contains("task")) {
-                    job__.task = get_job_task(dict["task"].get<std::string>());
+                    job__.task = read_task(dict["task"]);
                 }
                 use_input(std::move(dict), f.second.parent_path(), job__);
             } catch (std::exception const& e) {

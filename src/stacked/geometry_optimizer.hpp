@@ -14,6 +14,7 @@
 #ifndef __STACKED_GEOMETRY_OPTIMIZER_HPP__
 #define __STACKED_GEOMETRY_OPTIMIZER_HPP__
 
+#include "core/json.hpp"
 #include <string>
 #include <vector>
 #include "core/r3/r3.hpp"
@@ -27,10 +28,20 @@ struct Geometry
     std::vector<r3::vector<double>> positions;
 };
 
+/// Symmetry operation in Cartesian coordinates: it brings atom ia to the place of atom sym_atom[ia].
+struct Symmetry_operation
+{
+    r3::matrix<double> R;
+    std::vector<int> sym_atom;
+};
+
 /// BFGS in the space of atomic positions and strain.
 /** The variables are the positions in a fixed reference cell and six components of the symmetric strain of this cell.
  *  The first Hessian comes from springs between neighbours with stiffness estimated from covalent radii, it couples
- *  atoms and strain. Good first Hessian is what makes the number of steps small. */
+ *  atoms and strain. Good first Hessian is what makes the number of steps small.
+ *
+ *  Steps are projected on displacements and strains which keep the given symmetry. Without it the noise of forces and
+ *  stress is enough to lose operations of a primitive cell, and then the irreducible set of k-points is wrong. */
 class Geometry_optimizer
 {
   private:
@@ -40,8 +51,11 @@ class Geometry_optimizer
     int n_{0};
     r3::matrix<double> ref_lattice_;
     r3::matrix<double> inv_ref_lattice_;
-    /* fractional positions, not wrapped */
+    /* Hessian, column-major */
     std::vector<double> h_;
+    /* true if the Hessian comes from a model and its scale is good */
+    bool h_is_scaled_{false};
+    std::vector<Symmetry_operation> symmetry_;
     /* best point so far */
     std::vector<double> x_;
     std::vector<double> g_;
@@ -71,10 +85,26 @@ class Geometry_optimizer
     Geometry
     geometry(std::vector<double> const& x__) const;
 
+    /// Remove the part of a vector (displacements and strain) that breaks the symmetry.
+    void
+    symmetrize(std::vector<double>& x__) const;
+
   public:
     /// Start from a geometry; zn are atomic numbers and are used only for the first Hessian.
     Geometry_optimizer(Geometry const& start__, std::vector<int> const& zn__, bool relax_cell__,
                        double max_displacement__ = 0.4, double max_strain__ = 0.04);
+
+    /// Operations which must be kept; an empty list means no symmetry.
+    void
+    set_symmetry(std::vector<Symmetry_operation> symmetry__)
+    {
+        symmetry_ = std::move(symmetry__);
+    }
+
+    /// Take the first Hessian from the entry "relax_hint" of the input, see relax_hint.hpp.
+    /** Throws if the hint doesn't fit; then the Hessian stays as it was. */
+    void
+    set_hint(nlohmann::json const& hint__);
 
     /// Take energy, forces (Cartesian, Ha/bohr) and stress ((1/omega) dE/dstrain) and return the next geometry.
     Geometry
@@ -83,6 +113,12 @@ class Geometry_optimizer
     /// The last calculation was done with another basis set: energies are not comparable, keep the Hessian.
     void
     restart();
+
+    std::vector<double> const&
+    hessian() const
+    {
+        return h_;
+    }
 
     int
     num_rejected() const

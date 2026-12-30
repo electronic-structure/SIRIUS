@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include "geometry_optimizer.hpp"
+#include "relax_hint.hpp"
 #include "core/rte/rte.hpp"
 
 namespace sirius::stacked {
@@ -258,6 +259,58 @@ Geometry_optimizer::init_hessian(std::vector<int> const& zn__)
     });
 }
 
+void
+Geometry_optimizer::set_hint(nlohmann::json const& hint__)
+{
+    auto h0 = h_;
+    try {
+        h_ = hessian_from_hint(hint__, na_, relax_cell_, h0);
+        /* this checks that the matrix is positive */
+        newton_step(std::vector<double>(n_, 0));
+    } catch (...) {
+        h_ = h0;
+        throw;
+    }
+    h_is_scaled_ = true;
+}
+
+void
+Geometry_optimizer::symmetrize(std::vector<double>& x__) const
+{
+    if (symmetry_.size() < 2) {
+        return;
+    }
+    std::vector<double> y(n_, 0);
+    r3::matrix<double> e;
+    r3::matrix<double> s;
+    if (relax_cell_) {
+        /* strain without the unit matrix */
+        e = strain_matrix(&x__[3 * na_]);
+        for (int x : {0, 1, 2}) {
+            e(x, x) -= 1;
+        }
+    }
+    for (auto const& op : symmetry_) {
+        for (int ia = 0; ia < na_; ia++) {
+            auto v = dot(op.R, r3::vector<double>(x__[3 * ia], x__[3 * ia + 1], x__[3 * ia + 2]));
+            for (int x : {0, 1, 2}) {
+                y[3 * op.sym_atom[ia] + x] += v[x] / symmetry_.size();
+            }
+        }
+        if (relax_cell_) {
+            s = s + dot(dot(op.R, e), transpose(op.R));
+        }
+    }
+    if (relax_cell_) {
+        for (int m = 0; m < 6; m++) {
+            int a          = voigt[m][0];
+            int b          = voigt[m][1];
+            y[3 * na_ + m] = ((a == b) ? s(a, a) : s(a, b) + s(b, a)) * voigt_norm(m) / symmetry_.size();
+        }
+    }
+    x__ = y;
+}
+
 Geometry
 Geometry_optimizer::geometry(std::vector<double> const& x__) const
 {
@@ -315,7 +368,7 @@ Geometry_optimizer::update_hessian(std::vector<double> const& dx__, std::vector<
     if (xhx <= 0) {
         return;
     }
-    if (num_steps_ == 1 && xg > 0) {
+    if (num_steps_ == 1 && xg > 0 && !h_is_scaled_) {
         /* the shape of the first matrix is better than its scale */
         double s = std::min(4.0, std::max(0.25, xg / xhx));
         for (auto& e : h_) {
@@ -389,6 +442,7 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
                          r3::matrix<double> const& stress__)
 {
     auto g = gradient(x_trial_, forces__, stress__);
+    symmetrize(g);
 
     bool accepted{true};
     if (num_steps_ > 0) {
@@ -416,6 +470,7 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
     num_steps_++;
 
     auto p = newton_step(g_);
+    symmetrize(p);
 
     /* limit the length of the step */
     double scale{1};

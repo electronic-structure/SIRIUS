@@ -122,10 +122,13 @@ class Crystal
 
     /* relaxation */
     std::unique_ptr<Geometry_optimizer> optimizer_;
+    nlohmann::json relax_hint_;
     int num_relax_steps_{0};
     int num_moves_{0};
     int num_rebuilds_{0};
+    /* number of symmetry operations in the present simulation context and in the first one */
     int num_sym_start_{0};
+    int num_sym_first_{0};
     /* true if the simulation context was created for the current geometry */
     bool fresh_{true};
     bool last_point_{false};

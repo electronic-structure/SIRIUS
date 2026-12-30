@@ -259,6 +259,20 @@ Crystal::Crystal(Job job__)
     result_["task"]   = to_string(job_.task);
     result_["status"] = "failed";
     history_          = nlohmann::json::array();
+    if (job_.input.is_object()) {
+        /* entries of apps/prerelax, not known to the simulation context */
+        if (job_.task != job_task_t::energy && job_.input.contains("relax_hint")) {
+            relax_hint_ = job_.input["relax_hint"];
+        }
+        if (job_.input.contains("prerelax")) {
+            result_["prerelax"] = job_.input["prerelax"];
+            if (result_["prerelax"].is_object()) {
+                result_["prerelax"].erase("original");
+            }
+        }
+        job_.input.erase("relax_hint");
+        job_.input.erase("prerelax");
+    }
 }
 
 Crystal::~Crystal()
@@ -372,6 +386,9 @@ Crystal::create_context()
     dft_  = std::make_unique<DFT_ground_state>(*kset_);
 
     num_sym_start_ = ctx_->unit_cell().symmetry().size();
+    if (!num_sym_first_) {
+        num_sym_first_ = num_sym_start_;
+    }
 }
 
 void
@@ -764,8 +781,25 @@ Crystal::end_of_scf()
                 zn[ia] = atomic_number(uc.atom(ia).type().symbol());
             }
             optimizer_ = std::make_unique<Geometry_optimizer>(geometry(), zn, relax_cell);
+            if (!relax_hint_.is_null()) {
+                /* it only makes the relaxation shorter: a wrong one is not a reason to fail */
+                try {
+                    optimizer_->set_hint(relax_hint_);
+                    result_["relax_hint"] = "used";
+                } catch (std::exception const& e) {
+                    result_["relax_hint"] = std::string("not used: ") + e.what();
+                }
+            }
         } else if (fresh_) {
             optimizer_->restart();
+        }
+        if (fresh_) {
+            std::vector<Symmetry_operation> ops;
+            for (int i = 0; i < uc.symmetry().size(); i++) {
+                auto const& op = uc.symmetry()[i].spg_op;
+                ops.push_back({op.Rc, op.sym_atom});
+            }
+            optimizer_->set_symmetry(std::move(ops));
         }
         g = optimizer_->step(etot, forces, stress);
         int ia{0}, ja{0};
@@ -1063,9 +1097,10 @@ Crystal::make_result()
         result_["density_residual"] = rms_;
     }
     if (job_.task != job_task_t::energy) {
-        result_["num_relax_steps"] = num_relax_steps_;
-        result_["num_basis_sets"]  = num_rebuilds_ + 1;
-        result_["relaxation"]      = history_;
+        result_["num_relax_steps"]    = num_relax_steps_;
+        result_["num_basis_sets"]     = num_rebuilds_ + 1;
+        result_["num_symmetry_start"] = num_sym_first_;
+        result_["relaxation"]         = history_;
     }
 }
 

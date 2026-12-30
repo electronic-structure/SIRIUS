@@ -9,6 +9,9 @@
 
   accuracy    energy, forces and stress against sirius.scf (reference is computed once and kept)
   mixed       same crystals alone, together and in the opposite order, on the stacked path as well
+  relax       relaxation of the cell (or atoms): the symmetry of the start is kept and energy, forces and stress of the
+              result are the same as in a new calculation of sirius.scf at the final geometry; use fcc, bcc,
+              hexagonal and rhombohedral primitive cells here
   broken      wrong inputs between good ones: every one is reported, the neighbours do not change
   resume      the program is stopped (politely and by kill -9) and started again
   memory      a long list: the memory of the process must stay flat
@@ -40,6 +43,9 @@ def load_input(folder, args):
     c.update({"processing_unit": "cpu", "verbosity": 1, "print_forces": True, "print_stress": True,
               "std_evp_solver_name": "lapack", "gen_evp_solver_name": "lapack"})
     c.pop("mpi_grid_dims", None)
+    if p.get("so_correction"):
+        # sirius.scf stops with an error
+        c.update({"print_forces": False, "print_stress": False})
     return d
 
 
@@ -47,10 +53,10 @@ def name_of(folder):
     return os.path.basename(os.path.normpath(folder))
 
 
-def run_scf(args, folder, cores=None):
+def run_scf(args, folder, kind="ref"):
     """Reference of one input; returns the dictionary ground_state."""
     name = name_of(folder)
-    work = os.path.join(args.work, "ref", name)
+    work = os.path.join(args.work, kind, name)
     out = os.path.join(work, "output.json")
     os.makedirs(work, exist_ok=True)
     d = load_input(folder, args)
@@ -154,6 +160,36 @@ def mixed(args):
         res = run_stream(args, tag.replace(" ", "_"), order, list(args.options) + options)
         for j in jobs:
             ok = compare(j["id"], alone.get(j["id"]), res.get(j["id"]), args.tol) and ok
+    return ok
+
+
+def relax(args):
+    jobs = [dict(j, task=args.task) for j in jobs_of(args)]
+    res = run_stream(args, "relax", jobs, args.options)
+    ok = True
+    for j in jobs:
+        r = res.get(j["id"])
+        if r is None or r["status"] != "ok":
+            print("%-14s FAIL %s" % (j["id"], None if r is None else r.get("reason")))
+            ok = False
+            continue
+        folder = os.path.join(args.work, "final", j["id"])
+        os.makedirs(folder, exist_ok=True)
+        d = json.loads(json.dumps({k: v for k, v in j.items() if k not in ("id", "task", "relax_hint", "prerelax")}))
+        uc = d["unit_cell"]
+        uc["lattice_vectors"] = r["lattice_vectors"]
+        uc["lattice_vectors_scale"] = 1.0
+        uc["atom_coordinate_units"] = "lattice"
+        pos = iter(r["positions"])
+        for label in uc["atom_types"]:
+            uc["atoms"][label] = [next(pos) + a[3:] for a in uc["atoms"][label]]
+        json.dump(d, open(os.path.join(folder, "sirius.json"), "w"), indent=1)
+        ok = compare(j["id"], run_scf(args, folder, "final_ref"), r, args.tol) and ok
+        same = r["num_symmetry"] >= r["num_symmetry_start"]
+        ok = ok and same
+        print("%-14s %s  symmetry operations %i -> %i, k-points %i, relaxation steps %i, SCF steps %i, basis sets %i" %
+              ("", "ok  " if same else "FAIL", r["num_symmetry_start"], r["num_symmetry"], r["num_kpoints"],
+               r["num_relax_steps"], r["num_scf_steps"], r["num_basis_sets"]))
     return ok
 
 
@@ -324,11 +360,12 @@ def throughput(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("check", choices=["accuracy", "mixed", "broken", "resume", "memory", "throughput"])
+    p.add_argument("check", choices=["accuracy", "mixed", "relax", "broken", "resume", "memory", "throughput"])
     p.add_argument("folders", nargs="+")
     p.add_argument("--scf", help="sirius.scf of the present code")
     p.add_argument("--stream", required=True, help="sirius.stream")
     p.add_argument("--work", required=True, help="folder for inputs and results")
+    p.add_argument("--task", default="relax_cell", help="for relax: relax_cell or relax_atoms")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--tol", type=float, default=1e-6)
     p.add_argument("--density_tol", type=float, default=1e-9, help="0: as in the input")
@@ -342,4 +379,5 @@ def main():
     sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

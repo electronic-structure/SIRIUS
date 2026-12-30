@@ -18,8 +18,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <Eigen/Dense>
 #include "core/json.hpp"
+#if defined(SIRIUS_VCSQNM)
+#include <Eigen/Dense>
+#endif
 
 namespace sirius {
 namespace stacked {
@@ -146,6 +148,7 @@ hessian_from_hint(nlohmann::json const& hint__, int na__, bool cell__, std::vect
     return g;
 }
 
+#if defined(SIRIUS_VCSQNM)
 /// Quasi-Newton relaxation with an initial Hessian from the "relax_hint" entry of the stream.
 /** The unknowns are a symmetric strain e and displacements u around the starting geometry (lattice h with vectors as
  *  columns, positions r):
@@ -335,6 +338,7 @@ class Hinted_optimizer
         r__ = positions();
     }
 };
+#endif
 
 } // namespace stacked
 } // namespace sirius
