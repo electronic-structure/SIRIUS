@@ -387,7 +387,7 @@ Atom_type::print_info(std::ostream& out__) const
 void
 Atom_type::read_input_core(nlohmann::json const& parser)
 {
-    std::string core_str = std::string(parser["core"]);
+    std::string core_str = std::string(parser.at("core"));
     if (int size = static_cast<int>(core_str.size())) {
         if (size % 2) {
             std::stringstream s;
@@ -455,21 +455,21 @@ Atom_type::read_input_aw(nlohmann::json const& parser)
     /* default augmented wave basis */
     rsd.n = -1;
     rsd.l = -1;
-    for (size_t order = 0; order < parser["valence"][0]["basis"].size(); order++) {
-        rsd.enu      = parser["valence"][0]["basis"][order]["enu"].get<double>();
-        rsd.dme      = parser["valence"][0]["basis"][order]["dme"].get<int>();
-        rsd.auto_enu = parser["valence"][0]["basis"][order]["auto"].get<int>();
+    for (size_t order = 0; order < parser.at("valence")[0].at("basis").size(); order++) {
+        rsd.enu      = parser.at("valence")[0].at("basis")[order].at("enu").get<double>();
+        rsd.dme      = parser.at("valence")[0].at("basis")[order].at("dme").get<int>();
+        rsd.auto_enu = parser.at("valence")[0].at("basis")[order].at("auto").get<int>();
         aw_default_l_.push_back(rsd);
     }
 
-    for (size_t j = 1; j < parser["valence"].size(); j++) {
-        rsd.l = parser["valence"][j]["l"].get<int>();
-        rsd.n = parser["valence"][j]["n"].get<int>();
+    for (size_t j = 1; j < parser.at("valence").size(); j++) {
+        rsd.l = parser.at("valence")[j].at("l").get<int>();
+        rsd.n = parser.at("valence")[j].at("n").get<int>();
         rsd_set.clear();
-        for (size_t order = 0; order < parser["valence"][j]["basis"].size(); order++) {
-            rsd.enu      = parser["valence"][j]["basis"][order]["enu"].get<double>();
-            rsd.dme      = parser["valence"][j]["basis"][order]["dme"].get<int>();
-            rsd.auto_enu = parser["valence"][j]["basis"][order]["auto"].get<int>();
+        for (size_t order = 0; order < parser.at("valence")[j].at("basis").size(); order++) {
+            rsd.enu      = parser.at("valence")[j].at("basis")[order].at("enu").get<double>();
+            rsd.dme      = parser.at("valence")[j].at("basis")[order].at("dme").get<int>();
+            rsd.auto_enu = parser.at("valence")[j].at("basis")[order].at("auto").get<int>();
             rsd_set.push_back(rsd);
         }
         aw_specific_l_.push_back(rsd_set);
@@ -487,18 +487,18 @@ Atom_type::read_input_lo(nlohmann::json const& parser)
     }
 
     int l;
-    for (size_t j = 0; j < parser["lo"].size(); j++) {
-        l = parser["lo"][j]["l"].get<int>();
+    for (size_t j = 0; j < parser.at("lo").size(); j++) {
+        l = parser.at("lo")[j].at("l").get<int>();
 
         angular_momentum am(l);
         local_orbital_descriptor lod(am);
         rsd.l = l;
         rsd_set.clear();
-        for (size_t order = 0; order < parser["lo"][j]["basis"].size(); order++) {
-            rsd.n        = parser["lo"][j]["basis"][order]["n"].get<int>();
-            rsd.enu      = parser["lo"][j]["basis"][order]["enu"].get<double>();
-            rsd.dme      = parser["lo"][j]["basis"][order]["dme"].get<int>();
-            rsd.auto_enu = parser["lo"][j]["basis"][order]["auto"].get<int>();
+        for (size_t order = 0; order < parser.at("lo")[j].at("basis").size(); order++) {
+            rsd.n        = parser.at("lo")[j].at("basis")[order].at("n").get<int>();
+            rsd.enu      = parser.at("lo")[j].at("basis")[order].at("enu").get<double>();
+            rsd.dme      = parser.at("lo")[j].at("basis")[order].at("dme").get<int>();
+            rsd.auto_enu = parser.at("lo")[j].at("basis")[order].at("auto").get<int>();
             rsd_set.push_back(rsd);
         }
         lod.rsd_set = rsd_set;
@@ -509,30 +509,30 @@ Atom_type::read_input_lo(nlohmann::json const& parser)
 void
 Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
 {
-    symbol_ = parser["pseudo_potential"]["header"]["element"].get<std::string>();
+    symbol_ = parser.at("pseudo_potential").at("header").at("element").get<std::string>();
 
     double zp;
-    zp  = parser["pseudo_potential"]["header"]["z_valence"].get<double>();
+    zp  = parser.at("pseudo_potential").at("header").at("z_valence").get<double>();
     zn_ = int(zp + 1e-10);
 
-    int nmtp = parser["pseudo_potential"]["header"]["mesh_size"].get<int>();
+    int nmtp = parser.at("pseudo_potential").at("header").at("mesh_size").get<int>();
 
-    auto rgrid = parser["pseudo_potential"]["radial_grid"].get<std::vector<double>>();
+    auto rgrid = parser.at("pseudo_potential").at("radial_grid").get<std::vector<double>>();
     if (static_cast<int>(rgrid.size()) != nmtp) {
         RTE_THROW("wrong mesh size");
     }
     /* set the radial grid */
     set_radial_grid(nmtp, rgrid.data());
 
-    local_potential(parser["pseudo_potential"]["local_potential"].get<std::vector<double>>());
+    local_potential(parser.at("pseudo_potential").at("local_potential").get<std::vector<double>>());
 
     ps_core_charge_density(
-            parser["pseudo_potential"].value("core_charge_density", std::vector<double>(rgrid.size(), 0)));
-    if (parser["pseudo_potential"].contains("core_kinetic_density")) {
-        ps_core_kinetic_density(parser["pseudo_potential"]["core_kinetic_density"].get<std::vector<double>>());
+            parser.at("pseudo_potential").value("core_charge_density", std::vector<double>(rgrid.size(), 0)));
+    if (parser.at("pseudo_potential").contains("core_kinetic_density")) {
+        ps_core_kinetic_density(parser.at("pseudo_potential").at("core_kinetic_density").get<std::vector<double>>());
     }
 
-    ps_total_charge_density(parser["pseudo_potential"]["total_charge_density"].get<std::vector<double>>());
+    ps_total_charge_density(parser.at("pseudo_potential").at("total_charge_density").get<std::vector<double>>());
 
     if (local_potential().size() != rgrid.size() || ps_core_charge_density().size() != rgrid.size() ||
         ps_total_charge_density().size() != rgrid.size()) {
@@ -541,14 +541,15 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
         RTE_THROW("wrong array size");
     }
 
-    if (parser["pseudo_potential"]["header"].count("spin_orbit")) {
-        spin_orbit_coupling_ = parser["pseudo_potential"]["header"].value("spin_orbit", spin_orbit_coupling_);
+    if (parser.at("pseudo_potential").at("header").count("spin_orbit")) {
+        spin_orbit_coupling_ = parser.at("pseudo_potential").at("header").value("spin_orbit", spin_orbit_coupling_);
     }
 
-    int nbf = parser["pseudo_potential"]["header"]["number_of_proj"].get<int>();
+    int nbf = parser.at("pseudo_potential").at("header").at("number_of_proj").get<int>();
 
     for (int i = 0; i < nbf; i++) {
-        auto beta = parser["pseudo_potential"]["beta_projectors"][i]["radial_function"].get<std::vector<double>>();
+        auto beta =
+                parser.at("pseudo_potential").at("beta_projectors")[i].at("radial_function").get<std::vector<double>>();
         if (static_cast<int>(beta.size()) > num_mt_points()) {
             std::stringstream s;
             s << "wrong size of beta functions for atom type " << symbol_ << " (label: " << label_ << ")" << std::endl
@@ -556,12 +557,13 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
               << "radial grid size: " << num_mt_points();
             RTE_THROW(s);
         }
-        int l = parser["pseudo_potential"]["beta_projectors"][i]["angular_momentum"].get<int>();
+        int l = parser.at("pseudo_potential").at("beta_projectors")[i].at("angular_momentum").get<int>();
         if (spin_orbit_coupling_) {
             // we encode the fact that the total angular momentum j = l
             // -1/2 or l + 1/2 by changing the sign of l
 
-            double j = parser["pseudo_potential"]["beta_projectors"][i]["total_angular_momentum"].get<double>();
+            double j =
+                    parser.at("pseudo_potential").at("beta_projectors")[i].at("total_angular_momentum").get<double>();
             if (j < static_cast<double>(l)) {
                 l *= -1;
             }
@@ -580,7 +582,7 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
 
     mdarray<double, 2> d_mtrx({nbf, nbf});
     d_mtrx.zero();
-    auto v = parser["pseudo_potential"]["D_ion"].get<std::vector<double>>();
+    auto v = parser.at("pseudo_potential").at("D_ion").get<std::vector<double>>();
 
     if (v.size() != nbf * nbf) {
         RTE_THROW("wrong size of D_ion");
@@ -593,12 +595,15 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
     }
     d_mtrx_ion(d_mtrx);
 
-    if (parser["pseudo_potential"].count("augmentation")) {
-        for (size_t k = 0; k < parser["pseudo_potential"]["augmentation"].size(); k++) {
-            int i    = parser["pseudo_potential"]["augmentation"][k]["i"].get<int>();
-            int j    = parser["pseudo_potential"]["augmentation"][k]["j"].get<int>();
-            int l    = parser["pseudo_potential"]["augmentation"][k]["angular_momentum"].get<int>();
-            auto qij = parser["pseudo_potential"]["augmentation"][k]["radial_function"].get<std::vector<double>>();
+    if (parser.at("pseudo_potential").count("augmentation")) {
+        for (size_t k = 0; k < parser.at("pseudo_potential").at("augmentation").size(); k++) {
+            int i    = parser.at("pseudo_potential").at("augmentation")[k].at("i").get<int>();
+            int j    = parser.at("pseudo_potential").at("augmentation")[k].at("j").get<int>();
+            int l    = parser.at("pseudo_potential").at("augmentation")[k].at("angular_momentum").get<int>();
+            auto qij = parser.at("pseudo_potential")
+                               .at("augmentation")[k]
+                               .at("radial_function")
+                               .get<std::vector<double>>();
             if (static_cast<int>(qij.size()) != num_mt_points()) {
                 RTE_THROW("wrong size of qij");
             }
@@ -607,22 +612,22 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
     }
 
     kinetic_augmentation_.clear();
-    if (parser["pseudo_potential"].contains("kinetic_augmentation")) {
-        for (auto const& channel : parser["pseudo_potential"]["kinetic_augmentation"]) {
-            add_kinetic_augmentation(channel["i"].get<int>(), channel["j"].get<int>(),
-                                     channel["angular_momentum"].get<int>(),
-                                     channel["radial_function"].get<std::vector<double>>());
+    if (parser.at("pseudo_potential").contains("kinetic_augmentation")) {
+        for (auto const& channel : parser.at("pseudo_potential").at("kinetic_augmentation")) {
+            add_kinetic_augmentation(channel.at("i").get<int>(), channel.at("j").get<int>(),
+                                     channel.at("angular_momentum").get<int>(),
+                                     channel.at("radial_function").get<std::vector<double>>());
         }
     }
 
     /* read starting wave functions ( UPF CHI ) */
-    if (parser["pseudo_potential"].count("atomic_wave_functions")) {
-        auto& dict = parser["pseudo_potential"]["atomic_wave_functions"];
+    if (parser.at("pseudo_potential").count("atomic_wave_functions")) {
+        auto& dict = parser.at("pseudo_potential").at("atomic_wave_functions");
         /* total number of pseudo atomic wave-functions */
         size_t nwf = dict.size();
         /* loop over wave-functions */
         for (size_t k = 0; k < nwf; k++) {
-            auto v = dict[k]["radial_function"].get<std::vector<double>>();
+            auto v = dict[k].at("radial_function").get<std::vector<double>>();
 
             if (static_cast<int>(v.size()) != num_mt_points()) {
                 std::stringstream s;
@@ -633,28 +638,28 @@ Atom_type::read_pseudo_uspp(nlohmann::json const& parser)
                 RTE_THROW(s);
             }
 
-            int l = dict[k]["angular_momentum"].get<int>();
+            int l = dict[k].at("angular_momentum").get<int>();
             int n{-1};
             double occ{0};
             if (dict[k].count("occupation")) {
-                occ = dict[k]["occupation"].get<double>();
+                occ = dict[k].at("occupation").get<double>();
             }
 
             if (dict[k].count("label")) {
-                auto c1 = dict[k]["label"].get<std::string>();
+                auto c1 = dict[k].at("label").get<std::string>();
                 std::istringstream iss(std::string(1, c1[0]));
                 iss >> n;
             }
             if (dict[k].count("principal_quantum_number")) {
-                n = dict[k]["principal_quantum_number"].get<int>();
+                n = dict[k].at("principal_quantum_number").get<int>();
             }
 
             if (spin_orbit_coupling() && dict[k].count("total_angular_momentum") && l != 0) {
 
-                auto v1 = dict[k + 1]["radial_function"].get<std::vector<double>>();
+                auto v1 = dict[k + 1].at("radial_function").get<std::vector<double>>();
                 double occ1{0};
                 if (dict[k + 1].count("occupation")) {
-                    occ1 = dict[k + 1]["occupation"].get<double>();
+                    occ1 = dict[k + 1].at("occupation").get<double>();
                 }
                 occ += occ1;
                 for (int ir = 0; ir < num_mt_points(); ir++) {
@@ -672,28 +677,28 @@ Atom_type::read_pseudo_paw(nlohmann::json const& parser)
 {
     this->is_paw_ = true;
 
-    auto& header = parser["pseudo_potential"]["header"];
+    auto& header = parser.at("pseudo_potential").at("header");
     /* read core energy */
     if (header.count("paw_core_energy")) {
-        paw_core_energy(header["paw_core_energy"].get<double>());
+        paw_core_energy(header.at("paw_core_energy").get<double>());
     } else {
         paw_core_energy(0);
     }
 
     /* cutoff index */
-    int cutoff_radius_index = parser["pseudo_potential"]["header"].value("cutoff_radius_index", -1);
+    int cutoff_radius_index = parser.at("pseudo_potential").at("header").value("cutoff_radius_index", -1);
 
     /* read core density and potential */
     paw_ae_core_charge_density(
-            parser["pseudo_potential"]["paw_data"]["ae_core_charge_density"].get<std::vector<double>>());
-    auto const& paw_data = parser["pseudo_potential"]["paw_data"];
+            parser.at("pseudo_potential").at("paw_data").at("ae_core_charge_density").get<std::vector<double>>());
+    auto const& paw_data = parser.at("pseudo_potential").at("paw_data");
     paw_ae_core_kinetic_density_.clear();
     if (paw_data.contains("ae_core_kinetic_density")) {
-        paw_ae_core_kinetic_density(paw_data["ae_core_kinetic_density"].get<std::vector<double>>());
+        paw_ae_core_kinetic_density(paw_data.at("ae_core_kinetic_density").get<std::vector<double>>());
     }
 
     /* read occupations */
-    paw_wf_occ(parser["pseudo_potential"]["paw_data"]["occupations"].get<std::vector<double>>());
+    paw_wf_occ(parser.at("pseudo_potential").at("paw_data").at("occupations").get<std::vector<double>>());
 
     /* setups for reading AE and PS basis wave functions */
     int num_wfc = num_beta_radial_functions();
@@ -701,7 +706,11 @@ Atom_type::read_pseudo_paw(nlohmann::json const& parser)
     /* read ae and ps wave functions */
     for (int i = 0; i < num_wfc; i++) {
         /* read ae wave func */
-        auto wfc = parser["pseudo_potential"]["paw_data"]["ae_wfc"][i]["radial_function"].get<std::vector<double>>();
+        auto wfc = parser.at("pseudo_potential")
+                           .at("paw_data")
+                           .at("ae_wfc")[i]
+                           .at("radial_function")
+                           .get<std::vector<double>>();
 
         if (static_cast<int>(wfc.size()) > num_mt_points()) {
             std::stringstream s;
@@ -715,7 +724,11 @@ Atom_type::read_pseudo_paw(nlohmann::json const& parser)
 
         add_ae_paw_wf({wfc.begin(), wfc.begin() + last});
 
-        wfc = parser["pseudo_potential"]["paw_data"]["ps_wfc"][i]["radial_function"].get<std::vector<double>>();
+        wfc = parser.at("pseudo_potential")
+                      .at("paw_data")
+                      .at("ps_wfc")[i]
+                      .at("radial_function")
+                      .get<std::vector<double>>();
 
         if (static_cast<int>(wfc.size()) > num_mt_points()) {
             std::stringstream s;
@@ -737,24 +750,24 @@ Atom_type::read_input(nlohmann::json const& parser)
     if (!parameters_.full_potential()) {
         read_pseudo_uspp(parser);
 
-        if (parser["pseudo_potential"].count("paw_data")) {
+        if (parser.at("pseudo_potential").count("paw_data")) {
             read_pseudo_paw(parser);
         }
     }
 
     if (parameters_.full_potential()) {
-        name_     = parser["name"].get<std::string>();
-        symbol_   = parser["symbol"].get<std::string>();
-        mass_     = parser["mass"].get<double>();
-        zn_       = parser["number"].get<int>();
-        double r0 = parser["rmin"].get<double>();
-        double R  = parser["rmt"].get<double>();
+        name_     = parser.at("name").get<std::string>();
+        symbol_   = parser.at("symbol").get<std::string>();
+        mass_     = parser.at("mass").get<double>();
+        zn_       = parser.at("number").get<int>();
+        double r0 = parser.at("rmin").get<double>();
+        double R  = parser.at("rmt").get<double>();
         try { /* overwrite the muffin-tin radius with the value from the inpupt */
             R = parameters_.cfg().unit_cell().atom_type_rmt(label_);
         } catch (...) {
         }
 
-        int nmtp        = parser["nrmt"].get<int>();
+        int nmtp        = parser.at("nrmt").get<int>();
         this->lmax_apw_ = parser.value("lmax_apw", this->lmax_apw_);
 
         auto rg = get_radial_grid_t(parameters_.cfg().settings().radial_grid());
@@ -768,10 +781,10 @@ Atom_type::read_input(nlohmann::json const& parser)
         read_input_lo(parser);
 
         /* create free atom radial grid */
-        auto fa_r              = parser["free_atom"]["radial_grid"].get<std::vector<double>>();
+        auto fa_r              = parser.at("free_atom").at("radial_grid").get<std::vector<double>>();
         free_atom_radial_grid_ = Radial_grid_ext<double>(static_cast<int>(fa_r.size()), fa_r.data());
         /* read density */
-        free_atom_density_ = parser["free_atom"]["density"].get<std::vector<double>>();
+        free_atom_density_ = parser.at("free_atom").at("density").get<std::vector<double>>();
     }
 }
 
