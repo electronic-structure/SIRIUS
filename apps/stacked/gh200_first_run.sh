@@ -260,6 +260,9 @@ for k in ("test08", "test23", "test04", "test10", "test06", "relax_test04"):
                                                         y.get("reason", "")))
         bad += 1
         continue
+    if "repeated" in y:
+        print("%-14s REPEATED on the GPU: %s" % (k, y["repeated"]))
+        bad += 1
     # the end of a relaxation is only as exact as its target
     tol = 1e-4 if k.startswith("relax") else 1e-6
     d = [max([0] + [abs(p - q) for p, q in zip(flat([x.get(e, [])]), flat([y.get(e, [])]))])
