@@ -55,8 +55,8 @@ RUN spack -e /sirius-env config add packages:all:providers:mpi:[openmpi]
 RUN spack -e /sirius-env config add packages:openblas:require:[threads=openmp]
 # RUN spack -e /sirius-env config add packages:spfft:require:[+single_precision]
 RUN spack -e /sirius-env config add packages:umpire:require:[~device_alloc]
-# libxc 7.1.0 to 7.2.1 are faulty, 7.2.2 needs changes in SIRIUS (#1233)
-RUN spack -e /sirius-env config add packages:libxc:require:[libxc@7.0.0]
+# same version as in ci/sirius-uenv-recipe-*/environments.yaml
+RUN spack -e /sirius-env config add packages:libxc:require:[libxc@7.2.2]
 RUN spack -e /sirius-env concretize -f
 RUN spack -e /sirius-env install --only=dependencies
 # build.yml adds the recipe of its own checkout
@@ -67,6 +67,6 @@ RUN spack env create -d /sirius-env-clang
 RUN spack -e /sirius-env-clang add sirius@develop build_type=Release +tests %c,cxx=clang@21 ^openblas threads=none ^spglib
 RUN spack -e /sirius-env-clang config add packages:all:providers:mpi:[openmpi]
 RUN spack -e /sirius-env-clang config add packages:umpire:require:[~device_alloc]
-RUN spack -e /sirius-env-clang config add packages:libxc:require:[libxc@7.0.0]
+RUN spack -e /sirius-env-clang config add packages:libxc:require:[libxc@7.2.2]
 RUN spack -e /sirius-env-clang concretize -f
 RUN spack -e /sirius-env-clang install --only=dependencies

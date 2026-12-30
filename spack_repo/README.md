@@ -33,6 +33,7 @@ Local changes that are not upstream:
 
 - `simple-dftd3@1.6:` and `dftd4@4.3:`: API for the smooth cutoff and work partition (#1180)
 - `libxc@7.0.0:` for `@7.12.0:`: meta-GGA needs to disable the Fermi-hole clipping (#1176)
+- `conflicts("^libxc@7.1:7.2.1")`: NaN or wrong results for spin-polarized functionals (#1233)
 - `libvdwxc@0.5:` (#1081)
 - `rocprofiler-sdk` for `+nvtx+rocm`: ROCTX traces (#940, #1142)
 - `conflicts("+elpa ~scalapack")` (#1094)
