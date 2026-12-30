@@ -105,6 +105,10 @@ say() { echo "$*" | clean | tee -a "$log"; }
 title() { say ""; say "=================== $* ==================="; }
 failures=""
 start=0
+# nvidia-smi which runs next to the stream must not stay behind
+smi=""
+trap '[ -z "$smi" ] || kill $smi 2> /dev/null' EXIT
+trap 'exit 130' INT TERM
 left() { echo $((gpu_minutes * 60 - (SECONDS - start))); }
 # run NAME SECONDS COMMAND...: output goes to the log, the program is stopped after this time
 run() {
@@ -264,6 +268,7 @@ PY
                 --output="$work/copies_$n.out.jsonl" --backend=cuda --threads=$threads --quiet "${options[@]}"
             kill $smi 2> /dev/null
             wait $smi 2> /dev/null
+            smi=""
             python3 - "$work/smi" "$work/copies_$n.out.jsonl" << 'PY' 2>&1 | clean | tee -a "$log"
 import json, os, sys
 
