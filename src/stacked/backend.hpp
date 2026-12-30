@@ -171,6 +171,14 @@ struct Backend_stats
     int64_t num_waits{0};
     size_t bytes_allocated{0};
     size_t bytes_peak{0};
+    /* copies of arrays between host and device: number and size */
+    int64_t num_copies{0};
+    size_t bytes_to_device{0};
+    size_t bytes_to_host{0};
+    /* seconds which the host has spent in all calls of the backend and the part of it in which it only waited for the
+     * device; what is left is the preparation of launches */
+    double seconds{0};
+    double seconds_waiting{0};
 };
 
 class Backend

@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <string>
 #include "stacked/crystal.hpp"
 
@@ -74,6 +75,10 @@ struct Stream_stats
     double device_busy{0};
     double wall{0};
     int max_active{0};
+    /* counters of the device; empty if each worker has its own backend */
+    Backend_stats device;
+    /* seconds of the device thread in its stages, by the name of the stage */
+    std::map<std::string, double> stage_seconds;
 };
 
 /// Compute all crystals which next__() returns.

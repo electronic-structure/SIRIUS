@@ -39,7 +39,8 @@ struct Problem_size
  *  spinors are stored as all up- components followed by all dn- components. */
 struct Crystal_bands::Impl
 {
-    Backend& backend;
+    /* null if there is nothing on the device */
+    Backend* backend{nullptr};
     Simulation_context& ctx;
     K_point_set& kset;
 
@@ -59,12 +60,9 @@ struct Crystal_bands::Impl
         int row;
         int col;
         int n;
-        /* null if zero */
-        complex_t const* d;
-        complex_t const* q;
-        /* host copy */
-        complex_t const* d_host;
-        complex_t const* q_host;
+        /* position in the array of coupling matrices or -1 if the matrix is zero */
+        long d_offset;
+        long q_offset;
     };
 
     struct K_data
@@ -77,6 +75,11 @@ struct Crystal_bands::Impl
         size_t becp_offset{0};
         /* host: [ngk, num_beta + num_hub] */
         std::vector<complex_t> projectors;
+        /* copy on the device, if there was enough memory for it; false: it belongs to the previous geometry */
+        Device_array<complex_t> projectors_device;
+        bool projectors_uploaded{false};
+        /* host: starting functions of the band solver or empty */
+        std::vector<complex_t> start;
         /* <p|psi> of the present wave-functions is known for each spin step */
         std::array<bool, 2> becp_valid{{false, false}};
         /* wave-functions were computed by the solver for the present geometry, therefore they are S-orthonormal */
@@ -111,6 +114,22 @@ struct Crystal_bands::Impl
     bool has_potential{false};
     bool has_wave_functions{false};
 
+    /* host copies of device arrays on their way in one of the directions */
+    std::vector<int> box_index_host;
+    std::vector<double> ekin_host;
+    std::vector<double> potential_host;
+    std::vector<double> h_diag_host;
+    std::vector<double> o_diag_host;
+    std::vector<complex_t> psi_host;
+    std::vector<complex_t> becp_host;
+    std::vector<double> rho_host;
+    /* what upload() has to do */
+    bool new_geometry{false};
+    bool new_potential{false};
+    bool new_wave_functions{false};
+    /* wave-functions are in psi_host */
+    bool fetched{false};
+
     /// Must be called when wave-functions, atoms or lattice have changed.
     void
     invalidate_projections()
@@ -122,7 +141,7 @@ struct Crystal_bands::Impl
         }
     }
 
-    Impl(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__);
+    Impl(Simulation_context& ctx__, K_point_set& kset__);
 
     int
     num_projectors() const
@@ -162,15 +181,13 @@ struct Crystal_bands::Impl
     complex_t*
     psi_ptr(int ik__, int ispn__) const
     {
-        auto s = problem_size(ik__);
-        return psi.data() + k[ik__].psi_offset + static_cast<size_t>(s.m) * s.nb * ispn__;
+        return psi.data() + psi_offset(ik__, ispn__);
     }
 
     complex_t*
     becp_ptr(int ik__, int ispn__) const
     {
-        auto s = problem_size(ik__);
-        return becp.data() + k[ik__].becp_offset + static_cast<size_t>(s.np) * s.nb * ispn__;
+        return becp.data() + becp_offset(ik__, ispn__);
     }
 
     double const*
@@ -184,11 +201,43 @@ struct Crystal_bands::Impl
     local_job(int ik__, int ispn__) const;
 
     void
-    update_geometry();
+    allocate(Backend& backend__);
 
     void
-    set_potential(Hamiltonian0<double> const& H0__);
+    release_device();
+
+    void
+    upload();
+
+    void
+    prepare_geometry();
+
+    void
+    prepare_potential(Hamiltonian0<double> const& H0__);
+
+    /// Position of wave-functions of one band problem in the common array.
+    size_t
+    psi_offset(int ik__, int ispn__) const
+    {
+        auto s = problem_size(ik__);
+        return k[ik__].psi_offset + static_cast<size_t>(s.m) * s.nb * ispn__;
+    }
+
+    size_t
+    becp_offset(int ik__, int ispn__) const
+    {
+        auto s = problem_size(ik__);
+        return k[ik__].becp_offset + static_cast<size_t>(s.np) * s.nb * ispn__;
+    }
 };
+
+/// Prepare atomic orbitals and random functions; the result is the same as in the normal code.
+std::vector<complex_t>
+starting_functions(Crystal_bands::Impl const& crystal__, int ik__);
+
+/// Compute the density and the density matrix from the data in rho_host and becp_host.
+void
+finish_valence(Crystal_bands& crystal__, Density& density__);
 
 /// Append jobs which compute C = D B or C = Q B, where B [np, n] are projections; for a zero matrix C is set to zero.
 /** Jobs of the second list must be executed after the first one. */

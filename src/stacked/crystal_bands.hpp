@@ -30,7 +30,11 @@ class Hamiltonian0;
 namespace sirius::stacked {
 
 /// All k-points of one crystal: wave-functions, projectors, potential. Wave-functions stay on the device.
-/** The simulation context is a plain serial CPU context; the device is only touched through the backend. */
+/** The simulation context is a plain serial CPU context; the device is only touched through the backend.
+ *
+ *  Work of the host and transfers are separated: functions prepare_...(), unpack_...() and finish_...() use only the
+ *  host and can run in any thread; the short functions to_device(), upload(), fetch_wave_functions() belong to the thread
+ *  of the device. set_potential(), update_geometry() and wave_functions_to_...() do both parts one after another. */
 class Crystal_bands
 {
   public:
@@ -40,6 +44,8 @@ class Crystal_bands
     std::unique_ptr<Impl> impl_;
 
   public:
+    /// Only the host part; to_device() must follow.
+    Crystal_bands(Simulation_context& ctx__, K_point_set& kset__);
     Crystal_bands(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__);
     ~Crystal_bands();
     Crystal_bands(Crystal_bands&&) noexcept;
@@ -51,6 +57,40 @@ class Crystal_bands
     /// Bytes of device memory which a crystal will need, including the work space of the solver.
     static size_t
     device_bytes(Simulation_context const& ctx__, K_point_set const& kset__);
+
+    /// Allocate arrays on the device and upload what is prepared.
+    void
+    to_device(Backend& backend__);
+    /// Release all memory of the device; the rest is destroyed by the destructor.
+    void
+    release_device();
+    bool
+    on_device() const;
+    /// Upload what was prepared since the last call.
+    void
+    upload();
+
+    void
+    prepare_geometry();
+    void
+    prepare_potential(Hamiltonian0<double> const& H0__);
+    /// Compute the functions for initialize_subspace(), otherwise it is done there.
+    void
+    prepare_starting_functions();
+    /// Take wave-functions from the k-point set.
+    void
+    prepare_wave_functions();
+    /// Allocate host memory for fetch_wave_functions().
+    void
+    prepare_fetch();
+    void
+    fetch_wave_functions();
+    /// Write fetched wave-functions into the k-point set; does nothing if they were not fetched.
+    void
+    unpack_wave_functions();
+    /// Host part of generate_valence() for requests with split = true.
+    void
+    finish_valence(Density& density__);
 
     /// The atoms or the lattice have changed: refresh G+k vectors and projectors, keep the wave-functions.
     void
@@ -106,6 +146,8 @@ struct Density_request
     Crystal_bands* crystal{nullptr};
     /* the smooth density on the coarse grid and the density matrix are written here (not symmetrized) */
     Density* density{nullptr};
+    /* true: only bring the data to the host, Crystal_bands::finish_valence() does the rest later */
+    bool split{false};
     std::string error;
 };
 

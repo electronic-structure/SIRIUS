@@ -16,6 +16,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -149,6 +150,12 @@ find_radices(int n__)
     return result;
 }
 
+double
+seconds_since(std::chrono::steady_clock::time_point start__)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start__).count();
+}
+
 } // namespace
 
 class Backend_cuda : public Backend
@@ -251,6 +258,7 @@ class Backend_cuda : public Backend
       private:
         Backend_cuda& b_;
         std::lock_guard<std::mutex> lock_;
+        std::chrono::steady_clock::time_point const start_{std::chrono::steady_clock::now()};
 
       public:
         explicit Entry(Backend_cuda& b__)
@@ -267,6 +275,7 @@ class Backend_cuda : public Backend
                 b_.user_.deallocate(p);
             }
             b_.work_extra_.clear();
+            b_.stats_.seconds += seconds_since(start_);
         }
     };
 
@@ -276,9 +285,21 @@ class Backend_cuda : public Backend
     void
     wait()
     {
+        auto const start = std::chrono::steady_clock::now();
         CALL_CUDA(cudaStreamSynchronize, (stream_));
         segment_busy_.fill(false);
         stats_.num_waits++;
+        stats_.seconds_waiting += seconds_since(start);
+    }
+
+    /// Copy between the device and ordinary memory of the host; the driver may wait already in the first call.
+    void
+    copy_and_wait(void* dst__, void const* src__, size_t bytes__, cudaMemcpyKind kind__)
+    {
+        auto const start = std::chrono::steady_clock::now();
+        CALL_CUDA(cudaMemcpyAsync, (dst__, src__, bytes__, kind__, stream_));
+        stats_.seconds_waiting += seconds_since(start);
+        this->wait();
     }
 
     size_t
@@ -329,8 +350,10 @@ class Backend_cuda : public Backend
             segment_used_           = 0;
             if (segment_busy_[segment_]) {
                 if (cudaEventQuery(segment_event_[segment_]) != cudaSuccess) {
+                    auto const start = std::chrono::steady_clock::now();
                     CALL_CUDA(cudaEventSynchronize, (segment_event_[segment_]));
                     stats_.num_waits++;
+                    stats_.seconds_waiting += seconds_since(start);
                 }
                 segment_busy_[segment_] = false;
             }
@@ -1557,14 +1580,15 @@ class Backend_cuda : public Backend
         Entry entry(*this);
         check_pointer(dst__, bytes__, "destination of a copy");
         drop_spheres(dst__, bytes__);
+        stats_.num_copies++;
+        stats_.bytes_to_device += bytes__;
         if (bytes__ <= segment_size_ / 4) {
             /* small arrays do not stop the host */
             char* h = ring_allocate(bytes__);
             std::memcpy(h, src__, bytes__);
             CALL_CUDA(cudaMemcpyAsync, (dst__, h, bytes__, cudaMemcpyHostToDevice, stream_));
         } else {
-            CALL_CUDA(cudaMemcpyAsync, (dst__, src__, bytes__, cudaMemcpyHostToDevice, stream_));
-            this->wait();
+            copy_and_wait(dst__, src__, bytes__, cudaMemcpyHostToDevice);
         }
     }
 
@@ -1576,8 +1600,9 @@ class Backend_cuda : public Backend
         }
         Entry entry(*this);
         check_pointer(src__, bytes__, "source of a copy");
-        CALL_CUDA(cudaMemcpyAsync, (dst__, src__, bytes__, cudaMemcpyDeviceToHost, stream_));
-        this->wait();
+        stats_.num_copies++;
+        stats_.bytes_to_host += bytes__;
+        copy_and_wait(dst__, src__, bytes__, cudaMemcpyDeviceToHost);
     }
 
     void

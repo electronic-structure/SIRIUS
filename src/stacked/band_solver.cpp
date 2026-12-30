@@ -953,57 +953,46 @@ class Stacked_solver
         }
     }
 
-    /// Prepare atomic orbitals and random functions; the result is the same as in the normal code.
-    static std::vector<complex_t>
-    starting_functions(Group const& g__)
+    /// Reserve memory for projectors which stay on the device until the crystal leaves it.
+    /** The limit for admission of crystals counts projectors of all k-points, so normally all of them stay. If memory is
+     *  short, the rest is uploaded in each call; the result is the same. */
+    void
+    keep_projectors(std::deque<Group> const& groups__)
     {
-        auto& c     = *g__.c;
-        auto& ctx   = c.ctx;
-        auto& kp    = *c.k[g__.ik].kp;
-        int ngk     = c.k[g__.ik].ngk;
-        int num_ao  = c.num_starting_orbitals();
-        int num_phi = c.num_starting_functions() / c.num_sc;
-
-        wf::Wave_functions<double> phi(kp.gkvec_sptr(), wf::num_mag_dims(0), wf::num_bands(num_phi), memory_t::host);
-        phi.zero(memory_t::host, wf::spin_index(0), wf::band_range(0, num_phi));
-        if (num_ao) {
-            std::vector<int> atoms(ctx.unit_cell().num_atoms());
-            std::iota(atoms.begin(), atoms.end(), 0);
-            kp.generate_atomic_wave_functions(
-                    atoms, [&](int iat) { return &ctx.unit_cell().atom_type(iat).indexb_wfs(); },
-                    *ctx.ri().ps_atomic_wf_, phi);
+        /* work arrays of diagonalize(), also if now only the starting functions are made */
+        size_t work{0};
+        size_t largest{0};
+        for (auto const& g : groups__) {
+            Work_layout l(g.size, subspace_capacity(g.c->ctx, g.size), g.size.nb, true);
+            size_t bytes = l.total * g.c->num_spin_steps * sizeof(complex_t);
+            work += bytes;
+            largest = std::max(largest, bytes + g.c->k[g.ik].projectors.size() * sizeof(complex_t));
         }
-
-        std::vector<double> noise(4096);
-        Random random;
-        /* the normal code starts with the second number */
-        random();
-        for (auto& e : noise) {
-            e = 1e-5 * random();
+        /* the solver takes 85% of the available memory for them */
+        work += work / 5 + (size_t(16) << 20);
+        largest += largest / 5 + 1024;
+        if (b_.available() < largest) {
+            for (auto const& g : groups__) {
+                g.c->k[g.ik].projectors_device.reset();
+            }
+            return;
         }
-
-        std::vector<complex_t> result(static_cast<size_t>(g__.size.m) * num_phi * c.num_sc, complex_t(0, 0));
-        for (int i = 0; i < num_phi; i++) {
-            auto src = phi.at(memory_t::host, 0, wf::spin_index(0), wf::band_index(i));
-            if (i >= num_ao) {
-                const std::array<double, 3> x{1.0, 0.5, 0.25};
-                for (int j = 0; j < 3; j++) {
-                    int ig = i - num_ao + 1 + j;
-                    if (ig < ngk) {
-                        src[ig] = x[j];
-                    }
-                }
+        for (auto const& g : groups__) {
+            auto& kd     = g.c->k[g.ik];
+            size_t bytes = kd.projectors.size() * sizeof(complex_t);
+            if (!bytes || kd.projectors_device.size() == kd.projectors.size()) {
+                continue;
             }
-            for (int ig = kp.gkvec().skip_g0(); ig < ngk; ig++) {
-                src[ig] += noise[ig & 0xFFF];
+            if (b_.available() < work + bytes) {
+                break;
             }
-            /* pure up- and dn- spinors */
-            for (int s = 0; s < c.num_sc; s++) {
-                std::copy(src, src + ngk,
-                          result.data() + static_cast<size_t>(g__.size.m) * (i + num_phi * s) + ngk * s);
+            try {
+                kd.projectors_device   = Device_array<complex_t>(b_, kd.projectors.size());
+                kd.projectors_uploaded = false;
+            } catch (std::bad_alloc const&) {
+                break;
             }
         }
-        return result;
     }
 
     /// Give memory to a k-point and set its starting functions.
@@ -1012,13 +1001,22 @@ class Stacked_solver
     {
         auto& c        = *g__.c;
         auto& l        = g__.layout;
-        g__.projectors = g__.memory;
-        b_.copy_to_device(g__.projectors, c.k[g__.ik].projectors.data(),
-                          c.k[g__.ik].projectors.size() * sizeof(complex_t));
-        auto ptr = g__.memory + align(c.k[g__.ik].projectors.size());
+        auto& kd       = c.k[g__.ik];
+        auto ptr       = g__.memory;
+        if (kd.projectors_device.size()) {
+            g__.projectors = kd.projectors_device.data();
+        } else {
+            g__.projectors = ptr;
+            ptr += align(kd.projectors.size());
+        }
+        if (!kd.projectors_device.size() || !kd.projectors_uploaded) {
+            b_.copy_to_device(g__.projectors, kd.projectors.data(), kd.projectors.size() * sizeof(complex_t));
+            kd.projectors_uploaded = kd.projectors_device.size() > 0;
+        }
         std::vector<complex_t> start;
         if (init_) {
-            start = starting_functions(g__);
+            start = kd.start.empty() ? starting_functions(c, g__.ik) : std::move(kd.start);
+            kd.start.clear();
         }
         for (auto& p : problems__) {
             if (p.g != &g__) {
@@ -1100,12 +1098,17 @@ class Stacked_solver
                     g.layout = Work_layout(g.size, subspace_capacity(c.ctx, g.size), g.size.nb, true);
                 }
                 g.num_active   = c.num_spin_steps;
-                g.num_elements = align(c.k[ik].projectors.size()) + g.layout.total * c.num_spin_steps;
+                g.num_elements = g.layout.total * c.num_spin_steps;
                 groups.push_back(g);
             }
         }
+        this->keep_projectors(groups);
         size_t total{0};
         for (auto& g : groups) {
+            auto& kd = g.c->k[g.ik];
+            if (!kd.projectors_device.size()) {
+                g.num_elements += align(kd.projectors.size());
+            }
             total += g.num_elements;
             for (int ispn = 0; ispn < g.c->num_spin_steps; ispn++) {
                 Problem p;
@@ -1257,6 +1260,59 @@ class Stacked_solver
 };
 
 } // namespace
+
+std::vector<complex_t>
+starting_functions(Crystal_bands::Impl const& crystal__, int ik__)
+{
+    auto& c     = crystal__;
+    auto& ctx   = c.ctx;
+    auto size   = c.problem_size(ik__);
+    auto& kp    = *c.k[ik__].kp;
+    int ngk     = c.k[ik__].ngk;
+    int num_ao  = c.num_starting_orbitals();
+    int num_phi = c.num_starting_functions() / c.num_sc;
+
+    wf::Wave_functions<double> phi(kp.gkvec_sptr(), wf::num_mag_dims(0), wf::num_bands(num_phi), memory_t::host);
+    phi.zero(memory_t::host, wf::spin_index(0), wf::band_range(0, num_phi));
+    if (num_ao) {
+        std::vector<int> atoms(ctx.unit_cell().num_atoms());
+        std::iota(atoms.begin(), atoms.end(), 0);
+        kp.generate_atomic_wave_functions(
+                atoms, [&](int iat) { return &ctx.unit_cell().atom_type(iat).indexb_wfs(); },
+                *ctx.ri().ps_atomic_wf_, phi);
+    }
+
+    std::vector<double> noise(4096);
+    Random random;
+    /* the normal code starts with the second number */
+    random();
+    for (auto& e : noise) {
+        e = 1e-5 * random();
+    }
+
+    std::vector<complex_t> result(static_cast<size_t>(size.m) * num_phi * c.num_sc, complex_t(0, 0));
+    for (int i = 0; i < num_phi; i++) {
+        auto src = phi.at(memory_t::host, 0, wf::spin_index(0), wf::band_index(i));
+        if (i >= num_ao) {
+            const std::array<double, 3> x{1.0, 0.5, 0.25};
+            for (int j = 0; j < 3; j++) {
+                int ig = i - num_ao + 1 + j;
+                if (ig < ngk) {
+                    src[ig] = x[j];
+                }
+            }
+        }
+        for (int ig = kp.gkvec().skip_g0(); ig < ngk; ig++) {
+            src[ig] += noise[ig & 0xFFF];
+        }
+        /* pure up- and dn- spinors */
+        for (int s = 0; s < c.num_sc; s++) {
+            std::copy(src, src + ngk,
+                      result.data() + static_cast<size_t>(size.m) * (i + num_phi * s) + ngk * s);
+        }
+    }
+    return result;
+}
 
 size_t
 solver_work_bytes(Simulation_context const& ctx__, Problem_size size__)

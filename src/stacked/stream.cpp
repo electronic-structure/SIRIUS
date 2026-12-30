@@ -423,6 +423,8 @@ class Stream
         std::stringstream warnings;
         rte::warning_stream() = &warnings;
 
+        /* do not count the start of the backend */
+        backend_->reset_stats();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
@@ -478,7 +480,9 @@ class Stream
             warnings.str("");
             warnings.clear();
             timer.clear(1000);
-            stats_.device_busy += std::chrono::duration<double>(clock_t::now() - t0).count();
+            double seconds = std::chrono::duration<double>(clock_t::now() - t0).count();
+            stats_.device_busy += seconds;
+            stats_.stage_seconds[to_string(stage)] += seconds;
             stats_.num_calls++;
             stats_.num_stacked += crystals.size();
             if (stage == stage_t::bands) {
@@ -489,6 +493,7 @@ class Stream
             }
             put_back(list);
         }
+        stats_.device = backend_->stats();
         backend_.reset();
     }
 
@@ -527,7 +532,9 @@ class Stream
         size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
         host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;
 
-        stack_ = options_.stack != Stream_options::stack_t::no;
+        /* each worker would take most of the memory of a GPU for itself: only one worker can have its own */
+        stack_ = options_.stack != Stream_options::stack_t::no ||
+                 (options_.num_workers > 1 && options_.backend != "cpu");
         std::vector<std::thread> threads;
         std::atomic<bool> device_ready{false};
         if (stack_) {
@@ -535,7 +542,7 @@ class Stream
                 guarded([&]() {
                     /* a GPU context belongs to the thread which works with it */
                     backend_ = make_backend(options_.backend);
-                    if (backend_->name() == "cpu" && options_.stack == Stream_options::stack_t::automatic) {
+                    if (backend_->name() == "cpu" && options_.stack != Stream_options::stack_t::yes) {
                         /* cores are the same for host and device stages, a queue between them would only cost time */
                         stack_ = false;
                         backend_.reset();

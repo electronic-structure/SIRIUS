@@ -36,14 +36,16 @@ update_projections(Backend& backend__, Impl& c__)
     for (int ik = 0; ik < static_cast<int>(c__.k.size()); ik++) {
         auto& kd = c__.k[ik];
         std::vector<Gemm_job> jobs;
+        /* the solver has left the projectors on the device if there was enough memory */
+        bool const cached = kd.projectors_device.size() && kd.projectors_uploaded;
         Device_array<complex_t> p;
         for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
             if (!kd.becp_valid[ispn]) {
-                if (!p.size()) {
+                if (!cached && !p.size()) {
                     p = Device_array<complex_t>(backend__, kd.projectors.size());
                     p.upload(kd.projectors.data());
                 }
-                projection_jobs(c__, ik, p.data(), c__.num_bands, c__.psi_ptr(ik, ispn), c__.becp_ptr(ik, ispn),
+                projection_jobs(c__, ik, cached ? kd.projectors_device.data() : p.data(), c__.num_bands, c__.psi_ptr(ik, ispn), c__.becp_ptr(ik, ispn),
                                 c__.problem_size(ik).np, jobs);
                 kd.becp_valid[ispn] = true;
             }
@@ -73,7 +75,7 @@ add_density_matrix(Impl const& c__, std::vector<complex_t> const& becp__, Densit
         size_t np = c__.problem_size(ik).np;
         for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
             int n     = kp.num_occupied_bands(ispn);
-            auto becp = becp__.data() + (c__.becp_ptr(ik, ispn) - c__.becp.data());
+            auto becp = becp__.data() + c__.becp_offset(ik, ispn);
             if (!n) {
                 continue;
             }
@@ -158,6 +160,27 @@ set_smooth_density(Impl const& c__, std::vector<double> const& rho__, Density& d
 } // namespace
 
 void
+finish_valence(Crystal_bands& crystal__, Density& density__)
+{
+    auto& c = crystal__.impl();
+    if (c.rho_host.empty()) {
+        throw std::runtime_error("stacked engine: valence density was not computed");
+    }
+    density__.zero_valence();
+    set_smooth_density(c, c.rho_host, density__);
+    add_density_matrix(c, c.becp_host, density__);
+    if (c.num_hub) {
+        /* the occupation matrix is computed by the normal code from wave-functions on the host */
+        crystal__.unpack_wave_functions();
+        for (auto& kd : c.k) {
+            density__.occupation_matrix().add_k_point_contribution(*kd.kp);
+        }
+    }
+    /* do not use it twice; the memory is kept */
+    c.rho_host.clear();
+}
+
+void
 generate_valence(Backend& backend__, std::vector<Density_request>& requests__)
 {
     int n = static_cast<int>(requests__.size());
@@ -172,46 +195,32 @@ generate_valence(Backend& backend__, std::vector<Density_request>& requests__)
             backend__.add_density(jobs);
         }
         jobs.clear();
-        /* the host part is independent for each crystal */
-        std::vector<std::vector<double>> rho_h(n);
-        std::vector<std::vector<complex_t>> becp_h(n);
+        std::vector<int> todo;
         for (int i = first; i < last; i++) {
             if (!rho[i].size()) {
                 continue;
             }
             auto& c = requests__[i].crystal->impl();
-            rho_h[i].resize(rho[i].size());
-            rho[i].download(rho_h[i].data());
+            c.rho_host.resize(rho[i].size());
+            rho[i].download(c.rho_host.data());
             rho[i].reset();
-            becp_h[i].resize(c.becp.size());
-            c.becp.download(becp_h[i].data());
+            c.becp_host.resize(c.becp.size());
+            c.becp.download(c.becp_host.data());
+            if (c.num_hub) {
+                requests__[i].crystal->fetch_wave_functions();
+            }
+            if (!requests__[i].split) {
+                todo.push_back(i);
+            }
         }
+        /* the host part is independent for each crystal */
         #pragma omp parallel for schedule(dynamic, 1)
-        for (int i = first; i < last; i++) {
-            if (rho_h[i].empty()) {
-                continue;
-            }
+        for (size_t j = 0; j < todo.size(); j++) {
+            auto& req = requests__[todo[j]];
             try {
-                auto& c       = requests__[i].crystal->impl();
-                auto& density = *requests__[i].density;
-                density.zero_valence();
-                set_smooth_density(c, rho_h[i], density);
-                add_density_matrix(c, becp_h[i], density);
+                finish_valence(*req.crystal, *req.density);
             } catch (std::exception const& e) {
-                requests__[i].error = e.what();
-            }
-        }
-        for (int i = first; i < last; i++) {
-            /* the occupation matrix is computed by the normal code from wave-functions on the host */
-            if (requests__[i].error.empty() && requests__[i].crystal->impl().num_hub) {
-                try {
-                    requests__[i].crystal->wave_functions_to_host();
-                    for (auto& kd : requests__[i].crystal->impl().k) {
-                        requests__[i].density->occupation_matrix().add_k_point_contribution(*kd.kp);
-                    }
-                } catch (std::exception const& e) {
-                    requests__[i].error = e.what();
-                }
+                req.error = e.what();
             }
         }
         first = last;
