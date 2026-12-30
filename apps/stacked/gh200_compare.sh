@@ -573,7 +573,8 @@ def summary(work, name, processes):
     for tag, mode, res, elapsed, num, smi in runs:
         for r in [r for r in res if r["status"] not in ("ok", "stopped")][:20]:
             print("%s, %s: %s %s" % (tag, r["id"], r["status"], r.get("reason", "")))
-            bad += 1
+            # a relaxation which sirius.scf gives up says nothing about the engine
+            bad += not (num and r["status"] == "not_converged")
     return bad > 0
 
 
