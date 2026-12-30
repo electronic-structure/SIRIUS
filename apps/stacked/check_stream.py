@@ -190,6 +190,9 @@ def relax(args):
         pos = iter(r["positions"])
         for label in uc["atom_types"]:
             uc["atoms"][label] = [next(pos) + a[3:] for a in uc["atoms"][label]]
+        # The solver ignores residuals below this value, by default 1e-6. This leaves an error of the same size in the
+        # forces of a calculation from scratch (1.7e-6 for TiS2), the relaxation uses a smaller value at its last point.
+        d.setdefault("iterative_solver", {})["residual_tolerance"] = 1e-9
         json.dump(d, open(os.path.join(folder, "sirius.json"), "w"), indent=1)
         ok = compare(j["id"], run_scf(args, folder, "final_ref"), r, args.tol) and ok
         same = r["num_symmetry"] >= r["num_symmetry_start"]

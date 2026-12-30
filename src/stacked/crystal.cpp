@@ -351,6 +351,25 @@ Crystal::run_host()
     }
 }
 
+/// Reason why forces of a LAPW calculation can not be computed or nullptr.
+/** The present code for these forces needs the matching coefficients which only the exact solver sets up (it crashes with
+ *  the Davidson solver) and matrix products from ScaLAPACK. */
+static char const*
+no_lapw_forces(Simulation_context const& ctx__)
+{
+    if (!ctx__.full_potential()) {
+        return nullptr;
+    }
+    if (ctx__.cfg().iterative_solver().type() != "exact") {
+        return "LAPW forces are available only with the exact solver";
+    }
+#ifdef SIRIUS_SCALAPACK
+    return nullptr;
+#else
+    return "LAPW forces are available only if SIRIUS is compiled with ScaLAPACK";
+#endif
+}
+
 void
 Crystal::create_context()
 {
@@ -359,8 +378,8 @@ Crystal::create_context()
     in["control"]["processing_unit"]     = "cpu";
     in["control"]["mpi_grid_dims"]       = {1, 1};
     in["control"]["verbosity"]           = 0;
-    in["control"]["std_evp_solver_name"] = "auto";
-    in["control"]["gen_evp_solver_name"] = "auto";
+    in["control"]["std_evp_solver_name"] = "lapack";
+    in["control"]["gen_evp_solver_name"] = "lapack";
     in["control"]["save_rf"]             = false;
     in["control"]["fft_mode"]            = "serial";
     in["control"].erase("output");
@@ -430,6 +449,9 @@ Crystal::setup()
     if (job_.task != job_task_t::energy && ctx_->full_potential() && job_.task == job_task_t::relax_cell) {
         throw std::runtime_error("stress is not available for LAPW, the cell can not be relaxed");
     }
+    if (job_.task != job_task_t::energy && no_lapw_forces(*ctx_)) {
+        throw std::runtime_error(no_lapw_forces(*ctx_));
+    }
     if (job_.task != job_task_t::energy && ctx_->so_correction()) {
         throw std::runtime_error("forces and stress are not available with spin-orbit coupling");
     }
@@ -461,6 +483,16 @@ Crystal::setup()
     }
     begin_scf(ctx_->cfg().iterative_solver().energy_tolerance());
     next(stage_t::open, phase_t::occupancies);
+}
+
+/// Tolerance of the band solver for the first SCF step after a move of atoms.
+/** Later steps take it from the residual r of the density as r^2 / N. This residual is not known yet, but after a move it
+ *  is close to the sum of forces before the move. */
+double
+Crystal::restart_tolerance() const
+{
+    double f = relax_residual_ * ctx_->cfg().vcsqnm().forces_tol();
+    return std::min(ctx_->cfg().iterative_solver().energy_tolerance(), std::min(1e-4, std::max(1e-10, 0.3 * f * f)));
 }
 
 void
@@ -659,7 +691,7 @@ Crystal::end_of_scf()
     r3::matrix<double> stress;
 
     bool with_so     = ctx_->so_correction();
-    bool with_forces = !with_so;
+    bool with_forces = !with_so && !no_lapw_forces(*ctx_);
     bool with_stress = !with_so && !ctx_->full_potential();
     if (job_.task == job_task_t::energy) {
         /* the same switches as in sirius.scf, but on by default */
@@ -717,6 +749,8 @@ Crystal::end_of_scf()
         }
         if (with_so) {
             result_["note"] = "forces and stress are not available with spin-orbit coupling";
+        } else if (no_lapw_forces(*ctx_)) {
+            result_["note"] = no_lapw_forces(*ctx_);
         }
         next(bands_ ? stage_t::close : stage_t::host, phase_t::finish);
     };
@@ -955,7 +989,7 @@ Crystal::move(Geometry const& g__)
 
     dft_->potential().generate(density, ctx_->use_symmetry(), true);
     H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
-    begin_scf(std::min(1e-4, ctx_->cfg().iterative_solver().energy_tolerance()));
+    begin_scf(restart_tolerance());
     next(stage_t::move, phase_t::occupancies);
 }
 
@@ -1146,7 +1180,7 @@ Crystal::rebuild()
 
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
     H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
-    begin_scf(std::min(1e-4, ctx_->cfg().iterative_solver().energy_tolerance()));
+    begin_scf(restart_tolerance());
     next(stage_t::open, phase_t::occupancies);
 }
 
@@ -1282,10 +1316,10 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         if (itso.type() == "davidson") {
             r.empty_tolerance = std::max(c.solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
         }
-        if (c.job_.task != job_task_t::energy && !c.loose_) {
+        if (c.job_.task != job_task_t::energy) {
             /* Wave-functions from the previous point can have residuals below the default limit (1e-6) from the first
-             * step on; then they are never improved and forces have an error of this size. */
-            r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, c.density_tol_));
+             * step on; then they are never improved, the density looks converged and forces have an error of 1e-6. */
+            r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, 0.1 * c.scf_density_tol_));
         }
         r.num_steps = itso.num_steps();
         return r;

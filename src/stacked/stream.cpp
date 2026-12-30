@@ -380,8 +380,11 @@ class Stream
                     std::map<stage_t, std::vector<Item*>> ready;
                     int num_ready{0};
                     for (auto& e : items_) {
+                        if (e.in_work) {
+                            continue;
+                        }
                         auto s = e.crystal->stage();
-                        if (!e.in_work && on_device(s) && (s != stage_t::open || e.active)) {
+                        if (on_device(s) && (s != stage_t::open || e.active)) {
                             ready[s].push_back(&e);
                             num_ready++;
                         }

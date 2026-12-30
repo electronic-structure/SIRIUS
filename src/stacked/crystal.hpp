@@ -159,6 +159,8 @@ class Crystal
     setup();
     void
     initial_density();
+    double
+    restart_tolerance() const;
     void
     begin_scf(double solver_tol__);
     void

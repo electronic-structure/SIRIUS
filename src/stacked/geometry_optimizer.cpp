@@ -210,12 +210,12 @@ Geometry_optimizer::init_hessian(std::vector<int> const& zn__)
     h_ = std::vector<double>(n_ * n_, 0);
     /* keeps the matrix positive when there are no close neighbours and for the shift of all atoms */
     for (int i = 0; i < 3 * na_; i++) {
-        h_[i + n_ * i] = 5e-3;
+        h_[i + n_ * i] = 2.5e-3;
     }
     double omega = std::abs(ref_lattice_.det());
     for (int i = 3 * na_; i < n_; i++) {
-        /* about 10 GPa */
-        h_[i + n_ * i] = 3.4e-4 * omega;
+        /* about 5 GPa */
+        h_[i + n_ * i] = 1.7e-4 * omega;
     }
     /* all atoms with their neighbours in the original positions */
     auto g = geometry(x_);
@@ -478,7 +478,7 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
             num_rejected_++;
             trust_ = std::max(0.05, 0.4 * trust_);
         } else {
-            trust_ = std::min(1.0, 1.5 * trust_);
+            trust_ = std::min(2.0, 1.5 * trust_);
         }
     }
     if (accepted) {
