@@ -5755,7 +5755,8 @@ sirius_nlcg_params(void* const* gs_handler__, void* const* ks_handler__, double 
                     smearing_t = nlcglib::smearing_type::GAUSSIAN_SPLINE;
                 } else if (smear.compare("GAUSS") == 0 || smear.compare("gaussian") == 0) {
                     smearing_t = nlcglib::smearing_type::GAUSS;
-                } else if (smear.compare("MP") == 0 || smear.compare("methfesel_paxton") == 0) {
+                } else if (smear.compare("MP") == 0 || smear.compare("methfessel_paxton") == 0 ||
+                           smear.compare("methfesel_paxton") == 0) { // misspelled label kept for compatibility
                     smearing_t = nlcglib::smearing_type::METHFESSEL_PAXTON;
                 } else if (smear.compare("COLD") == 0 || smear.compare("cold") == 0) {
                     smearing_t = nlcglib::smearing_type::COLD;

@@ -23,7 +23,13 @@ jobs:
         run: |
           install -d -m 755 "${RUNNER_TEMP}/sirius-stage"
           spack -e /sirius-env config add "config:build_stage:${RUNNER_TEMP}/sirius-stage"
-          spack -e /sirius-env repo add ${GITHUB_WORKSPACE}/spack_repo/sirius_repo
+          # only the recipe of SIRIUS, as in ci/github-ci/Dockerfile: the other local recipes are for the uenv builds,
+          # with them the dependencies in the image would not be used
+          recipes="${RUNNER_TEMP}/spack_repo/sirius_repo"
+          mkdir -p "${recipes}/packages"
+          cp ${GITHUB_WORKSPACE}/spack_repo/sirius_repo/repo.yaml "${recipes}/"
+          cp -r ${GITHUB_WORKSPACE}/spack_repo/sirius_repo/packages/sirius "${recipes}/packages/"
+          spack -e /sirius-env repo add "${recipes}"
           spack -e /sirius-env mirror add --unsigned --autopush local-buildcache file://${GITHUB_WORKSPACE}/.spack-buildcache
           spack -e /sirius-env develop -p ${GITHUB_WORKSPACE} sirius@develop
           spack -e /sirius-env concretize -f

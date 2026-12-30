@@ -43,7 +43,7 @@
 
     "unit_cell": {
         "atom_files": {
-            "Ni": "ni_pbe_v1.4.uspp.F.UPF.json"
+            "Ni": "../pseudos/ni_pbe_v1.4.uspp.F.UPF.json"
         },
         "atom_types": ["Ni"],
         "atoms": {

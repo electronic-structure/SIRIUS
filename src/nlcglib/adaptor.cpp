@@ -139,15 +139,11 @@ Energy::compute()
         apply_hamiltonian(H0, kp, *hphis_[it.li], kp.spinor_wave_functions(), null_ptr_wfc);
         // compute band energies = diag(<psi|H|psi>)
         for (int ispn = 0; ispn < num_spins; ++ispn) {
+            auto e =
+                    wf::inner_diag<prec_t, std::complex<double>>(proc_mem_t, kp.spinor_wave_functions(), *hphis_[it.li],
+                                                                 wf::spin_range(ispn), wf::num_bands(num_bands));
             for (int jj = 0; jj < num_bands; ++jj) {
-                la::dmatrix<std::complex<double>> dmat(1, 1, memory_t::host);
-                dmat.allocate(memory_t::device);
-                wf::band_range bandr{jj, jj + 1};
-                wf::inner(ctx.spla_context(), proc_mem_t, wf::spin_range(ispn),
-                          /* bra */ kp.spinor_wave_functions(), bandr,
-                          /* ket */ *hphis_[it.li], bandr,
-                          /*result*/ dmat, 0, 0);
-                kp.band_energy(jj, ispn, dmat(0, 0).real());
+                kp.band_energy(jj, ispn, e[jj].real());
             }
         }
     }
