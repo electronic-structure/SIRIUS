@@ -23,12 +23,12 @@ RUN apt -y install libomp-19-dev
 #    tar zxvf cmake.tar.gz --strip-components=1 -C /usr
 
 # get latest version of spack
-RUN git clone -b releases/v1.0 https://github.com/spack/spack.git
+RUN git clone -b releases/v1.2 https://github.com/spack/spack.git
 
 RUN git clone https://github.com/spack/spack-packages.git
-RUN git -C spack-packages checkout 9b5cdf0c383c9d67ab7c5f271509566e3d2ac758
+# 27 December 2026, same commit as in ci/sirius-uenv-recipe-*/config.yaml
+RUN git -C spack-packages checkout 3f6d9c00753d7c2502b03a1add21b02a97a00061
 RUN spack repo set --destination /spack-packages --scope system builtin
-COPY ./spack_repo/sirius_repo/packages/libvdwxc/package.py /spack-packages/repos/spack_repo/builtin/packages/libvdwxc
 
 # set the location of packages built by spack
 RUN spack config --scope system add config:install_tree:root:/opt/local
@@ -51,6 +51,8 @@ RUN spack -e /sirius-env config add packages:all:providers:mpi:[openmpi]
 RUN spack -e /sirius-env config add packages:openblas:require:[threads=openmp]
 # RUN spack -e /sirius-env config add packages:spfft:require:[+single_precision]
 RUN spack -e /sirius-env config add packages:umpire:require:[~device_alloc]
+# libxc 7.1.0 to 7.2.1 are faulty, 7.2.2 needs changes in SIRIUS (#1233)
+RUN spack -e /sirius-env config add packages:libxc:require:[libxc@7.0.0]
 RUN spack -e /sirius-env concretize -f
 RUN spack -e /sirius-env install --only=dependencies
 
@@ -59,5 +61,6 @@ RUN spack env create -d /sirius-env-clang
 RUN spack -e /sirius-env-clang add sirius@develop build_type=Release +tests %c,cxx=clang@19 ^openblas threads=none ^spglib
 RUN spack -e /sirius-env-clang config add packages:all:providers:mpi:[openmpi]
 RUN spack -e /sirius-env-clang config add packages:umpire:require:[~device_alloc]
+RUN spack -e /sirius-env-clang config add packages:libxc:require:[libxc@7.0.0]
 RUN spack -e /sirius-env-clang concretize -f
 RUN spack -e /sirius-env-clang install --only=dependencies
