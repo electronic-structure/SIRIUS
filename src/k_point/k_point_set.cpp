@@ -24,42 +24,30 @@ void
 K_point_set::sync_band()
 {
     PROFILE("sirius::K_point_set::sync_band");
+    if (comm().size() == 1) {
+        return;
+    }
 
     mdarray<double, 3> data({ctx_.num_bands(), ctx_.num_spinors(), num_kpoints()}, get_memory_pool(memory_t::host),
                             mdarray_label("K_point_set::sync_band.data"));
     data.zero();
 
+    auto band_data = [&](int ik) {
+        auto kp = get<T>(ik);
+        return (what == sync_band_t::energy ? kp->band_energies_ : kp->band_occupancies_).at(memory_t::host);
+    };
     int nb = ctx_.num_bands() * ctx_.num_spinors();
-    #pragma omp parallel
-    for (auto it : spl_num_kpoints_) {
-        auto kp = this->get<T>(it.i);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&kp->band_energies_(0, 0), &kp->band_energies_(0, 0) + nb, &data(0, 0, it.i));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&kp->band_occupancies_(0, 0), &kp->band_occupancies_(0, 0) + nb, &data(0, 0, it.i));
-                break;
-            }
-        }
+    #pragma omp parallel for
+    for (int i = 0; i < spl_num_kpoints_.local_size(); i++) {
+        auto ik = spl_num_kpoints(kp_index_t::local(i));
+        std::copy_n(band_data(ik), nb, &data(0, 0, ik));
     }
 
     comm().allreduce(data.at(memory_t::host), static_cast<int>(data.size()));
 
     #pragma omp parallel for
     for (int ik = 0; ik < num_kpoints(); ik++) {
-        auto kp = this->get<T>(ik);
-        switch (what) {
-            case sync_band_t::energy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_energies_(0, 0));
-                break;
-            }
-            case sync_band_t::occupancy: {
-                std::copy(&data(0, 0, ik), &data(0, 0, ik) + nb, &kp->band_occupancies_(0, 0));
-                break;
-            }
-        }
+        std::copy_n(&data(0, 0, ik), nb, band_data(ik));
     }
 }
 
