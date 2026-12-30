@@ -283,8 +283,9 @@ wait_all() {
     done
     children=()
 }
-# GB for each of the four processes: they do not know of each other
-host_memory="$(awk '/MemTotal/ {print int($2 / 1048576 / 4 * 0.8) + 1}' /proc/meminfo)"
+# GB for each of the four processes, they do not know of each other: 80% of a quarter of the host memory. The total of a
+# node with GH200 contains the memory of the GPUs, which is a little less than one half of it.
+host_memory="$(awk '/MemTotal/ {print int($2 / 1048576 / 4 * 0.5 * 0.8) + 1}' /proc/meminfo)"
 if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$work/long.jsonl" "$crystals" 0 &&
     python3 "$work/node.py" split "$work/long.jsonl" 4; then
     say "$crystals crystals in the list, $((crystals / 4)) for each module, at most $seconds s for each run"
