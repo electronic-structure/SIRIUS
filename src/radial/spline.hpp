@@ -867,6 +867,40 @@ inner(Spline<T> const& f__, Spline<T> const& g__, int m__)
     return inner(f__, g__, m__, f__.num_points());
 }
 
+/// Weights w with \f$ \sum_i w_i f(x_i) \f$ = inner(f, g, m, np) for the spline of any function f on the grid of g.
+/** With them many functions f are integrated with the same g without building their splines. */
+inline std::vector<double>
+inner_weights(Spline<double> const& g__, int m__, int num_points__)
+{
+    if (m__ < 0 || m__ > 2) {
+        RTE_THROW("wrong r^m prefactor");
+    }
+    /* derivatives of the integral with respect to the coefficients of f */
+    mdarray<double, 2> moments({g__.num_points(), 4});
+    moments.zero();
+    for (int i = 0; i < num_points__ - 1; i++) {
+        double x0 = g__.x(i);
+        double h  = g__.dx(i);
+        /* integrals of t^p from 0 to h */
+        double t[9];
+        double hp = h;
+        for (int p = 0; p < 9; p++) {
+            t[p] = hp / (p + 1);
+            hp *= h;
+        }
+        /* integrals of t^p (x0 + t)^m */
+        double tm[7];
+        for (int p = 0; p < 7; p++) {
+            tm[p] = (m__ == 0) ? t[p] : (m__ == 1) ? x0 * t[p] + t[p + 1] : x0 * (x0 * t[p] + 2 * t[p + 1]) + t[p + 2];
+        }
+        auto g = g__.coeffs(i);
+        for (int k = 0; k < 4; k++) {
+            moments(i, k) = g[0] * tm[k] + g[1] * tm[k + 1] + g[2] * tm[k + 2] + g[3] * tm[k + 3];
+        }
+    }
+    return g__.interpolation_adjoint(moments);
+}
+
 }; // namespace sirius
 
 #endif // __SPLINE_H__

@@ -45,7 +45,9 @@ Augmentation_operator::generate_pw_coeffs()
      *   then copy the chunks of Q(G) to GPU when computing D-operator and augment charge density.
      */
     switch (atom_type_.parameters().processing_unit()) {
-        case device_t::CPU:
+        case device_t::CPU: {
+            break;
+        }
         case device_t::GPU: {
             /* Gaunt coefficients of three real spherical harmonics */
             auto& gaunt_coefs = gaunt_coefficients_rrr(lmax_beta);
@@ -104,11 +106,15 @@ Augmentation_operator::generate_pw_coeffs()
     q_mtrx_.zero();
 
     if (gvec_.comm().rank() == 0) {
+        std::vector<std::complex<double>> q0;
+        if (sum_) {
+            q0 = sum_->values(0);
+        }
         for (int xi2 = 0; xi2 < nbf; xi2++) {
             for (int xi1 = 0; xi1 <= xi2; xi1++) {
                 /* packed orbital index */
                 int idx12         = packed_index(xi1, xi2);
-                q_mtrx_(xi1, xi2) = q_mtrx_(xi2, xi1) = gvec_.omega() * q_pw_(idx12, 0);
+                q_mtrx_(xi1, xi2) = q_mtrx_(xi2, xi1) = gvec_.omega() * (sum_ ? q0[idx12].real() : q_pw_(idx12, 0));
             }
         }
     }

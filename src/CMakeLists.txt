@@ -34,6 +34,7 @@ set(_SOURCES
   "density/density.cpp"
   "density/kinetic_density.cpp"
   "density/augmentation_operator.cpp"
+  "density/augmentation_sum.cpp"
   "density/occupation_matrix.cpp"
   "dft/dft_ground_state.cpp"
   "dft/energy.cpp"

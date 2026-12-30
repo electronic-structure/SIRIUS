@@ -727,9 +727,21 @@ Gvec_sym::Gvec_sym(Gvec const& gvec__)
             }
         }
     }
+    /* G -> ig mapping */
     for (int ig = 0; ig < this->count(); ig++) {
-        /* G -> ig mapping */
-        idx_gvec_[gvec_remapped(ig)] = ig;
+        auto G = gvec_remapped(ig);
+        for (int x : {0, 1, 2}) {
+            auto& e = idx_gvec_limits_[x];
+            e       = (ig == 0) ? std::array<int, 2>{G[x], G[x]}
+                                : std::array<int, 2>{std::min(e[0], G[x]), std::max(e[1], G[x])};
+        }
+    }
+    auto range = [&](int x) { return index_range(idx_gvec_limits_[x][0], idx_gvec_limits_[x][1] + 1); };
+    idx_gvec_  = mdarray<int, 3>({range(0), range(1), range(2)});
+    std::fill(idx_gvec_.at(memory_t::host), idx_gvec_.at(memory_t::host) + idx_gvec_.size(), -1);
+    for (int ig = 0; ig < this->count(); ig++) {
+        auto G                      = gvec_remapped(ig);
+        idx_gvec_(G[0], G[1], G[2]) = ig;
     }
     /* sanity check */
     for (int igloc = 0; igloc < this->count(); igloc++) {

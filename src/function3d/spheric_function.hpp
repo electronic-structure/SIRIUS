@@ -390,10 +390,20 @@ inner(Spheric_function<domain_t, T> const& f1, Spheric_function<domain_t, T> con
     if (domain_t == function_domain_t::spectral) {
         int lmmax = std::min(f1.angular_domain_size(), f2.angular_domain_size());
         for (int ir = 0; ir < s.num_points(); ir++) {
-            for (int lm = 0; lm < lmmax; lm++) {
-                s(ir) += sirius::conj(f1(lm, ir)) * f2(lm, ir);
+            T sum{0};
+            if constexpr (std::is_same_v<T, double>) {
+                double const* p1 = &f1(0, ir);
+                double const* p2 = &f2(0, ir);
+                #pragma omp simd reduction(+ : sum)
+                for (int lm = 0; lm < lmmax; lm++) {
+                    sum += p1[lm] * p2[lm];
+                }
+            } else {
+                for (int lm = 0; lm < lmmax; lm++) {
+                    sum += sirius::conj(f1(lm, ir)) * f2(lm, ir);
+                }
             }
-            s(ir) *= std::pow(f1.radial_grid().x(ir), 2);
+            s(ir) = sum * std::pow(f1.radial_grid().x(ir), 2);
         }
     } else {
         throw std::runtime_error("not implemented");
@@ -620,50 +630,49 @@ gradient(Spheric_function<function_domain_t::spectral, std::complex<double>> con
     return g;
 }
 
-/// Derivative of all radial components of a real function, as given by a cubic spline through the points.
+/// Second derivatives of cubic splines through the points of all radial components of a real function.
 /** The matrix of the spline equations depends on the grid only: it is factorised once and all components are solved
- *  together. Steps and pivoting are those of Spline::interpolate(). */
-inline auto
-radial_derivative(Spheric_function<function_domain_t::spectral, double> const& f__)
+ *  together. Steps and pivoting are those of Spline::interpolate().
+ *  \param [in]  grid__   Radial grid.
+ *  \param [in]  f__      Values f(component, point).
+ *  \param [out] slope__  Slopes of the straight lines between neighbouring points.
+ *  \param [out] m__      Second derivatives at the points. */
+inline void
+spline_second_derivatives(Radial_grid<double> const& grid__, mdarray<double, 2> const& f__, mdarray<double, 2>& slope__,
+                          mdarray<double, 2>& m__)
 {
-    auto& grid = f__.radial_grid();
-    int n      = grid.num_points();
-    int lmmax  = f__.angular_domain_size();
+    int n  = grid__.num_points();
+    int nc = static_cast<int>(f__.size(0));
 
-    /* second derivatives of the splines (right-hand side first) and the resulting first derivative */
-    mdarray<double, 2> m({lmmax, n});
-    Spheric_function<function_domain_t::spectral, double> df(lmmax, grid);
-
-    /* slopes of the segments are kept in df */
     for (int i = 0; i < n - 1; i++) {
-        double dxi = grid.dx(i);
+        double dxi = grid__.dx(i);
         #pragma omp simd
-        for (int lm = 0; lm < lmmax; lm++) {
-            df(lm, i) = (f__(lm, i + 1) - f__(lm, i)) / dxi;
+        for (int lm = 0; lm < nc; lm++) {
+            slope__(lm, i) = (f__(lm, i + 1) - f__(lm, i)) / dxi;
         }
     }
     for (int i = 0; i < n - 2; i++) {
         #pragma omp simd
-        for (int lm = 0; lm < lmmax; lm++) {
-            m(lm, i + 1) = (df(lm, i + 1) - df(lm, i)) * 6.0;
+        for (int lm = 0; lm < nc; lm++) {
+            m__(lm, i + 1) = (slope__(lm, i + 1) - slope__(lm, i)) * 6.0;
         }
     }
-    for (int lm = 0; lm < lmmax; lm++) {
-        m(lm, 0)     = m(lm, 1);
-        m(lm, n - 1) = m(lm, n - 2);
+    for (int lm = 0; lm < nc; lm++) {
+        m__(lm, 0)     = m__(lm, 1);
+        m__(lm, n - 1) = m__(lm, n - 2);
     }
 
     std::vector<double> dl(n), d(n), du(n);
-    Spline<double>::interpolation_matrix(grid, dl.data(), d.data(), du.data());
+    Spline<double>::interpolation_matrix(grid__, dl.data(), d.data(), du.data());
 
     for (int i = 0; i < n - 1; i++) {
-        double* b0 = &m(0, i);
-        double* b1 = &m(0, i + 1);
+        double* b0 = &m__(0, i);
+        double* b1 = &m__(0, i + 1);
         if (std::abs(d[i]) >= std::abs(dl[i])) {
             double mult = dl[i] / d[i];
             d[i + 1] -= mult * du[i];
             #pragma omp simd
-            for (int lm = 0; lm < lmmax; lm++) {
+            for (int lm = 0; lm < nc; lm++) {
                 b1[lm] -= mult * b0[lm];
             }
             if (i < n - 2) {
@@ -680,7 +689,7 @@ radial_derivative(Spheric_function<function_domain_t::spectral, double> const& f
             }
             du[i] = tmp;
             #pragma omp simd
-            for (int lm = 0; lm < lmmax; lm++) {
+            for (int lm = 0; lm < nc; lm++) {
                 double t = b0[lm];
                 b0[lm]   = b1[lm];
                 b1[lm]   = t - mult * b1[lm];
@@ -688,16 +697,31 @@ radial_derivative(Spheric_function<function_domain_t::spectral, double> const& f
         }
     }
     for (int i = n - 1; i >= 0; i--) {
-        double* b0       = &m(0, i);
-        double const* b1 = (i < n - 1) ? &m(0, i + 1) : b0;
-        double const* b2 = (i < n - 2) ? &m(0, i + 2) : b0;
+        double* b0       = &m__(0, i);
+        double const* b1 = (i < n - 1) ? &m__(0, i + 1) : b0;
+        double const* b2 = (i < n - 2) ? &m__(0, i + 2) : b0;
         double u         = (i < n - 1) ? du[i] : 0;
         double l         = (i < n - 2) ? dl[i] : 0;
         #pragma omp simd
-        for (int lm = 0; lm < lmmax; lm++) {
+        for (int lm = 0; lm < nc; lm++) {
             b0[lm] = (b0[lm] - u * b1[lm] - l * b2[lm]) / d[i];
         }
     }
+}
+
+/// Derivative of all radial components of a real function, as given by a cubic spline through the points.
+inline auto
+radial_derivative(Spheric_function<function_domain_t::spectral, double> const& f__)
+{
+    auto& grid = f__.radial_grid();
+    int n      = grid.num_points();
+    int lmmax  = f__.angular_domain_size();
+
+    mdarray<double, 2> m({lmmax, n});
+    Spheric_function<function_domain_t::spectral, double> df(lmmax, grid);
+
+    /* slopes of the segments are kept in df */
+    spline_second_derivatives(grid, f__, df, m);
 
     /* slope at the last point belongs to the last segment */
     double h = grid.dx(n - 2);
@@ -713,6 +737,73 @@ radial_derivative(Spheric_function<function_domain_t::spectral, double> const& f
         }
     }
     return df;
+}
+
+/// Hartree potential of a real charge density of a free atom.
+/** \f[
+ *    v_{\ell m}(r) = \frac{4\pi}{2\ell+1} \Big( r^{-\ell-1} \int_0^r \rho_{\ell m}(x) x^{\ell+2} dx +
+ *      r^{\ell} \int_r^{R} \rho_{\ell m}(x) x^{1-\ell} dx \Big)
+ *  \f]
+ *  The products are integrated as cubic splines.
+ *  \return Multipole moments of the density. */
+inline std::vector<double>
+hartree_potential_free_atom(std::vector<int> const& l_by_lm__,
+                            Spheric_function<function_domain_t::spectral, double> const& rho__,
+                            Spheric_function<function_domain_t::spectral, double>& v__)
+{
+    auto& grid = rho__.radial_grid();
+    int n      = grid.num_points();
+    int lmmax  = rho__.angular_domain_size();
+    int lmax   = l_by_lm__[lmmax - 1];
+
+    /* r^l */
+    mdarray<double, 2> rl({lmax + 1, n});
+    /* products with r^{l+2} and with r^{1-l} */
+    mdarray<double, 2> f({2 * lmmax, n});
+    for (int ir = 0; ir < n; ir++) {
+        double r  = grid.x(ir);
+        rl(0, ir) = 1;
+        for (int l = 1; l <= lmax; l++) {
+            rl(l, ir) = rl(l - 1, ir) * r;
+        }
+        for (int lm = 0; lm < lmmax; lm++) {
+            double p          = rl(l_by_lm__[lm], ir);
+            f(lm, ir)         = rho__(lm, ir) * p * r * r;
+            f(lm + lmmax, ir) = rho__(lm, ir) * r / p;
+        }
+    }
+    mdarray<double, 2> g({2 * lmmax, n});
+    mdarray<double, 2> m({2 * lmmax, n});
+    spline_second_derivatives(grid, f, g, m);
+
+    /* integrals of the splines from the first point */
+    for (int lm = 0; lm < 2 * lmmax; lm++) {
+        g(lm, 0) = 0;
+    }
+    for (int ir = 0; ir < n - 1; ir++) {
+        double h  = grid.dx(ir);
+        double h3 = h * h * h / 24.0;
+        #pragma omp simd
+        for (int lm = 0; lm < 2 * lmmax; lm++) {
+            g(lm, ir + 1) = g(lm, ir) + (f(lm, ir) + f(lm, ir + 1)) * h * 0.5 - (m(lm, ir) + m(lm, ir + 1)) * h3;
+        }
+    }
+
+    int lmmax_v = std::min(lmmax, v__.angular_domain_size());
+    for (int ir = 0; ir < n; ir++) {
+        double r = grid.x(ir);
+        for (int lm = 0; lm < lmmax_v; lm++) {
+            int l       = l_by_lm__[lm];
+            double p    = rl(l, ir);
+            v__(lm, ir) = (g(lm, ir) / (p * r) + (g(lm + lmmax, n - 1) - g(lm + lmmax, ir)) * p) * fourpi / (2 * l + 1);
+        }
+    }
+
+    std::vector<double> qmt(lmmax);
+    for (int lm = 0; lm < lmmax; lm++) {
+        qmt[lm] = g(lm, n - 1);
+    }
+    return qmt;
 }
 
 /// One term of the gradient in real spherical harmonics.
