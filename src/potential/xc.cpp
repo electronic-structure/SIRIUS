@@ -21,6 +21,37 @@
 
 namespace sirius {
 
+/// Sums of the output arrays of several functionals.
+class Weighted_sum
+{
+  private:
+    std::array<std::vector<double>, 6> f_;
+
+  public:
+    void
+    add(int i__, double w__, int n__, double const* x__)
+    {
+        f_[i__].resize(n__, 0);
+        double* y = f_[i__].data();
+        #pragma omp parallel for simd schedule(static)
+        for (int ir = 0; ir < n__; ir++) {
+            y[ir] += w__ * x__[ir];
+        }
+    }
+
+    void
+    get(int i__, int n__, double* x__) const
+    {
+        std::copy(f_[i__].begin(), f_[i__].begin() + n__, x__);
+    }
+};
+
+static bool
+is_vdw_correction(std::vector<XC_functional> const& xc_func__)
+{
+    return std::any_of(xc_func__.begin(), xc_func__.end(), [](auto const& f) { return f.is_vdw(); });
+}
+
 template <bool add_pseudo_core__>
 void
 Potential::xc_rg_nonmagnetic(Density const& density__, bool use_lapl__, const bool calculate_stress__)
@@ -103,9 +134,15 @@ Potential::xc_rg_nonmagnetic(Density const& density__, bool use_lapl__, const bo
     std::fill(stress_kernel.begin(), stress_kernel.end(), 0.0);
 #endif
 
+    /* The terms with derivatives of the density are linear in the output of functionals: add up all functionals and
+       compute them once. The results of vdW functionals are needed separately. */
+    bool const add_up = !calculate_stress__ && !is_vdw_correction(xc_func_);
+    Weighted_sum sum;
+
     vdw_energy_ = 0.0;
     /* loop over XC functionals */
     for (auto& ixc : xc_func_) {
+        double weight = ixc.weight();
         PROFILE_START("sirius::Potential::xc_rg_nonmagnetic|libxc");
         if (ixc.is_vdw()) {
 #if defined(SIRIUS_USE_VDWXC)
@@ -145,16 +182,31 @@ Potential::xc_rg_nonmagnetic(Density const& density__, bool use_lapl__, const bo
         } // num_points != 0
 
         PROFILE_STOP("sirius::Potential::xc_rg_nonmagnetic|libxc");
-        if (ixc.is_gga() || ixc.is_vdw()) { /* generic for gga and vdw */
-
-            if (!calculate_stress__) {
-                #pragma omp parallel for
-                for (int ir = 0; ir < num_points; ir++) {
-                    /* save for future reuse in XC stress calculation */
-                    vsigma_[0]->value(ir) += // ixc.weight() *
-                            vsigma.value(ir);
-                }
+        if ((ixc.is_gga() || ixc.is_vdw()) && !calculate_stress__) {
+            #pragma omp parallel for
+            for (int ir = 0; ir < num_points; ir++) {
+                /* save for future reuse in XC stress calculation */
+                vsigma_[0]->value(ir) += // ixc.weight() *
+                        vsigma.value(ir);
             }
+        }
+        if (add_up) {
+            sum.add(0, weight, num_points, exc.at(memory_t::host));
+            sum.add(1, weight, num_points, vxc.at(memory_t::host));
+            if (ixc.is_gga()) {
+                sum.add(2, weight, num_points, vsigma.data_rg());
+            }
+            if (&ixc != &xc_func_.back()) {
+                continue;
+            }
+            sum.get(0, num_points, exc.at(memory_t::host));
+            sum.get(1, num_points, vxc.at(memory_t::host));
+            if (is_gga) {
+                sum.get(2, num_points, vsigma.data_rg());
+            }
+            weight = 1;
+        }
+        if ((add_up && is_gga) || ixc.is_gga() || ixc.is_vdw()) { /* generic for gga and vdw */
 
             // When calculating the stress tensor, the only functional we need
             // to calculate is the vdw functional contribution. We can skip this
@@ -206,13 +258,13 @@ Potential::xc_rg_nonmagnetic(Density const& density__, bool use_lapl__, const bo
             if (!ixc.is_vdw()) {
                 #pragma omp parallel for
                 for (int ir = 0; ir < num_points; ir++) {
-                    xc_energy_density_->rg().value(ir) += ixc.weight() * exc(ir);
+                    xc_energy_density_->rg().value(ir) += weight * exc(ir);
                 }
             }
 
             #pragma omp parallel for
             for (int ir = 0; ir < num_points; ir++) {
-                xc_potential_->rg().value(ir) += ixc.weight() * vxc(ir);
+                xc_potential_->rg().value(ir) += weight * vxc(ir);
             }
         }
 
@@ -352,8 +404,13 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
     std::array<double, 9> stress_kernel;
 #endif
 
+    /* see xc_rg_nonmagnetic() */
+    bool const add_up = !calculate_stress__ && !is_vdw_correction(xc_func_);
+    Weighted_sum sum;
+
     /* loop over XC functionals */
     for (auto& ixc : xc_func_) {
+        double weight = ixc.weight();
         PROFILE_START("sirius::Potential::xc_rg_magnetic|libxc");
 
         if (ixc.is_vdw()) {
@@ -407,7 +464,26 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
                 vsigma_[1]->value(ir) += vsigma_ud.value(ir);
                 vsigma_[2]->value(ir) += vsigma_dd.value(ir);
             }
-
+        }
+        if (add_up) {
+            std::array<double*, 6> f{exc.at(memory_t::host), vxc_up.at(memory_t::host), vxc_dn.at(memory_t::host)};
+            if (is_gga) {
+                f[3] = vsigma_uu.data_rg();
+                f[4] = vsigma_ud.data_rg();
+                f[5] = vsigma_dd.data_rg();
+            }
+            for (int i = 0; i < (ixc.is_gga() ? 6 : 3); i++) {
+                sum.add(i, weight, num_points, f[i]);
+            }
+            if (&ixc != &xc_func_.back()) {
+                continue;
+            }
+            for (int i = 0; i < (is_gga ? 6 : 3); i++) {
+                sum.get(i, num_points, f[i]);
+            }
+            weight = 1;
+        }
+        if ((add_up && is_gga) || ixc.is_gga() || ixc.is_vdw()) {
             if (use_lapl__) {
                 auto lapl_rho_up = to_rg(laplacian(rho_up));
                 auto lapl_rho_dn = to_rg(laplacian(rho_dn));
@@ -471,16 +547,16 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
                 #pragma omp parallel for
                 for (int irloc = 0; irloc < num_points; irloc++) {
                     /* add XC energy density */
-                    xc_energy_density_->rg().value(irloc) += ixc.weight() * exc(irloc);
+                    xc_energy_density_->rg().value(irloc) += weight * exc(irloc);
                 }
             }
 
             #pragma omp parallel for
             for (int irloc = 0; irloc < num_points; irloc++) {
                 /* add XC potential */
-                xc_potential_->rg().value(irloc) += 0.5 * ixc.weight() * (vxc_up(irloc) + vxc_dn(irloc));
+                xc_potential_->rg().value(irloc) += 0.5 * weight * (vxc_up(irloc) + vxc_dn(irloc));
 
-                double bxc = 0.5 * ixc.weight() * (vxc_up(irloc) - vxc_dn(irloc));
+                double bxc = 0.5 * weight * (vxc_up(irloc) - vxc_dn(irloc));
 
                 /* get the sign between mag and B */
                 auto s = sign((rho_up.value(irloc) - rho_dn.value(irloc)) * bxc);
