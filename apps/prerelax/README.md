@@ -30,7 +30,7 @@ starting moments kept). The cell is strained but never rotated. Everything else 
 | `volume_change`, `max_displacement` (bohr), `energy_change` (Ha), `steps`, `space_group`, `volume_ratio`, `soft_modes`, `model` | for information |
 
 The original geometry is kept if an element is not covered, the cell is charged, atoms are too close before or after,
-forces do not settle, the volume changes by more than 15 %, the cell is strained by more than 10 %, an atom moves more
+forces do not settle, the volume changes by more than 10 %, the cell is strained by more than 10 %, an atom moves more
 than 0.6 A, the model energy drops by more than 0.25 eV per atom, or the number of symmetry operations (tolerance
 0.03 A) changes. The last one matters: from a structure that became too symmetric DFT can't come back. The limits are
 the attributes of `Options`.
