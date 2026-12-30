@@ -30,7 +30,7 @@ if(SIRIUS_STACKED_CUDA_STANDIN)
   set(_variant_eig_refuses "CUDA_STANDIN_SYEV_REFUSE=1")
   set(_variant_little_memory
       "SIRIUS_STACKED_FFT_CHUNK=1;SIRIUS_STACKED_GPU_MEMORY=160;SIRIUS_STACKED_GPU_WORK=30")
-  set(_variant_other_kernels "SIRIUS_STACKED_FFT=lines;SIRIUS_STACKED_GEMM_LARGE=0.01;SIRIUS_STACKED_GEMM_TILE=64x64x32")
+  set(_variant_other_kernels "SIRIUS_STACKED_FFT=lines;SIRIUS_STACKED_GEMM_LARGE=1;SIRIUS_STACKED_GEMM_TILE=64x64x32")
   foreach(_v default reverse shuffle other_kernels libraries eig_fails eig_refuses little_memory)
     add_test(NAME "test_stacked_backend_standin_${_v}" COMMAND "test_stacked_backend" "--backend=cuda")
     set_tests_properties("test_stacked_backend_standin_${_v}" PROPERTIES ENVIRONMENT "${_check};${_variant_${_v}}")

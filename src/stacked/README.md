@@ -93,7 +93,11 @@ The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHIT
 `sirius.stream`; SpFFT and SPLA must have been built with CUDA, but the engine does not use them on the device.
 
 `apps/stacked/gh200_first_run.sh` does all of this on a machine with a GPU: test, benchmark, comparison with the CPU and
-the stream with 64 and 256 crystals and 1, 18 and 72 host threads. It writes one log file (`--help`).
+the stream with a long list of crystals and 72, 36, 18 and 1 host threads. It writes one log file (`--help`).
+
+At the end `sirius.stream` prints a table for start, steady state and end of the run. The start lasts until two times
+as many crystals are finished as were in work at once, the end begins when there is nothing left to replace finished crystals.
+Only the steady state tells the speed for a long list. The table also says why the device had no work.
 
 `apps/stacked/gh200_compare.sh` compares the speed with `sirius.scf` on the same GPU, host cores and list of crystals: 1
 process, and 4, 8, 16 and 32 processes which share the GPU through NVIDIA MPS. For each of them it takes the fastest of

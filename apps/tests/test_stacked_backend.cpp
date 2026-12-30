@@ -1289,7 +1289,7 @@ test_stacking(Backend& b__)
     }
     report("3000 small products", diff, 1e-13);
     char const* method = std::getenv("SIRIUS_STACKED_GEMM");
-    if (b__.name() == "cuda" && !(method && std::string(method) == "cublas")) {
+    if (b__.name() == "cuda" && !(method && std::string(method).find("cublas") == 0)) {
         report("launches for them", s1.num_device_calls - s0.num_device_calls, 1);
         report("waits for them", s1.num_waits - s0.num_waits, 0);
     }
