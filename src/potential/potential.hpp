@@ -34,6 +34,7 @@ xc_mt(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vector<XC_funct
 
 /* Forward declartaion */
 class LAPW_radial_basis;
+class XC_point_symmetry;
 
 /// Generate effective potential from charge density and magnetization.
 class Potential : public Field4D
@@ -62,6 +63,10 @@ class Potential : public Field4D
 
     bool external_xc_registered_{false};
     double external_xc_energy_{0};
+    mutable std::shared_ptr<XC_point_symmetry const> xc_point_symmetry_;
+    std::shared_ptr<XC_point_symmetry const>
+    xc_point_symmetry() const;
+
     std::shared_ptr<lapw_xc_field_adjoint_t const> lapw_xc_;
     std::vector<mdarray<double, 3>> external_projector_d_mtrx_;
     std::vector<mdarray<double, 3>> external_uspp_d_mtrx_;

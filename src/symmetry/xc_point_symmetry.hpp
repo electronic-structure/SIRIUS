@@ -22,6 +22,17 @@ namespace sirius {
 class XC_point_symmetry
 {
     Simulation_context const& ctx_;
+    // Keep values, not the identity of the registered (potentially aliased) point set.
+    xc_point_set_t points_;
+    r3::matrix<double> lattice_;
+    struct operation_t
+    {
+        r3::matrix<int> R;
+        r3::matrix<double> Rc;
+        r3::vector<double> t;
+        r3::matrix<double> spin_rotation;
+    };
+    std::vector<operation_t> operations_;
     std::vector<int> counts_, offsets_;
     std::vector<std::vector<int>> forward_, inverse_;
     int nr_, ns_, total_;
@@ -87,6 +98,8 @@ class XC_point_symmetry
   public:
     XC_point_symmetry(Simulation_context const& ctx, xc_point_set_t const& q)
         : ctx_(ctx)
+        , points_(q)
+        , lattice_(ctx.unit_cell().lattice_vectors())
         , counts_(ctx.comm().size())
         , offsets_(ctx.comm().size())
         , nr_(q.coordinates.size())
@@ -141,6 +154,8 @@ class XC_point_symmetry
         auto Ainv       = r3::inverse(ctx.unit_cell().lattice_vectors());
         auto const& sym = ctx.unit_cell().symmetry();
         for (int g = 0; g < sym.size(); g++) {
+            auto const& op = sym[g].spg_op;
+            operations_.push_back({op.R, op.Rc, op.t, sym[g].spin_rotation});
             bool identity{true};
             for (int x = 0; x < 3; x++) {
                 identity &= std::abs(sym[g].spg_op.t[x] - std::round(sym[g].spg_op.t[x])) < 1e-12;
@@ -217,6 +232,44 @@ class XC_point_symmetry
             forward_.emplace_back(permutation.begin() + start, permutation.begin() + start + nr_);
             inverse_.emplace_back(transpose.begin() + start, transpose.begin() + start + nr_);
         }
+    }
+
+    /// Local cache check after collective validation of the point set against the cell.
+    bool
+    matches(xc_point_set_t const& q) const
+    {
+        auto const& sym = ctx_.unit_cell().symmetry();
+        if (ns_ != ctx_.num_mag_dims() + 1 || operations_.size() != static_cast<size_t>(sym.size())) {
+            return false;
+        }
+        auto equal = [](r3::matrix<double> const& a, r3::matrix<double> const& b) {
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 3; j++) {
+                    if (a(i, j) != b(i, j)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        if (!equal(lattice_, ctx_.unit_cell().lattice_vectors())) {
+            return false;
+        }
+        for (int g = 0; g < sym.size(); g++) {
+            auto const& saved = operations_[g];
+            auto const& op    = sym[g].spg_op;
+            if (!(saved.R == op.R) || !equal(saved.Rc, op.Rc) || !equal(saved.spin_rotation, sym[g].spin_rotation)) {
+                return false;
+            }
+            for (int x = 0; x < 3; x++) {
+                if (saved.t[x] != op.t[x]) {
+                    return false;
+                }
+            }
+        }
+        return points_.block_sizes == q.block_sizes && points_.block_centres == q.block_centres &&
+               points_.coordinates == q.coordinates && points_.energy_weights == q.energy_weights &&
+               points_.descriptor_weights == q.descriptor_weights;
     }
 
     xc_point_fields_t
