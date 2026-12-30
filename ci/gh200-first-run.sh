@@ -89,7 +89,8 @@ starts() {
     return 0
 }
 alone="env $(env | grep -oE '^(PMI|PMIX|PALS|SLURM|OMPI)_[A-Za-z0-9_]*' | sed 's/^/-u /' | tr '\n' ' ')"
-ways=("as a part of this task|" "alone|$alone")
+# programs which believe to be the same task share memory of MPI: this ends now and then with a bus error
+ways=("alone|$alone" "as a part of this task|")
 # srun would choose the GPUs again: this does not work if each program has to take the GPU of its module
 [ "${GH200_MODULES:-1}" = 1 ] && ways+=("with srun|srun --overlap -n1 -c$(nproc) --gpus-per-task=1 --cpu-bind=none")
 found=0

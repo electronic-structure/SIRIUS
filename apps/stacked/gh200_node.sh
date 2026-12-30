@@ -63,7 +63,8 @@ stream="${SIRIUS_STREAM:-$(command -v sirius.stream || ls -t "$root"/*/apps/stac
 IFS=, read -r -a gpus <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 [ ${#gpus[@]} -ge 4 ] || stop "four GPUs are needed, CUDA_VISIBLE_DEVICES is '$CUDA_VISIBLE_DEVICES'"
 for g in "${gpus[@]:0:4}"; do
-    nvidia-smi -i "$g" -L 2> /dev/null | grep -q GPU || stop "nvidia-smi does not see GPU $g"
+    # -i and -L together are refused
+    x="$(nvidia-smi -i "$g" --query-gpu=index,name --format=csv,noheader 2>&1)" || stop "nvidia-smi does not see GPU $g: $x"
 done
 work="${GH200_WORK:-$(mktemp -d /dev/shm/gh200_node.XXXXXX)}"
 keep_work=${GH200_WORK:+1}
