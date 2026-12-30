@@ -32,11 +32,11 @@ Environment variables:
   SIRIUS_STREAM   path of sirius.stream (default: the same search)
   LAUNCH          put before each program that uses MPI, only if MPI programs do not start alone. Many of them run at
                   the same time, for example LAUNCH=\"srun -n1 -c72 --overlap\"
-  PROCESSES       numbers of processes (default: \"1 4 8 16 32\")
-  CRYSTALS        length of the list (default: 192)
-  CORES           number of host cores (default: all, but not more than 72)
-  MINUTES         time for everything (default: 57)
-  WORK            folder for temporary files (default: a new one in /dev/shm, removed at the end)
+  GH200_PROCESSES       numbers of processes (default: \"1 4 8 16 32\")
+  GH200_CRYSTALS        length of the list (default: 192)
+  GH200_CORES           number of host cores (default: all, but not more than 72)
+  GH200_MINUTES         time for everything (default: 57)
+  GH200_WORK            folder for temporary files (default: a new one in /dev/shm, removed at the end)
 "
 check_only=0
 log=gh200_compare.log
@@ -50,10 +50,10 @@ for a in "$@"; do
 done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2>/dev/null && pwd)/$(basename "$log")"
-processes="${PROCESSES:-1 4 8 16 32}"
-crystals="${CRYSTALS:-192}"
-minutes="${MINUTES:-57}"
-trial_seconds="${TRIAL_SECONDS:-40}"
+processes="${GH200_PROCESSES:-1 4 8 16 32}"
+crystals="${GH200_CRYSTALS:-192}"
+minutes="${GH200_MINUTES:-57}"
+trial_seconds="${GH200_TRIAL_SECONDS:-40}"
 # only one GPU is used, also if the node has more
 gpu="${CUDA_VISIBLE_DEVICES%%,*}"
 gpu="${gpu:-0}"
@@ -74,8 +74,8 @@ fi
 for t in 01 04 05 27; do
     [ -f "$root/verification/test$t/sirius.json" ] || need "verification/test$t is missing: the repository is not complete"
 done
-for x in "$processes" "$crystals" "$minutes" "$trial_seconds" "${CORES:-1}"; do
-    case "$x" in "" | *[!0-9\ ]*) need "'$x' is not a number: check PROCESSES, CRYSTALS, CORES and MINUTES" ;; esac
+for x in "$processes" "$crystals" "$minutes" "$trial_seconds" "${GH200_CORES:-1}"; do
+    case "$x" in "" | *[!0-9\ ]*) need "'$x' is not a number: check GH200_PROCESSES, GH200_CRYSTALS, GH200_CORES and GH200_MINUTES" ;; esac
 done
 # find PROGRAM FOLDER VALUE
 find_program() {
@@ -93,14 +93,14 @@ for x in "sirius.scf SIRIUS_SCF $scf" "sirius.stream SIRIUS_STREAM $stream"; do
     fi
 done
 keep_work=1
-if [ -z "$WORK" ]; then
+if [ -z "$GH200_WORK" ]; then
     keep_work=0
-    WORK="$(mktemp -d /dev/shm/gh200_compare.XXXXXX 2> /dev/null || mktemp -d "$log.XXXXXX" 2> /dev/null)"
+    GH200_WORK="$(mktemp -d /dev/shm/gh200_compare.XXXXXX 2> /dev/null || mktemp -d "$log.XXXXXX" 2> /dev/null)"
 fi
-mkdir -p "$WORK" 2> /dev/null
-work="$(cd "$WORK" 2> /dev/null && pwd)"
-if [ -z "$WORK" ] || [ -z "$work" ] || ! touch "$log" "$work/x" 2> /dev/null; then
-    need "can't write $log or the temporary folder $WORK"
+mkdir -p "$GH200_WORK" 2> /dev/null
+work="$(cd "$GH200_WORK" 2> /dev/null && pwd)"
+if [ -z "$GH200_WORK" ] || [ -z "$work" ] || ! touch "$log" "$work/x" 2> /dev/null; then
+    need "can't write $log or the temporary folder $GH200_WORK"
 fi
 rm -f "$work/x"
 
@@ -108,7 +108,7 @@ rm -f "$work/x"
 # names of the user, of the machine and of folders do not belong into a file which is sent around
 folder() { cd "$(dirname "$(command -v "$1" 2> /dev/null || echo /nonexistent/x)")" 2> /dev/null && pwd || echo /nonexistent; }
 clean() {
-    sed -u -e "s#$work#WORK#g" -e "s#$root#SIRIUS#g" -e "s#$(folder "$scf")#SCF_FOLDER#g" \
+    sed -u -e "s#$work#GH200_WORK#g" -e "s#$root#SIRIUS#g" -e "s#$(folder "$scf")#SCF_FOLDER#g" \
         -e "s#$(folder "$stream")#STREAM_FOLDER#g" -e "s#${HOME:-/nonexistent}#~#g" \
         -e "s#\b$(id -un 2> /dev/null || echo nobody)\b#USER#g" -e "s#\b$(uname -n)\b[.a-zA-Z0-9-]*#HOST#g"
 }
@@ -391,7 +391,7 @@ class Copies:
 
 
 def copies(a):
-    """tool.py copies LIST OUT SCF WORK CORES NUM THREADS MODE LIMIT TRIAL"""
+    """tool.py copies LIST OUT SCF GH200_WORK GH200_CORES NUM THREADS MODE LIMIT TRIAL"""
     jobs = read(a[0])
     num, trial = int(a[5]), int(a[9])
     if trial:
@@ -580,7 +580,7 @@ if __name__ == "__main__":
     elif what == "summary":
         sys.exit(summary(*a))
 PY
-core_list="$($LAUNCH python3 "$work/tool.py" cores "${CORES:-0}" "$gpu" 2> /dev/null | tail -1)"
+core_list="$($LAUNCH python3 "$work/tool.py" cores "${GH200_CORES:-0}" "$gpu" 2> /dev/null | tail -1)"
 num_cores=$(echo "$core_list" | tr ',' '\n' | grep -c .)
 if [ "$num_cores" = 0 ] || ! python3 "$work/tool.py" list "$root" "$work/list.jsonl" "$crystals" 0 ||
     ! python3 "$work/tool.py" list "$root" "$work/trial.jsonl" 4 1; then

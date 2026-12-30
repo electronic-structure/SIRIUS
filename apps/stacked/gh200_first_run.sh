@@ -21,10 +21,10 @@ Environment variables:
   SIRIUS_STREAM   path of sirius.stream (default: searched in PATH and in build folders of this repository)
   LAUNCH          put before each program that uses MPI, for example LAUNCH=\"srun -n1 -c72\" if MPI programs do not
                   start alone
-  ARCH            architecture for nvcc (default: sm_90)
-  CXX             host compiler for nvcc (default: what nvcc takes)
-  RUN_SECONDS     time limit of each run of the stream (default: 150)
-  WORK            folder for temporary files (default: gh200_first_run.work next to the log)
+  GH200_ARCH            architecture for nvcc (default: sm_90)
+  GH200_CXX             host compiler for nvcc (default: what nvcc takes)
+  GH200_RUN_SECONDS     time limit of each run of the stream (default: 150)
+  GH200_WORK            folder for temporary files (default: gh200_first_run.work next to the log)
 "
 run_stream=1
 check_only=0
@@ -40,9 +40,9 @@ for a in "$@"; do
 done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2>/dev/null && pwd)/$(basename "$log")"
-work="${WORK:-${log%.log}.work}"
-arch="${ARCH:-sm_90}"
-run_seconds="${RUN_SECONDS:-150}"
+work="${GH200_WORK:-${log%.log}.work}"
+arch="${GH200_ARCH:-sm_90}"
+run_seconds="${GH200_RUN_SECONDS:-150}"
 gpu_minutes=28
 # the first GPU is used, also if the node has more
 gpu="${CUDA_VISIBLE_DEVICES%%,*}"
@@ -153,7 +153,7 @@ test_bin="$work/test_stacked_backend"
 (
     cd "$root" || exit 1
     set -x
-    nvcc ${CXX:+-ccbin "$CXX"} -O3 -std=c++17 -arch="$arch" -DSTACKED_STANDALONE -I src src/stacked/backend_cuda.cu \
+    nvcc ${GH200_CXX:+-ccbin "$GH200_CXX"} -O3 -std=c++17 -arch="$arch" -DSTACKED_STANDALONE -I src src/stacked/backend_cuda.cu \
         apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp -lcublas -lcufft -lcusolver -o "$test_bin"
 ) 2>&1 | clean | tee -a "$log"
 if [ ! -x "$test_bin" ]; then
@@ -168,9 +168,12 @@ run "test, default" 200 env SIRIUS_STACKED_CHECK=1 "$test_bin"
 kernels_ok=$?
 run "test, libraries" 200 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas \
     SIRIUS_STACKED_EIG=batched "$test_bin"
+# a benchmark which is stopped has printed its first numbers, this is not a problem
+stop_is_good=1
 run "benchmark, default" 120 "$test_bin" --no_tests --bench
 run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas SIRIUS_STACKED_EIG=batched \
     "$test_bin" --no_tests --bench
+stop_is_good=0
 
 # ---------------------------------------------------------------------------------------------------------- stream
 if [ $run_stream = 1 ] && [ $kernels_ok != 0 ]; then
