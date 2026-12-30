@@ -581,6 +581,25 @@ class Density : public Field4D
     bool
     mixer_init(config_t::mixer_t const& mixer_cfg__, bool compact__ = false);
 
+    /// Use the mixer of a previous SCF loop, see Compact_mixer::restart(). Returns false if it does not fit.
+    bool
+    mixer_restart(std::unique_ptr<Compact_mixer> mixer__, std::vector<int> const& gvec_map__ = {})
+    {
+        mixer_.reset();
+        compact_mixer_.reset();
+        if (mixer__ && mixer__->restart(*this, gvec_map__)) {
+            compact_mixer_ = std::move(mixer__);
+        }
+        return compact_mixer_ != nullptr;
+    }
+
+    /// Take the compact mixer away, null if it is not used.
+    std::unique_ptr<Compact_mixer>
+    release_mixer()
+    {
+        return std::move(compact_mixer_);
+    }
+
     /// Coefficients of PAW densities of an atom in products of its radial functions.
     /** The density (or a component of magnetization) is
      *  \f$ \sum_{p} c_{p,\ell m} f_{p\ell}(r) R_{\ell m}(\hat r) \f$, where p is a pair of radial functions. The all-electron and

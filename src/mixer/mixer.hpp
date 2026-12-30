@@ -366,6 +366,27 @@ class Mixer
         return rmse;
     }
 
+    /// Start a similar problem from the value of input(), but keep what is known about the response of the system.
+    /** Differences of the previous steps remain in the history. The caller can transform them with for_each_stored()
+     *  before. Returns false if the mixer can't do it, then a new one has to be created. */
+    virtual bool
+    restart()
+    {
+        return false;
+    }
+
+    /// Call f(x) for each stored function.
+    template <std::size_t FUNC_INDEX, typename F>
+    void
+    for_each_stored(F&& f__)
+    {
+        f__(*std::get<FUNC_INDEX>(input_));
+        for (std::size_t i = 0; i < max_history_; ++i) {
+            f__(*std::get<FUNC_INDEX>(output_history_[i]));
+            f__(*std::get<FUNC_INDEX>(residual_history_[i]));
+        }
+    }
+
   protected:
     // Mixing implementation
     virtual void

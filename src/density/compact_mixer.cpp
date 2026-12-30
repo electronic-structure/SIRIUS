@@ -51,14 +51,14 @@ dot(size_t n__, double const* x__, double const* y__)
 
 } // namespace
 
-Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
+Compact_mixer::Vector
+Compact_mixer::init(Density& density__)
 {
     auto& ctx    = const_cast<Simulation_context&>(density__.ctx());
     auto& uc     = ctx.unit_cell();
     auto& gvec   = ctx.gvec();
     num_comp_    = ctx.num_mag_dims() + 1;
     num_gvec_    = gvec.count();
-    use_hartree_ = cfg__.use_hartree();
     reduced_     = gvec.reduced();
 
     /* the same products as in mixer/mixer_functions.cpp */
@@ -66,6 +66,8 @@ Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
     factor_rho_    = s * twopi * uc.omega();
     factor_mag_    = s * 0.5 * uc.omega() / pi;
     factor_rg_     = uc.omega();
+    ig_coarse_.clear();
+    w_coarse_.clear();
     for (int ig = ctx.gvec_coarse().skip_g0(); ig < ctx.gvec_coarse().count(); ig++) {
         int ig1 = gvec.gvec_base_mapping(ig);
         ig_coarse_.push_back(ig1);
@@ -75,6 +77,7 @@ Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
     offs_weight_ = 2 * static_cast<size_t>(num_gvec_) * num_comp_;
     offs_paw_    = offs_weight_ + num_comp_;
     offs_dm_     = offs_paw_;
+    paw_.clear();
     for (int i = 0; i < uc.num_paw_atoms(); i++) {
         int ia     = uc.paw_atom_index(paw_atom_index_t::global(i));
         auto& type = uc.atom(ia).type();
@@ -100,8 +103,9 @@ Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
     /* split the starting density */
     auto& fft    = ctx.spfft<double>();
     int const np = fft.local_slice_size();
-    extra_rg_.resize(num_comp_);
-    extra_pw_.resize(num_comp_);
+    extra_rg_.assign(num_comp_, {});
+    extra_pw_.assign(num_comp_, {});
+    extra_norm_ = 0;
     std::vector<double> f(np);
     Vector v0(size_);
     pack(density__, v0.x);
@@ -136,6 +140,14 @@ Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
         v0.x[offs_weight_ + j] = 1;
     }
 
+    return v0;
+}
+
+Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
+    : use_hartree_(cfg__.use_hartree())
+{
+    auto v0 = init(density__);
+
     /* scaling, sums and rotations are the same for all elements */
     auto prop = mixer::FunctionProperties<Vector>(
             [this](Vector const& x, Vector const& y) -> double { return this->inner(x.x, y.x); },
@@ -163,6 +175,41 @@ Compact_mixer::Compact_mixer(Density& density__, config_t::mixer_t const& cfg__)
             });
     mixer_ = mixer::Mixer_factory<Vector>(cfg__);
     mixer_->initialize_function<0>(prop, v0, size_);
+}
+
+bool
+Compact_mixer::restart(Density& density__, std::vector<int> const& gvec_map__)
+{
+    size_t const n0    = num_gvec_;
+    size_t const offs0 = offs_weight_;
+    size_t const size0 = size_;
+    auto v0            = init(density__);
+    if (size_ - offs_weight_ != size0 - offs0 || (gvec_map__.empty() && size_ != size0) ||
+        (!gvec_map__.empty() && gvec_map__.size() != static_cast<size_t>(num_gvec_))) {
+        return false;
+    }
+    mixer_->for_each_stored<0>([&](Vector& v) {
+        if (!gvec_map__.empty()) {
+            std::vector<double> x(size_, 0);
+            for (int j = 0; j < num_comp_; j++) {
+                double const* src = &v.x[2 * n0 * j];
+                double* dst       = &x[2 * static_cast<size_t>(num_gvec_) * j];
+                for (int ig = 0; ig < num_gvec_; ig++) {
+                    int i = gvec_map__[ig];
+                    if (i) {
+                        dst[2 * ig]     = src[2 * (std::abs(i) - 1)];
+                        dst[2 * ig + 1] = (i > 0 ? 1 : -1) * src[2 * (std::abs(i) - 1) + 1];
+                    }
+                }
+            }
+            std::copy(v.x.begin() + offs0, v.x.end(), x.begin() + offs_weight_);
+            v.x = std::move(x);
+        }
+        /* the function which belongs to this weight does not exist any more */
+        std::fill(v.x.begin() + offs_weight_, v.x.begin() + offs_paw_, 0.0);
+    });
+    mixer_->input<0>().x = std::move(v0.x);
+    return mixer_->restart();
 }
 
 void

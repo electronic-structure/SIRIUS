@@ -60,6 +60,12 @@ class Anderson : public Mixer<FUNCS...>
     mdarray<double, 2> S_;
     mdarray<double, 2> S_factorized_;
     std::size_t history_size_;
+    /// Value of beta at the beginning.
+    double beta_start_;
+    /// Step at which the present problem was started.
+    std::size_t first_step_{0};
+    /// The previous element of the history is already a difference and not a function.
+    bool only_differences_{false};
 
   public:
     Anderson(std::size_t max_history, double beta, double beta0, double beta_scaling_factor)
@@ -70,7 +76,33 @@ class Anderson : public Mixer<FUNCS...>
         , S_({max_history - 1, max_history - 1})
         , S_factorized_({max_history - 1, max_history - 1})
         , history_size_(0)
+        , beta_start_(beta)
     {
+    }
+
+    bool
+    restart() override
+    {
+        if (this->step_ > 0) {
+            /* the last pair of function and residual belongs to the old problem, it is replaced by the new start */
+            this->step_--;
+            this->history_size_     = (this->history_size_ > 0) ? this->history_size_ - 1 : 0;
+            this->only_differences_ = true;
+        }
+        this->copy(this->input_, this->output_history_[this->idx_hist(this->step_)]);
+        this->beta_       = this->beta_start_;
+        this->first_step_ = this->step_;
+
+        /* the inner product can be different now */
+        int const n = static_cast<int>(this->history_size_);
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                this->S_(j, i) = this->S_(i, j) =
+                        this->inner_product(this->residual_history_[this->idx_hist(this->step_ - n + i)],
+                                            this->residual_history_[this->idx_hist(this->step_ - n + j)]);
+            }
+        }
+        return true;
     }
 
     void
@@ -83,7 +115,7 @@ class Anderson : public Mixer<FUNCS...>
         const auto history_size = static_cast<int>(this->history_size_);
 
         // beta scaling
-        if (this->step_ > this->max_history_) {
+        if (this->step_ - this->first_step_ > this->max_history_) {
             const double rmse_avg = std::accumulate(this->rmse_history_.begin(), this->rmse_history_.end(), 0.0) /
                                     this->rmse_history_.size();
             if (this->rmse_history_[idx_step] > rmse_avg) {
@@ -99,7 +131,7 @@ class Anderson : public Mixer<FUNCS...>
         // + beta * f_n
         this->axpy(this->beta_, this->residual_history_[idx_step], this->input_);
 
-        if (history_size > 0) {
+        if (history_size > 0 && !this->only_differences_) {
             // Compute the difference residual[step] - residual[step - 1]
             // and store it in residual[step - 1], but don't destroy
             // residual[step]
@@ -116,7 +148,10 @@ class Anderson : public Mixer<FUNCS...>
                 this->S_(history_size - 1, history_size - i - 1) = this->S_(history_size - i - 1, history_size - 1) =
                         this->inner_product(this->residual_history_[j], this->residual_history_[idx_prev_step]);
             }
+        }
+        this->only_differences_ = false;
 
+        if (history_size > 0) {
             // Make a copy because factorizing destroys the matrix.
             for (int i = 0; i < history_size; ++i) {
                 for (int j = 0; j < history_size; ++j) {

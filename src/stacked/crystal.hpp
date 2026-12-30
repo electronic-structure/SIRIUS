@@ -15,6 +15,7 @@
 #define __STACKED_CRYSTAL_HPP__
 
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -87,6 +88,9 @@ class Crystal
     /// Everything that is taken over to a new simulation context for the same crystal.
     struct Saved_state;
 
+    /// Geometry and density without the part which moves with the atoms.
+    struct Past_point;
+
     Job job_;
     nlohmann::json result_;
     stage_t stage_{stage_t::host};
@@ -105,6 +109,8 @@ class Crystal
     bool pw_only_{false};
     std::unique_ptr<Crystal_bands> bands_;
     std::unique_ptr<Saved_state> saved_;
+    /// Densities of the last points of the relaxation.
+    std::deque<Past_point> past_;
 
     /* current state of the SCF loop */
     int iter_{0};
@@ -151,6 +157,8 @@ class Crystal
     double relax_residual_{0};
     bool last_point_{false};
     nlohmann::json history_;
+    /// Geometry, energy and forces of the last point with a converged SCF loop.
+    nlohmann::json last_good_point_;
 
     Device_memory device_memory_;
     size_t host_bytes_{0};
@@ -170,8 +178,16 @@ class Crystal
     initial_density();
     double
     restart_tolerance() const;
+    /// With mixer__ the SCF loop continues with the history of this mixer.
     void
-    begin_scf(double solver_tol__);
+    begin_scf(double solver_tol__, std::unique_ptr<Compact_mixer> mixer__ = nullptr,
+              std::vector<int> const& gvec_map__ = {});
+    /// Remember the converged density of the present geometry for extrapolate_density().
+    void
+    save_past_point();
+    /// Add to the density what is expected from its changes in the previous steps of the relaxation.
+    void
+    extrapolate_density();
 
     void
     prepare_hamiltonian();

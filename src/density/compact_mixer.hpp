@@ -85,6 +85,10 @@ class Compact_mixer
 
     std::unique_ptr<mixer::Mixer<Vector>> mixer_;
 
+    /// Set sizes and metric, split the starting density; returns the packed starting density.
+    Vector
+    init(Density& density__);
+
     void
     pack(Density const& density__, std::vector<double>& x__) const;
 
@@ -93,6 +97,13 @@ class Compact_mixer
 
   public:
     Compact_mixer(Density& density__, config_t::mixer_t const& cfg__);
+
+    /// Start from the present density after a small change of atoms or lattice, but keep the history.
+    /** If the set of G-vectors has changed, gvec_map__ gives for each new vector the index i of the same one in the old
+     *  set as i + 1, as -(i + 1) if the opposite vector was stored there, or 0. Otherwise it is empty. Returns false if
+     *  the history can't be used. */
+    bool
+    restart(Density& density__, std::vector<int> const& gvec_map__);
 
     /// Mix the density; its plane-wave coefficients and matrices are input, everything is output.
     double
