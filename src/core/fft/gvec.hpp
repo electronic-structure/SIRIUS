@@ -575,6 +575,13 @@ class Gvec
         return r3::vector<int>(gvec_(0, ig__), gvec_(1, ig__), gvec_(2, ig__));
     }
 
+    /// Return all local G vectors in fractional coordinates.
+    inline auto const&
+    gvec_array() const
+    {
+        return gvec_;
+    }
+
     /// Return global G vector in Cartesian coordinates.
     inline auto
     gvec_cart(gvec_index_t::global ig__) const

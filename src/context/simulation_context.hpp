@@ -592,19 +592,20 @@ class Simulation_context : public Simulation_parameters
     inline void
     gvec_phase_factors(int ia__, int n__, int const* igloc__, double* re__, double* im__) const
     {
-        auto const& gv = gvec();
-        auto const* px = &phase_factors_(0, 0, ia__);
-        auto const* py = &phase_factors_(1, 0, ia__);
-        auto const* pz = &phase_factors_(2, 0, ia__);
+        /* raw pointers and real numbers: the compiler can use gather instructions */
+        int const* G     = &gvec().gvec_array()(0, 0);
+        double const* px = reinterpret_cast<double const*>(&phase_factors_(0, 0, ia__));
+        double const* py = reinterpret_cast<double const*>(&phase_factors_(1, 0, ia__));
+        double const* pz = reinterpret_cast<double const*>(&phase_factors_(2, 0, ia__));
+        #pragma omp simd
         for (int i = 0; i < n__; i++) {
-            auto G  = gv.gvec(gvec_index_t::local(igloc__[i]));
-            auto x  = px[3 * G[0]];
-            auto y  = py[3 * G[1]];
-            auto z  = pz[3 * G[2]];
-            auto a  = x.real() * y.real() - x.imag() * y.imag();
-            auto b  = x.real() * y.imag() + x.imag() * y.real();
-            re__[i] = a * z.real() - b * z.imag();
-            im__[i] = a * z.imag() + b * z.real();
+            int x      = 6 * G[3 * igloc__[i]];
+            int y      = 6 * G[3 * igloc__[i] + 1];
+            int z      = 6 * G[3 * igloc__[i] + 2];
+            double are = px[x] * py[y] - px[x + 1] * py[y + 1];
+            double aim = px[x] * py[y + 1] + px[x + 1] * py[y];
+            re__[i]    = are * pz[z] - aim * pz[z + 1];
+            im__[i]    = are * pz[z + 1] + aim * pz[z];
         }
     }
 
