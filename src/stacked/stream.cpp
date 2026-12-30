@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <list>
 #include <map>
 #include <mutex>
@@ -47,6 +48,17 @@ class In_work
         current_id[0] = 0;
     }
 };
+
+/// Physical memory used by this process in bytes, 0 if unknown.
+size_t
+resident_memory()
+{
+    size_t total{0};
+    size_t resident{0};
+    std::ifstream f("/proc/self/statm");
+    f >> total >> resident;
+    return f ? resident * static_cast<size_t>(sysconf(_SC_PAGE_SIZE)) : 0;
+}
 
 class Stream
 {
@@ -517,8 +529,12 @@ class Stream
                 timer.clear(1000);
             }
             if (done) {
-                /* give the memory of the finished crystal back to the system */
-                malloc_trim(size_t(64) << 20);
+                /* Free memory stays with the program for the next crystals: to give it back locks the allocator of all
+                 * threads, and each page has to be zeroed by the system when it is used again. It is given back only if
+                 * the memory of the host gets short. */
+                if (resident_memory() > host_limit_ / 4 * 3) {
+                    malloc_trim(size_t(64) << 20);
+                }
             }
         }
     }
