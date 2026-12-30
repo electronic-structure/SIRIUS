@@ -53,6 +53,8 @@ class Geometry_optimizer
     r3::matrix<double> inv_ref_lattice_;
     /* Hessian, column-major */
     std::vector<double> h_;
+    /* the first one, a reserve */
+    std::vector<double> h_first_;
     /* true if the Hessian comes from a model and its scale is good */
     bool h_is_scaled_{false};
     std::vector<Symmetry_operation> symmetry_;

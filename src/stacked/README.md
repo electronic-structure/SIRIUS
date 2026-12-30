@@ -34,6 +34,26 @@ behave in the same way. `S|phi>` is never computed: `H` and `S` are written with
 `test_stacked_bands --input=a.json,b.json` compares with the normal code, `--scf` runs self-consistent loops alone and
 in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a very small basis.
 
+## Stream
+
+`apps/stacked/sirius.stream` is the program (`--help` describes input and output), `stream.hpp` the queue,
+`crystal.hpp` the state machine of one crystal: host stages run in worker threads, device stages in one thread.
+
+- Physics and tolerances of the SCF loop are those of `DFT_ground_state::find()`.
+- Stacks: bands are computed when half of the active crystals is ready (`--min_stack`), density when all crystals of the
+  last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
+  nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
+  The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
+  always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
+- LAPW, meta-GGA and other cases which the band solver refuses are computed by the normal code in a worker
+  (`"engine": "single"` and `"engine_reason"` in the result).
+- `iterative_solver.residual_tolerance` (default 1e-6) limits the accuracy of forces, here and in `sirius.scf`: errors up
+  to 2e-6 Ha/bohr were seen however small `density_tol` is. Use 1e-8 if forces must be better; it costs about 10-20%
+  more applications of H. The last points of relaxations use a small value always.
+
+Checks: `apps/stacked/check_stream.py --help`.
+
 ## CUDA backend
 
 `backend_cuda.cu` with the kernels in `gpu/` needs only cudart, cuBLAS, cuFFT and cuSOLVER. The settings

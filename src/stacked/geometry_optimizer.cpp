@@ -495,7 +495,17 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
     }
     num_steps_++;
 
-    auto p = newton_step(g_);
+    std::vector<double> p;
+    if (num_steps_ == 1) {
+        h_first_ = h_;
+    }
+    try {
+        p = newton_step(g_);
+    } catch (std::exception const&) {
+        /* gradients with a lot of noise can spoil the matrix */
+        h_ = h_first_;
+        p  = newton_step(g_);
+    }
     symmetrize(p);
 
     /* limit the length of the step */
