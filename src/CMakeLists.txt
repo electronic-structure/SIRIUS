@@ -102,7 +102,10 @@ set(_SOURCES
   "stacked/backend.cpp"
   "stacked/backend_cpu.cpp"
   "stacked/band_solver.cpp"
+  "stacked/crystal.cpp"
   "stacked/crystal_bands.cpp"
+  "stacked/geometry_optimizer.cpp"
+  "stacked/stream.cpp"
   "stacked/valence_density.cpp"
   )
 

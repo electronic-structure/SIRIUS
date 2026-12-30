@@ -644,9 +644,10 @@ Simulation_context::print_info(std::ostream& out__) const
 
     {
         rte::ostream os(out__, "info");
-        tm const* ptm = localtime(&start_time_.tv_sec);
+        tm tm1;
+        localtime_r(&start_time_.tv_sec, &tm1);
         char buf[100];
-        strftime(buf, sizeof(buf), "%a, %e %b %Y %H:%M:%S", ptm);
+        strftime(buf, sizeof(buf), "%a, %e %b %Y %H:%M:%S", &tm1);
 
         os << "SIRIUS version : " << major_version() << "." << minor_version() << "." << revision() << std::endl
            << "git hash       : " << git_hash() << std::endl
