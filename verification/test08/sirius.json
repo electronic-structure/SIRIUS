@@ -53,7 +53,7 @@
             "Si"
         ],
         "atom_files" : {
-            "Si" : "si_lda_v1.uspp.F.UPF.json"
+            "Si" : "../pseudos/si_lda_v1.uspp.F.UPF.json"
         },
         "atoms" : {
             "Si" : [

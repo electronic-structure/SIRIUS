@@ -54,8 +54,8 @@
             "Si", "Ge"
         ], 
         "atom_files": {
-            "Si": "si_lda_v1.uspp.F.UPF.json",
-            "Ge": "ge_lda_v1.4.uspp.F.UPF.json"
+            "Si": "../pseudos/si_lda_v1.uspp.F.UPF.json",
+            "Ge": "../pseudos/ge_lda_v1.4.uspp.F.UPF.json"
         }, 
         "atoms": {
             "Ge": [

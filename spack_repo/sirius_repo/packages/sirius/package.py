@@ -28,6 +28,8 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     version("develop", branch="develop")
     version("master", branch="master")
 
+    version("7.12.0", sha256="25d14a31faf9cd07b19a327aba5f8f024be63cf6d9d033eada4410727bf95ce9")
+    version("7.11.1", sha256="ce77dd168b2c3ef4a89cc2d6b163cb00b3d8b9d4b0652bc9de187dc7e0e74d77")
     version("7.10.0", sha256="ef02f2a899ccd72803bed3c4b7460457e67d99a68e0d6e5ab157566a1e6abf4f")
     version("7.9.0", sha256="c36e9a00637b9626f83c0db740751440bfe06ef4c8d7cadb9822dd3cf03c1046")
     version("7.8.0", sha256="2cd2f98d35fb9e0a8f6d68714c6f8d682895781d564e91ef6685d92569ffd413")
@@ -57,6 +59,9 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     variant("magma", default=False, description="Enable MAGMA support")
     variant("nlcglib", default=False, description="Enable robust wave function optimization")
     variant("vcsqnm", default=False, description="Enable lattice relaxation")
+    variant(
+        "power_counter", default=False, description="Enable Cray power counter", when="@7.11.0:"
+    )
     variant("wannier90", default=False, description="Enable Wannier90 library")
     variant(
         "build_type",
@@ -234,6 +239,7 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
             self.define_from_variant(cm_label + "USE_DFTD3", "dftd3"),
             self.define_from_variant(cm_label + "USE_DFTD4", "dftd4"),
             self.define_from_variant(cm_label + "USE_VCSQNM", "vcsqnm"),
+            self.define_from_variant(cm_label + "USE_POWER_COUNTER", "power_counter"),
             self.define_from_variant("BUILD_SHARED_LIBS", "shared"),
             self.define_from_variant("BUILD_TESTING", "tests"),
         ]

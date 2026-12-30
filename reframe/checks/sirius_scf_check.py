@@ -67,11 +67,15 @@ class sirius_scf_base_test(rfm.RunOnlyRegressionTest):
             }
 
         self.executable = 'sirius.scf'
-        self.sourcesdir = '../../verification/' + test_folder
+        # the tests refer to ../pseudos: stage the full verification directory, but copy only the test folder
+        self.sourcesdir = '../../verification'
+        verification_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), self.sourcesdir)
+        self.readonly_files = [f for f in os.listdir(verification_dir) if f != test_folder]
+        self.prerun_cmds = ['cd ' + test_folder]
 
-        data_ref = load_json('output_ref.json')
+        data_ref = load_json(os.path.join(test_folder, 'output_ref.json'))
 
-        fout = 'output.json'
+        fout = os.path.join(test_folder, 'output.json')
 
         self.sanity_patterns = sn.all([
             sn.assert_found(r'converged after', self.stdout, msg="Calculation didn't converge"),
