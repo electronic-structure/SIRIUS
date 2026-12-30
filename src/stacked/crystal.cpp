@@ -879,7 +879,7 @@ Crystal::end_of_scf()
         last_point_    = out_of_steps;
         relaxed_once_  = true;
         same_gradient_ = false;
-        loose_      = false;
+        loose_         = false;
         if (single_) {
             next(stage_t::host, phase_t::rebuild);
             return;

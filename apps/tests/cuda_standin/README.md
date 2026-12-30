@@ -16,6 +16,11 @@ What is checked, because the real thing would fail or be undefined:
 - shared memory and thread variables start with NaN, there is a guard behind shared memory;
 - threads and blocks can run in different orders (`CUDA_STANDIN_ORDER=forward|reverse|shuffle`): a race between threads
   changes the result;
+- limits of a launch: shared memory above 48 KB only after `cudaFuncSetAttribute`, at most 227 KB, 4 KB of arguments;
+- `cudaGetLastError` also returns what earlier calls have left, for example "not ready" from `cudaEventQuery`;
+- memory and plans are not released while work is queued, pinned memory is filled with NaN;
+- results of `gemm` do not overlap with each other or with the factors; batched products have other rounding errors than
+  single ones, because the library does not promise the same bits;
 - leading dimensions, null pointers, sizes of work areas; work areas are overwritten with NaN;
 - NaN must never reach an eigen-value solver.
 

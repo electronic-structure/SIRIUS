@@ -142,8 +142,8 @@ struct Sphere_data
     std::array<int, 3> box;
     std::vector<std::array<int, 3>> g;
     std::vector<int> index;
-    /* the radius is given in units of the box */
-    Sphere_data(std::array<int, 3> box__, double radius__ = 0.25)
+    /* the radius is given in units of the box; the order is random or that of SIRIUS, one z-column after the other */
+    Sphere_data(std::array<int, 3> box__, double radius__ = 0.25, bool columns__ = false)
         : box(box__)
     {
         std::array<double, 3> k{rnd(-0.5, 0.5), rnd(-0.5, 0.5), rnd(-0.5, 0.5)};
@@ -158,7 +158,9 @@ struct Sphere_data
                 }
             }
         }
-        std::shuffle(g.begin(), g.end(), rng);
+        if (!columns__) {
+            std::shuffle(g.begin(), g.end(), rng);
+        }
         for (auto& v : g) {
             int x[3];
             for (int i : {0, 1, 2}) {
@@ -894,7 +896,8 @@ test_independence(Backend& b__)
     };
 
     /* local potential and density: 4 jobs share potential and density like k-points of a crystal */
-    std::vector<std::array<int, 3>> boxes({{10, 12, 9}, {15, 16, 12}, {8, 8, 8}, {12, 10, 18}, {20, 15, 16}, {9, 9, 6}});
+    std::vector<std::array<int, 3>> boxes(
+            {{10, 12, 9}, {15, 16, 12}, {8, 8, 8}, {12, 10, 18}, {20, 15, 16}, {9, 9, 6}});
     std::vector<Sphere_data> spheres;
     std::vector<std::vector<complex_t>> psi;
     std::vector<int> nvec;
@@ -999,7 +1002,7 @@ test_independence(Backend& b__)
             v.push_back(input(a[i], false));
             v.push_back(input(x[i], false));
             Gemm_job j;
-            j.m   = size_m[i];
+            j.m = size_m[i];
             j.n = j.k = size_n[i];
             j.a       = v[v.size() - 3]->d.data();
             j.b       = v[v.size() - 2]->d.data();
@@ -1288,7 +1291,7 @@ test_stacking(Backend& b__)
     }
     report("3000 small products", diff, 1e-13);
     char const* method = std::getenv("SIRIUS_STACKED_GEMM");
-    if (b__.name() == "cuda" && !(method && std::string(method) == "cublas")) {
+    if (b__.name() == "cuda" && !(method && std::string(method).find("cublas") == 0)) {
         report("launches for them", s1.num_device_calls - s0.num_device_calls, 1);
         report("waits for them", s1.num_waits - s0.num_waits, 0);
     }
@@ -1382,7 +1385,7 @@ benchmark_stacked(Backend& b__, Bench_options o__)
         pot.emplace_back(b__, v.size());
         pot.back().upload(v.data());
         for (int k = 0; k < o__.kpoints; k++) {
-            Sphere_data s(box.back(), 0.237);
+            Sphere_data s(box.back(), 0.237, true);
             Kpoint p;
             p.ngk     = s.g.size();
             p.crystal = c;
@@ -1499,11 +1502,11 @@ benchmark_stacked(Backend& b__, Bench_options o__)
         d.rho[0] = pot[e.crystal].data();
         djobs.push_back(d);
         Residual_job r;
-        r.m    = e.ngk;
-        r.n    = nb;
-        r.hpsi = e.hpsi.data();
-        r.spsi = e.psi.data();
-        r.res  = e.phi.data();
+        r.m       = e.ngk;
+        r.n       = nb;
+        r.hpsi    = e.hpsi.data();
+        r.spsi    = e.psi.data();
+        r.res     = e.phi.data();
         r.ld_hpsi = r.ld_spsi = r.ld_res = e.ngk;
         r.h_diag = r.o_diag = e.ekin.data();
         r.eval.assign(nb, 0.1);
@@ -1521,16 +1524,20 @@ benchmark_stacked(Backend& b__, Bench_options o__)
 
     double const t_local   = measure("apply_local", 2 * fft_flops * num * nb, num, [&]() { b__.apply_local(ljobs); });
     double const t_density = measure("add_density", fft_flops * num * nb, num, [&]() { b__.add_density(djobs); });
-    double const t_inner = gemm("gemm <beta|psi>", 'C', nbeta, nb, -1, [](Kpoint& e) { return e.beta.data(); },
-                                [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
-    double const t_add   = gemm("gemm beta * D<beta|psi>", 'N', -1, nb, nbeta, [](Kpoint& e) { return e.beta.data(); },
-                                [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
-    double const t_over  = gemm("gemm <phi|psi>", 'C', nsub, nb, -1, [](Kpoint& e) { return e.phi.data(); },
-                                [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
-    double const t_trans = gemm("gemm phi * z", 'N', -1, nb, nsub, [](Kpoint& e) { return e.phi.data(); },
-                                [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
-    double const t_res   = measure("residuals", 0, num, [&]() { b__.residuals(rjobs); });
-    double const t_copy  = measure("copy", 0, num, [&]() { b__.copy(cjobs); });
+    double const t_inner   = gemm(
+            "gemm <beta|psi>", 'C', nbeta, nb, -1, [](Kpoint& e) { return e.beta.data(); },
+            [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
+    double const t_add = gemm(
+            "gemm beta * D<beta|psi>", 'N', -1, nb, nbeta, [](Kpoint& e) { return e.beta.data(); },
+            [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
+    double const t_over = gemm(
+            "gemm <phi|psi>", 'C', nsub, nb, -1, [](Kpoint& e) { return e.phi.data(); },
+            [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
+    double const t_trans = gemm(
+            "gemm phi * z", 'N', -1, nb, nsub, [](Kpoint& e) { return e.phi.data(); },
+            [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
+    double const t_res  = measure("residuals", 0, num, [&]() { b__.residuals(rjobs); });
+    double const t_copy = measure("copy", 0, num, [&]() { b__.copy(cjobs); });
     /* done once for each call of the band solver: 10 atoms of 4 types, phase factors are taken from other arrays */
     std::vector<Projector_job> projectors(num);
     for (int i = 0; i < num; i++) {
@@ -1569,8 +1576,7 @@ benchmark_stacked(Backend& b__, Bench_options o__)
     };
     double const n3      = double(nb) * nb * nb;
     double const t_potrf = measure("potrf", 4 * n3 / 3 * num, num, [&]() { b__.potrf(pjobs); }, [&]() { upload(hpd); });
-    double const t_trsm =
-            measure("trsm", 4.0 * nb * nb * ngk_tot * num, num, [&]() { b__.trsm(tjobs); });
+    double const t_trsm  = measure("trsm", 4.0 * nb * nb * ngk_tot * num, num, [&]() { b__.trsm(tjobs); });
     double t_eig{0};
     for (int n : {nb, 2 * nb, 3 * nb}) {
         std::vector<Heevd_job> jobs(num);
@@ -1579,7 +1585,7 @@ benchmark_stacked(Backend& b__, Bench_options o__)
             jobs[i].lda = n;
             jobs[i].a   = kp[i].small.data();
         }
-        auto a       = random_hpd(n, n, 0);
+        auto a        = random_hpd(n, n, 0);
         std::string l = "heevd " + std::to_string(n - 7) + ".." + std::to_string(n);
         /* reduction 16/3, solution about 4, transformation 8 n^3 */
         double t = measure(l.c_str(), 17.0 * n * n * n * num, num, [&]() { b__.heevd(jobs); }, [&]() { upload(a); });
@@ -1642,9 +1648,7 @@ static void
 stress(Backend& b__, double max_seconds__, int stack__)
 {
     auto const start = std::chrono::steady_clock::now();
-    auto seconds     = [&]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    };
+    auto seconds = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
     using Answer = std::vector<double>;
     struct Check
     {
@@ -1748,9 +1752,9 @@ stress(Backend& b__, double max_seconds__, int stack__)
                 for (int i = 0; i < num; i++) {
                     auto& m = matrices[id[i]];
                     Copy_job c;
-                    c.m   = m.n;
-                    c.src = m.a->d.data();
-                    c.dst = z.data() + offset[i];
+                    c.m      = m.n;
+                    c.src    = m.a->d.data();
+                    c.dst    = z.data() + offset[i];
                     c.ld_src = c.ld_dst = m.n;
                     c.col.resize(m.n);
                     std::iota(c.col.begin(), c.col.end(), 0);
@@ -1915,6 +1919,325 @@ stress(Backend& b__, double max_seconds__, int stack__)
     report("stress, arrays which nobody may touch", num_guard, 0);
 }
 
+/// Set variables of the environment as long as this object lives.
+class Environment
+{
+  private:
+    std::vector<std::pair<std::string, std::string>> old_;
+
+  public:
+    explicit Environment(std::vector<std::pair<std::string, std::string>> const& vars__)
+    {
+        for (auto const& e : vars__) {
+            char const* s = std::getenv(e.first.c_str());
+            old_.push_back({e.first, s ? s : ""});
+            setenv(e.first.c_str(), e.second.c_str(), 1);
+        }
+    }
+    ~Environment()
+    {
+        /* an empty string means the default */
+        for (auto const& e : old_) {
+            setenv(e.first.c_str(), e.second.c_str(), 1);
+        }
+    }
+};
+
+/// Seconds for a function, the best of several calls. Everything is waited for.
+static double
+best_time(Backend& b__, void const* any__, int repeat__, std::function<void()> f__)
+{
+    double best{1e10};
+    char dummy;
+    for (int i = 0; i <= repeat__; i++) {
+        b__.copy_to_host(&dummy, any__, 1);
+        auto t0 = std::chrono::steady_clock::now();
+        f__();
+        b__.copy_to_host(&dummy, any__, 1);
+        /* the first call makes tables and plans */
+        if (i > 0) {
+            best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
+    return best;
+}
+
+static bool
+same_bits(std::vector<complex_t> const& a__, std::vector<complex_t> const& b__)
+{
+    return a__.size() == b__.size() && !std::memcmp(a__.data(), b__.data(), a__.size() * sizeof(complex_t));
+}
+
+template <typename T>
+static double
+relative_diff(std::vector<T> const& a__, std::vector<T> const& b__)
+{
+    double x{1e-100};
+    for (auto const& e : b__) {
+        x = std::max(x, std::abs(e));
+    }
+    return max_diff(a__, b__) / x;
+}
+
+/// Which version of the matrix product is the best for which size? Small mode only checks that everything runs.
+static void
+scan_gemm(std::string const& name__, bool small__, int repeat__)
+{
+    struct Variant
+    {
+        char const* label;
+        char const* method;
+        char const* tile;
+    };
+    std::vector<Variant> const variants({{"32x32x32", "native", "32x32x32"},
+                                         {"64x32x32", "native", "64x32x32"},
+                                         {"64x64x32", "native", "64x64x32"},
+                                         {"64x64x32r8", "native", "64x64x32r8"},
+                                         {"64x64x16", "native", "64x64x16"},
+                                         {"32x32x64", "native", "32x32x64"},
+                                         {"cublas", "cublas", ""},
+                                         {"batched", "cublas_batched", ""}});
+    struct Case
+    {
+        bool inner;
+        int bands;
+        int npw;
+        int num_jobs;
+        std::vector<double> time;
+        /* results of all bits: our kernels against each other, the library in batches of 1, 2 and all jobs */
+        std::vector<complex_t> native, library;
+        bool same_native{true};
+        bool same_library{true};
+    };
+    std::vector<Case> cases;
+    size_t const most_input  = small__ ? 4000000 : 200000000;
+    size_t const most_output = small__ ? 2000000 : 60000000;
+    for (bool inner : {true, false}) {
+        for (int npw : {500, 2000, 5400, 20000}) {
+            for (int bands : {16, 32, 64, 128, 256}) {
+                if (small__ && (npw > 2000 || bands > 64)) {
+                    continue;
+                }
+                Case c;
+                c.inner     = inner;
+                c.bands     = bands;
+                c.npw       = npw;
+                double work = 8.0 * bands * bands * npw;
+                c.num_jobs  = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
+                                                         double(most_input) / (size_t(bands) * npw) / 2,
+                                                         double(most_output) / (size_t(bands) * std::max(bands, npw))}));
+                cases.push_back(c);
+            }
+        }
+    }
+    auto const noise = random_vector<complex_t>(small__ ? 100000 : 4000000);
+
+    for (auto const& v : variants) {
+        Environment env({{"SIRIUS_STACKED_GEMM", v.method}, {"SIRIUS_STACKED_GEMM_TILE", v.tile}});
+        auto backend = make_backend(name__);
+        auto& b      = *backend;
+        Device_array<complex_t> input(b, most_input);
+        Device_array<complex_t> output(b, most_output);
+        for (size_t i = 0; i < most_input; i += noise.size()) {
+            b.copy_to_device(input.data() + i, noise.data(),
+                             std::min(noise.size(), most_input - i) * sizeof(complex_t));
+        }
+        for (auto& c : cases) {
+            std::vector<Gemm_job> jobs(c.num_jobs);
+            size_t in{0};
+            size_t out{0};
+            for (auto& j : jobs) {
+                j.op_a = c.inner ? 'C' : 'N';
+                j.m    = c.inner ? c.bands : c.npw;
+                j.n    = c.bands;
+                j.k    = c.inner ? c.npw : c.bands;
+                j.lda  = c.npw;
+                j.ldb  = j.k;
+                j.ldc  = j.m;
+                j.a    = input.data() + in;
+                in += size_t(c.npw) * c.bands;
+                j.b = input.data() + in;
+                in += size_t(j.k) * j.n;
+                j.c = output.data() + out;
+                out += size_t(j.m) * j.n;
+            }
+            c.time.push_back(best_time(b, input.data(), repeat__, [&]() { b.gemm(jobs); }) / c.num_jobs);
+
+            auto check = [&](std::vector<complex_t>& ref, bool& same) {
+                std::vector<complex_t> h(std::min<size_t>(out, 4 * size_t(jobs[0].m) * jobs[0].n));
+                b.copy_to_host(h.data(), output.data(), h.size() * sizeof(complex_t));
+                if (ref.empty()) {
+                    ref = h;
+                }
+                same = same && same_bits(ref, h);
+                if (relative_diff(ref, h) > 1e-12) {
+                    num_failed++;
+                    std::printf("FAILED: %s, %i bands, %i plane waves\n", v.label, c.bands, c.npw);
+                }
+            };
+            bool const native = (std::string(v.method) == "native");
+            check(native ? c.native : c.library, native ? c.same_native : c.same_library);
+            if (std::string(v.method) == "cublas_batched") {
+                for (int n : {1, 2}) {
+                    for (int i = 0; i + n <= 4 && i + n <= c.num_jobs; i += n) {
+                        b.gemm({jobs.begin() + i, jobs.begin() + i + n});
+                    }
+                    check(c.library, c.same_library);
+                }
+            }
+        }
+    }
+    std::printf(
+            "\nmatrix products, us per job; cublas - one call per job (the choice for large jobs), batched - one call "
+            "for all jobs of equal shape\n");
+    std::printf(
+            "bits: ours - all tiles give the same bits; library - single calls and batches of 1, 2 and all jobs do\n");
+    std::printf("%-20s %6s %8s", "bands x plane waves", "jobs", "Mflop");
+    for (auto const& v : variants) {
+        std::printf(" %10s", v.label);
+    }
+    std::printf(" %10s %6s %7s\n", "best TF/s", "ours", "library");
+    for (auto const& c : cases) {
+        double const work = 8.0 * c.bands * c.bands * c.npw;
+        std::printf("%-8s %3i x %5i %6i %8.1f", c.inner ? "A^H B" : "A z", c.bands, c.npw, c.num_jobs, work / 1e6);
+        for (double t : c.time) {
+            std::printf(" %10.2f", t * 1e6);
+        }
+        std::printf(" %10.2f %6s %7s\n", work / *std::min_element(c.time.begin(), c.time.end()) / 1e12,
+                    c.same_native ? "same" : "differ", c.same_library ? "same" : "differ");
+    }
+    std::fflush(stdout);
+}
+
+/// Kernels for planes against kernels for lines and the library, and the size of the chunks.
+static void
+scan_fft(std::string const& name__, bool small__, int repeat__)
+{
+    struct Variant
+    {
+        char const* label;
+        char const* method;
+        char const* chunk;
+    };
+    std::vector<Variant> const variants({{"planes, 2 GB", "planes", "2048"},
+                                         {"planes, 512 MB", "planes", "512"},
+                                         {"planes, 128 MB", "planes", "128"},
+                                         {"planes, 32 MB", "planes", "32"},
+                                         {"lines, 2 GB", "lines", "2048"},
+                                         {"lines, 128 MB", "lines", "128"},
+                                         {"library, 2 GB", "cufft", "2048"}});
+    struct Case
+    {
+        int side;
+        int nspin;
+        int num_jobs;
+        int bands;
+        std::vector<complex_t> hpsi;
+        std::vector<double> rho;
+        std::vector<int> index[2];
+    };
+    std::vector<Case> cases;
+    for (int n : small__ ? std::vector<int>({18, 60}) : std::vector<int>({32, 45, 48, 64, 80, 100})) {
+        for (int nspin : {1, 2}) {
+            int const num = small__ ? 2 : std::max(4, static_cast<int>(256 * std::pow(45.0 / n, 3)) / nspin);
+            cases.push_back({n, nspin, num, small__ ? 3 : 60, {}, {}, {}});
+            for (auto& e : cases.back().index) {
+                e = Sphere_data({n, n, n}, 0.237, true).index;
+            }
+        }
+    }
+    auto const noise = random_vector<complex_t>(1 << 20);
+    auto const pot   = random_vector<double>(4 * 100 * 100 * 100);
+    std::printf("\nlocal potential and density, us per band (the same jobs for all versions)\n");
+    std::printf("%-5s %5s %5s  %-16s %12s %12s %14s %14s\n", "box", "nspin", "jobs", "version", "apply_local",
+                "add_density", "change of Hpsi", "of density");
+    std::vector<std::string> table(cases.size());
+    for (auto const& v : variants) {
+        Environment env({{"SIRIUS_STACKED_FFT", v.method}, {"SIRIUS_STACKED_FFT_CHUNK", v.chunk}});
+        auto backend = make_backend(name__);
+        auto& b      = *backend;
+        for (size_t ic = 0; ic < cases.size(); ic++) {
+            auto& c      = cases[ic];
+            int const nr = c.side * c.side * c.side;
+            std::vector<Device_array<int>> index;
+            std::vector<Device_array<complex_t>> psi;
+            for (auto const& e : c.index) {
+                index.emplace_back(b, e.size());
+                index.back().upload(e.data());
+            }
+            Device_array<double> field(b, size_t(nr) * 4);
+            field.upload(pot.data());
+            Device_array<double> ekin(b, c.index[0].size() + c.index[1].size());
+            ekin.upload(pot.data());
+            Device_array<double> rho(b, size_t(nr) * 4);
+            b.zero(rho.data(), rho.size() * sizeof(double));
+            std::vector<Local_job> local(c.num_jobs);
+            std::vector<Density_job> density(c.num_jobs);
+            std::vector<Device_array<complex_t>> hpsi;
+            for (int i = 0; i < c.num_jobs; i++) {
+                int const ngk = static_cast<int>(c.index[i % 2].size());
+                psi.emplace_back(b, size_t(ngk) * c.nspin * c.bands);
+                hpsi.emplace_back(b, psi.back().size());
+                for (size_t k = 0; k < psi.back().size(); k += noise.size()) {
+                    b.copy_to_device(psi.back().data() + k, noise.data(),
+                                     std::min(noise.size(), psi.back().size() - k) * sizeof(complex_t));
+                }
+                auto& j     = local[i];
+                j.box       = {c.side, c.side, c.side};
+                j.ngk       = ngk;
+                j.nvec      = c.bands;
+                j.nspin     = c.nspin;
+                j.box_index = index[i % 2].data();
+                j.ekin      = ekin.data();
+                j.psi       = psi.back().data();
+                j.hpsi      = hpsi.back().data();
+                j.ld_psi = j.ld_hpsi = ngk * c.nspin;
+                auto& d              = density[i];
+                d.box                = j.box;
+                d.ngk                = ngk;
+                d.nvec               = c.bands;
+                d.nspin              = c.nspin;
+                d.box_index          = j.box_index;
+                d.psi                = j.psi;
+                d.ld_psi             = j.ld_psi;
+                d.weight.assign(c.bands, 0.5);
+                for (int k = 0; k < c.nspin * c.nspin; k++) {
+                    j.v[k]   = field.data() + size_t(nr) * k;
+                    d.rho[k] = rho.data() + size_t(nr) * k;
+                }
+            }
+            double const num = double(c.num_jobs) * c.bands;
+            double const t1  = best_time(b, rho.data(), repeat__, [&]() { b.apply_local(local); }) / num;
+            double const t2  = best_time(b, rho.data(), repeat__, [&]() { b.add_density(density); }) / num;
+            /* compare a part of the results */
+            std::vector<complex_t> h(std::min<size_t>(psi[0].size(), 200000));
+            b.copy_to_host(h.data(), hpsi[0].data(), h.size() * sizeof(complex_t));
+            std::vector<double> r(size_t(nr) * c.nspin * c.nspin);
+            b.zero(rho.data(), rho.size() * sizeof(double));
+            b.add_density(density);
+            b.copy_to_host(r.data(), rho.data(), r.size() * sizeof(double));
+            if (c.hpsi.empty()) {
+                c.hpsi = h;
+                c.rho  = r;
+            }
+            double const diff = relative_diff(h, c.hpsi);
+            double const drho = relative_diff(r, c.rho);
+            char line[200];
+            std::snprintf(line, sizeof(line), "%-5i %5i %5i  %-16s %12.3f %12.3f %14.1e %14.1e\n", c.side, c.nspin,
+                          c.num_jobs, v.label, t1 * 1e6, t2 * 1e6, diff, drho);
+            table[ic] += line;
+            if (diff > 1e-12 || drho > 1e-12) {
+                num_failed++;
+                table[ic] += "FAILED\n";
+            }
+        }
+    }
+    for (auto const& e : table) {
+        std::printf("%s", e.c_str());
+    }
+    std::fflush(stdout);
+}
+
 /// Time of one H application for a given box, all bands in one job.
 static void
 benchmark(Backend& b__, int n__, int nvec__)
@@ -1959,6 +2282,8 @@ main(int argn, char** argv)
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
                    {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
                    {"stack=", "(int) largest number of jobs in a stack of --stress (default: 1500)"},
+                   {"scan", "compare the versions of the kernels for many sizes"},
+                   {"scan_small", "the same with a few small sizes, to see that everything runs"},
                    {"no_tests", "skip the tests"}});
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     sirius::initialize(1);
@@ -2005,6 +2330,17 @@ main(int argn, char** argv)
                     benchmark(*backend, n, nvec);
                 }
             }
+        }
+    }
+    for (bool small : {true, false}) {
+        if (args.exist(small ? "scan_small" : "scan")) {
+#if defined(SIRIUS_STACKED_CUDA_STANDIN)
+            std::printf("NOT A GPU: this is the CPU stand-in for CUDA, the timings mean nothing\n");
+#endif
+            auto const name = args.value<std::string>("backend", "cpu");
+            int const n     = small ? 1 : std::min(3, args.value<int>("repeat", 3));
+            scan_gemm(name, small, n);
+            scan_fft(name, small, n);
         }
     }
     sirius::finalize(1);

@@ -23,7 +23,7 @@ Environment variables:
                   start alone
   GH200_ARCH            architecture for nvcc (default: sm_90)
   GH200_CXX             host compiler for nvcc (default: what nvcc takes)
-  GH200_RUN_SECONDS     time limit of each run of the stream (default: 150)
+  GH200_RUN_SECONDS     time of each run of the stream (default: 120, half of it with one host thread)
   GH200_WORK            folder for temporary files (default: gh200_first_run.work next to the log)
 "
 run_stream=1
@@ -42,7 +42,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2>/dev/null && pwd)/$(basename "$log")"
 work="${GH200_WORK:-${log%.log}.work}"
 arch="${GH200_ARCH:-sm_90}"
-run_seconds="${GH200_RUN_SECONDS:-150}"
+run_seconds="${GH200_RUN_SECONDS:-120}"
 gpu_minutes=28
 # the first GPU is used, also if the node has more
 gpu="${CUDA_VISIBLE_DEVICES%%,*}"
@@ -166,6 +166,8 @@ stop_is_good=0
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 run "test, default" 200 env SIRIUS_STACKED_CHECK=1 "$test_bin"
 kernels_ok=$?
+run "test, other kernels" 100 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=lines SIRIUS_STACKED_GEMM_LARGE=1 \
+    SIRIUS_STACKED_GEMM_TILE=64x32x32 "$test_bin"
 run "test, libraries" 200 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas \
     SIRIUS_STACKED_EIG=batched "$test_bin"
 libraries_ok=$?
@@ -174,6 +176,11 @@ stop_is_good=1
 run "benchmark, default" 120 "$test_bin" --no_tests --bench
 run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas SIRIUS_STACKED_EIG=batched \
     "$test_bin" --no_tests --bench
+# which kernels take the time, and which versions are the best: about two minutes
+run "time of the kernels, default" 60 env SIRIUS_STACKED_PROFILE=1 "$test_bin" --no_tests --bench --crystals=32
+run "time of the kernels, lines and own matrix products" 60 env SIRIUS_STACKED_PROFILE=1 SIRIUS_STACKED_FFT=lines \
+    SIRIUS_STACKED_GEMM=native "$test_bin" --no_tests --bench --crystals=32
+run "comparison of versions" 180 "$test_bin" --no_tests --scan
 stop_is_good=0
 
 # ---------------------------------------------------------------------------------------------------------- stream
@@ -188,7 +195,7 @@ if [ $run_stream = 1 ] && [ $kernels_ok != 0 ]; then
     say "The stream is not started because the test of the kernels has failed."
     failures="$failures"$'\n'"  - stream was not started"
 elif [ $run_stream = 1 ]; then
-    # inputs: small.jsonl for the comparison with the CPU, copies_64.jsonl and copies_256.jsonl for the speed
+    # inputs: small.jsonl for the comparison with the CPU, copies_64.jsonl and copies_4096.jsonl for the speed
     python3 - "$root" "$work" << 'PY' || { say "STOP: can't write the lists of crystals"; exit 1; }
 import json, os, sys
 
@@ -220,7 +227,7 @@ small.append(dict(crystal("test04", "relax_test04", 1.02), task="relax_cell"))
 write("small.jsonl", small)
 # SrVO3, LiF, NiO (magnetic) and LiCoO2 (Hubbard correction), pseudopotentials without UPF files
 kinds = ("test01", "test04", "test05", "test27")
-for n in (64, 256):
+for n in (64, 4096):
     write("copies_%i.jsonl" % n,
           [crystal(kinds[i % 4], "%s-%i" % (kinds[i % 4], i), 0.995 + 0.01 * i / n) for i in range(n)])
 PY
@@ -264,20 +271,28 @@ sys.exit(bad > 0)
 PY
     if [ "${PIPESTATUS[0]}" != 0 ]; then failures="$failures"$'\n'"  - results of the GPU and the CPU are different"; fi
 
-    # a stopped run prints its summary too, the rates in it are what counts
+    # a stopped run prints its summary too, the rates in it are what counts. The long list is never finished: up to 256
+    # crystals are in work at once and the speed is only known after they have been replaced by new ones.
     stop_is_good=1
-    for threads in 72 18 1; do
+    for threads in 72 72,0.25 36 18 1; do
+        # number after the comma: smaller stacks, --min_stack; the default is 0.5
+        min_stack="${threads#*,}"
+        [ "$min_stack" = "$threads" ] && min_stack=0.5
+        threads="${threads%,*}"
         if [ $threads -gt "$cores" ]; then
             say "runs with $threads host threads are skipped: only $cores cores"
             continue
         fi
-        for n in 64 256; do
+        for n in 64 4096; do
+            [ $n = 64 ] && [ "$threads $min_stack" != "72 0.5" ] && continue
+            seconds=$run_seconds
+            [ $threads = 1 ] && seconds=$((run_seconds / 2))
             rm -f "$work/copies_$n.out.jsonl"
             nvidia-smi -i "${gpu:-0}" --query-gpu=utilization.gpu,memory.used,power.draw,clocks.sm --format=csv,noheader,nounits -l 2 \
                 > "$work/smi" 2> /dev/null &
             smi=$!
-            run "stream, $n crystals, $threads host threads" "$run_seconds" "$stream" --input="$work/copies_$n.jsonl" \
-                --output="$work/copies_$n.out.jsonl" --backend=cuda --threads=$threads --quiet "${options[@]}"
+            run "stream, $n crystals, $threads host threads, min_stack $min_stack" "$seconds" "$stream" --input="$work/copies_$n.jsonl" \
+                --output="$work/copies_$n.out.jsonl" --backend=cuda --threads=$threads --min_stack=$min_stack --quiet "${options[@]}"
             kill $smi 2> /dev/null
             wait $smi 2> /dev/null
             smi=""

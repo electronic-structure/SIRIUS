@@ -104,6 +104,10 @@ class Stream
     std::mutex mutex_timers_;
 
     Stream_stats stats_;
+    /* part of the run, see Stream_stats */
+    int phase_{Stream_stats::start};
+    clock_t::time_point phase_start_;
+    int num_finished_{0};
 
     /* all functions below with the name ending with "locked" need the mutex */
 
@@ -128,6 +132,54 @@ class Stream
             n += !e.active;
         }
         return n;
+    }
+
+    static double
+    seconds_since(clock_t::time_point t__)
+    {
+        return std::chrono::duration<double>(clock_t::now() - t__).count();
+    }
+
+    void
+    update_phase_locked()
+    {
+        int next = phase_;
+        /* easy crystals finish first: after two generations the mixture is that of the list */
+        if (next == Stream_stats::start && num_finished_ > 0 && num_finished_ >= 2 * stats_.max_active) {
+            next = Stream_stats::steady;
+        }
+        if (stop_ || (no_more_jobs_ && num_waiting_locked() == 0)) {
+            next = Stream_stats::end;
+        }
+        if (next != phase_) {
+            stats_.phase[phase_].seconds += seconds_since(phase_start_);
+            phase_start_ = clock_t::now();
+            phase_       = next;
+        }
+    }
+
+    /// Count time which ends now; what was before a change of the phase belongs to the phases before.
+    void
+    count_locked(double Stream_phase::*what__, double seconds__)
+    {
+        double length = seconds_since(phase_start_);
+        for (int i = phase_; i >= 0; i--) {
+            double const part = i ? std::min(seconds__, length) : seconds__;
+            stats_.phase[i].*what__ += part;
+            seconds__ -= part;
+            length = i ? stats_.phase[i - 1].seconds : 0;
+        }
+    }
+
+    /// The device thread had nothing to do for some time: why?
+    void
+    count_idle_locked(double seconds__)
+    {
+        stats_.device_idle += seconds__;
+        count_locked(num_active_ == 0 ? &Stream_phase::idle_empty
+                     : num_idle_ == 0 ? &Stream_phase::idle_threads
+                                      : &Stream_phase::idle_serial,
+                     seconds__);
     }
 
     /// True if one more crystal fits into the device.
@@ -335,10 +387,13 @@ class Stream
                 release_locked(*e);
             }
             if (e->crystal->stage() == stage_t::done) {
+                num_finished_++;
+                stats_.phase[phase_].num_done += !stop_;
                 items_.remove_if([e](Item& i) { return &i == e; });
             }
         }
         admit_locked();
+        update_phase_locked();
         cv_host_.notify_all();
         cv_device_.notify_all();
     }
@@ -416,11 +471,13 @@ class Stream
                     items_.back().queue   = items_.back().order;
                 } else {
                     no_more_jobs_ = true;
+                    update_phase_locked();
                 }
                 cv_host_.notify_all();
                 continue;
             }
             bool done{false};
+            auto const start = clock_t::now();
             {
                 In_work w(item->crystal->id());
                 auto& c = *item->crystal;
@@ -444,6 +501,10 @@ class Stream
             }
             warnings.str("");
             warnings.clear();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                count_locked(&Stream_phase::host_busy, seconds_since(start));
+            }
             put_back({item});
             if (!options_.print_profile) {
                 timer.clear(1000);
@@ -474,6 +535,7 @@ class Stream
             auto t0 = clock_t::now();
             {
                 std::unique_lock<std::mutex> lock(mutex_);
+                auto last = t0;
                 while (true) {
                     if (finished_locked()) {
                         cv_host_.notify_all();
@@ -491,13 +553,15 @@ class Stream
                         break;
                     }
                     cv_device_.wait_for(lock, std::chrono::milliseconds(20));
+                    count_idle_locked(seconds_since(last));
+                    last = clock_t::now();
                 }
-                stats_.device_idle += std::chrono::duration<double>(clock_t::now() - t0).count();
             }
             if (list.empty()) {
                 break;
             }
-            t0 = clock_t::now();
+            t0                   = clock_t::now();
+            double const waiting = backend_->stats().seconds_waiting;
             std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
             std::vector<Crystal*> crystals;
             int num_problems{0};
@@ -528,8 +592,13 @@ class Stream
             warnings.str("");
             warnings.clear();
             timer.clear(1000);
-            double seconds = std::chrono::duration<double>(clock_t::now() - t0).count();
+            double const seconds = seconds_since(t0);
             stats_.device_busy += seconds;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                count_locked(&Stream_phase::device_busy, seconds);
+                count_locked(&Stream_phase::device_waiting, backend_->stats().seconds_waiting - waiting);
+            }
             stats_.stage_seconds[to_string(stage)] += seconds;
             stats_.num_calls++;
             stats_.num_stacked += crystals.size();
@@ -575,7 +644,8 @@ class Stream
     Stream_stats
     run()
     {
-        auto t0 = clock_t::now();
+        auto t0      = clock_t::now();
+        phase_start_ = t0;
 
         size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
         host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;
@@ -619,7 +689,8 @@ class Stream
         if (error_) {
             std::rethrow_exception(error_);
         }
-        stats_.wall = std::chrono::duration<double>(clock_t::now() - t0).count();
+        stats_.wall = seconds_since(t0);
+        stats_.phase[phase_].seconds += seconds_since(phase_start_);
         return stats_;
     }
 };

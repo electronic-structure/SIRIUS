@@ -14,6 +14,7 @@
 #ifndef __STACKED_STREAM_HPP__
 #define __STACKED_STREAM_HPP__
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -58,6 +59,26 @@ struct Stream_options
     bool print_profile{false};
 };
 
+/// What happened in one part of a run.
+struct Stream_phase
+{
+    double seconds{0};
+    int num_done{0};
+    /* seconds of the device thread in its stages and in waiting for the device in them */
+    double device_busy{0};
+    double device_waiting{0};
+    /* seconds in which the device thread had no work, because
+        - there was no crystal ready for the device: start-up or end;
+        - all host threads were busy: more or faster threads would help;
+        - the crystals were in their host part, which is serial, and some threads had nothing to do: more crystals at
+          once would help */
+    double idle_empty{0};
+    double idle_threads{0};
+    double idle_serial{0};
+    /* sum over the host threads, counted when the work is finished */
+    double host_busy{0};
+};
+
 struct Stream_stats
 {
     int num_done{0};
@@ -82,6 +103,15 @@ struct Stream_stats
     Backend_stats device;
     /* seconds of the device thread in its stages, by the name of the stage */
     std::map<std::string, double> stage_seconds;
+    /* start: until two times as many crystals are finished as were on the device at once; end: from the moment when there are no
+       crystals to replace the finished ones; between them is the steady state, if the list is long enough */
+    enum phase_t
+    {
+        start,
+        steady,
+        end
+    };
+    std::array<Stream_phase, 3> phase;
 };
 
 /// Compute all crystals which next__() returns.

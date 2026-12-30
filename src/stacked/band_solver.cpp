@@ -620,8 +620,9 @@ class Stacked_solver
                 }
             }
             if (n) {
-                s << "; " << name << ": " << n << " bad numbers in " << r.size() << " rows from " << *r.begin() << " to "
-                  << *r.rbegin() << " and " << c.size() << " columns from " << *c.begin() << " to " << *c.rbegin();
+                s << "; " << name << ": " << n << " bad numbers in " << r.size() << " rows from " << *r.begin()
+                  << " to " << *r.rbegin() << " and " << c.size() << " columns from " << *c.begin() << " to "
+                  << *c.rbegin();
             } else {
                 s << "; " << name << " is finite";
             }
@@ -1307,8 +1308,8 @@ starting_functions(Crystal_bands::Impl const& crystal__, int ik__)
         std::vector<int> atoms(ctx.unit_cell().num_atoms());
         std::iota(atoms.begin(), atoms.end(), 0);
         kp.generate_atomic_wave_functions(
-                atoms, [&](int iat) { return &ctx.unit_cell().atom_type(iat).indexb_wfs(); },
-                *ctx.ri().ps_atomic_wf_, phi);
+                atoms, [&](int iat) { return &ctx.unit_cell().atom_type(iat).indexb_wfs(); }, *ctx.ri().ps_atomic_wf_,
+                phi);
     }
 
     std::vector<double> noise(4096);
@@ -1336,8 +1337,7 @@ starting_functions(Crystal_bands::Impl const& crystal__, int ik__)
         }
         /* pure up- and dn- spinors */
         for (int s = 0; s < c.num_sc; s++) {
-            std::copy(src, src + ngk,
-                      result.data() + static_cast<size_t>(size.m) * (i + num_phi * s) + ngk * s);
+            std::copy(src, src + ngk, result.data() + static_cast<size_t>(size.m) * (i + num_phi * s) + ngk * s);
         }
     }
     return result;

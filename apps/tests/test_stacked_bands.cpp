@@ -1094,7 +1094,8 @@ test_stress(std::vector<std::string> const& fname__, json const& change__, Backe
             if (!ok) {
                 num_different++;
                 std::printf("  stack %i of %zu crystals: %s (%i) is different, energies %.2e\n", num_stacks, set.size(),
-                            list[set[i]].c->label.c_str(), set[i], max_diff(a.energies.back(), answer[i].energies.back()));
+                            list[set[i]].c->label.c_str(), set[i],
+                            max_diff(a.energies.back(), answer[i].energies.back()));
             }
             num_solved++;
         }

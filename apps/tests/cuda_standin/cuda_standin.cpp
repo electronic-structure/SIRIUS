@@ -13,6 +13,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sys/mman.h>
 
 #include "cublas_v2.h"
@@ -45,7 +46,10 @@ std::map<uintptr_t, size_t> device_memory;
 std::map<uintptr_t, size_t> pinned_memory;
 size_t device_used{0};
 cudaError_t last_error{cudaSuccess};
+/* wrong use of the device: stays, like the errors of the real one which stop all later work */
+cudaError_t device_error{cudaSuccess};
 int running{0};
+std::set<Stream*> streams;
 
 long
 env(char const* name__, long default__)
@@ -138,7 +142,34 @@ random_progress(Stream* s__)
 cudaError_t
 result()
 {
-    return last_error;
+    return device_error;
+}
+
+/// Runtime functions also keep the code for cudaGetLastError().
+cudaError_t
+failed(cudaError_t err__)
+{
+    last_error = err__;
+    return err__;
+}
+
+/// Memory, plans and work areas must not be released while queued work may still use them.
+void
+check_idle(char const* what__)
+{
+    for (auto* e : streams) {
+        if (!e->queue.empty()) {
+            fail(cudaErrorInvalidValue, std::string(what__) + " while work is queued");
+        }
+    }
+}
+
+bool
+overlap(void const* a__, size_t size_a__, void const* b__, size_t size_b__)
+{
+    auto a = reinterpret_cast<uintptr_t>(a__);
+    auto b = reinterpret_cast<uintptr_t>(b__);
+    return a < b + size_b__ && b < a + size_a__;
 }
 
 } // namespace
@@ -156,7 +187,8 @@ fail(cudaError_t err__, std::string const& what__)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     std::fprintf(stderr, "[cuda stand-in] error %i: %s\n", static_cast<int>(err__), what__.c_str());
-    last_error = err__;
+    last_error   = err__;
+    device_error = err__;
 }
 
 bool
@@ -258,6 +290,16 @@ cudaSetDevice(int n)
 }
 
 cudaError_t
+cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device)
+{
+    if (device != 0 || attr != cudaDevAttrMaxSharedMemoryPerBlockOptin) {
+        return cudaErrorInvalidValue;
+    }
+    *value = 227 * 1024;
+    return cudaSuccess;
+}
+
+cudaError_t
 cudaMemGetInfo(size_t* free, size_t* total)
 {
     STANDIN_LOCK;
@@ -273,7 +315,7 @@ cudaMalloc(void** ptr, size_t bytes)
     size_t free, total;
     cudaMemGetInfo(&free, &total);
     if (bytes > free) {
-        return cudaErrorMemoryAllocation;
+        return failed(cudaErrorMemoryAllocation);
     }
     if (bytes == 0) {
         *ptr = nullptr;
@@ -300,8 +342,9 @@ cudaFree(void* ptr)
     }
     auto it = device_memory.find(reinterpret_cast<uintptr_t>(ptr));
     if (it == device_memory.end()) {
-        return cudaErrorInvalidValue;
+        return failed(cudaErrorInvalidValue);
     }
+    check_idle("cudaFree");
     munmap(ptr, it->second);
     device_used -= it->second;
     device_memory.erase(it);
@@ -317,6 +360,8 @@ cudaMallocHost(void** ptr, size_t bytes)
         return cudaErrorMemoryAllocation;
     }
     pinned_memory[reinterpret_cast<uintptr_t>(*ptr)] = bytes;
+    /* nothing is promised about the contents */
+    std::memset(*ptr, 0xff, bytes);
     return cudaSuccess;
 }
 
@@ -326,8 +371,9 @@ cudaFreeHost(void* ptr)
     STANDIN_LOCK;
     auto it = pinned_memory.find(reinterpret_cast<uintptr_t>(ptr));
     if (it == pinned_memory.end()) {
-        return cudaErrorInvalidValue;
+        return failed(cudaErrorInvalidValue);
     }
+    check_idle("cudaFreeHost");
     pinned_memory.erase(it);
     std::free(ptr);
     return cudaSuccess;
@@ -341,6 +387,10 @@ cudaMemcpyAsync(void* dst, void const* src, size_t bytes, cudaMemcpyKind kind, c
     bool const from_device = (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice);
     if (on_device(dst, bytes) != to_device || on_device(src, bytes) != from_device || !dst || !src) {
         fail(cudaErrorInvalidValue, "copy with wrong pointers");
+        return cudaErrorInvalidValue;
+    }
+    if (overlap(dst, bytes, src, bytes)) {
+        fail(cudaErrorInvalidValue, "copy between overlapping arrays");
         return cudaErrorInvalidValue;
     }
     void const* host   = to_device ? src : dst;
@@ -383,7 +433,9 @@ cudaMemsetAsync(void* ptr, int value, size_t bytes, cudaStream_t stream)
 cudaError_t
 cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned)
 {
+    STANDIN_LOCK;
     *stream = new Stream;
+    streams.insert(*stream);
     return cudaSuccess;
 }
 
@@ -392,6 +444,7 @@ cudaStreamDestroy(cudaStream_t stream)
 {
     STANDIN_LOCK;
     run_all(stream);
+    streams.erase(stream);
     delete stream;
     return cudaSuccess;
 }
@@ -434,7 +487,8 @@ cudaError_t
 cudaEventQuery(cudaEvent_t event)
 {
     STANDIN_LOCK;
-    return event->done ? cudaSuccess : cudaErrorNotReady;
+    /* the real one also leaves this code for cudaGetLastError() */
+    return event->done ? cudaSuccess : failed(cudaErrorNotReady);
 }
 
 cudaError_t
@@ -497,6 +551,8 @@ check_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, int 
            ldb >= std::max(1, ob == CUBLAS_OP_N ? k : n) && ldc >= std::max(1, m);
 }
 
+/// Reverse order of the sum for BATCHED: other bits, because the library does not promise the same bits as for one call.
+template <bool BATCHED>
 void
 do_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, complex_t alpha, cuDoubleComplex const* a__,
         int lda, cuDoubleComplex const* b__, int ldb, complex_t beta, cuDoubleComplex* c__, int ldc)
@@ -507,13 +563,20 @@ do_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, complex
         fail(cudaErrorInvalidValue, "gemm: pointer is not on the device");
         return;
     }
+    size_t const size = matrix_bytes(m, n, ldc);
+    if (overlap(c__, size, a__, matrix_bytes(oa == CUBLAS_OP_N ? m : k, oa == CUBLAS_OP_N ? k : m, lda)) ||
+        overlap(c__, size, b__, matrix_bytes(ob == CUBLAS_OP_N ? k : n, ob == CUBLAS_OP_N ? n : k, ldb))) {
+        fail(cudaErrorInvalidValue, "gemm: the result overlaps with a factor");
+        return;
+    }
     auto a = c(a__);
     auto b = c(b__);
     auto r = reinterpret_cast<complex_t*>(c__);
     std::vector<complex_t> col(m);
     for (int j = 0; j < n; j++) {
         std::fill(col.begin(), col.end(), 0.0);
-        for (int l = 0; l < k; l++) {
+        for (int l1 = 0; l1 < k; l1++) {
+            int const l       = BATCHED ? k - 1 - l1 : l1;
             complex_t const z = ob == CUBLAS_OP_N ? b[l + int64_t(ldb) * j] : std::conj(b[j + int64_t(ldb) * l]);
             for (int i = 0; i < m; i++) {
                 col[i] += (oa == CUBLAS_OP_N ? a[i + int64_t(lda) * l] : std::conj(a[l + int64_t(lda) * i])) * z;
@@ -538,7 +601,7 @@ cublasZgemm(cublasHandle_t h, cublasOperation_t oa, cublasOperation_t ob, int m,
     }
     auto al = *c(alpha);
     auto be = *c(beta);
-    enqueue(h->stream, [=]() { do_gemm(oa, ob, m, n, k, al, a, lda, b, ldb, be, c__, ldc); });
+    enqueue(h->stream, [=]() { do_gemm<false>(oa, ob, m, n, k, al, a, lda, b, ldb, be, c__, ldc); });
     return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -556,8 +619,20 @@ cublasZgemmBatched(cublasHandle_t h, cublasOperation_t oa, cublasOperation_t ob,
     auto al = *c(alpha);
     auto be = *c(beta);
     enqueue(h->stream, [=]() {
+        std::map<uintptr_t, int> order;
         for (int i = 0; i < batch; i++) {
-            do_gemm(oa, ob, m, n, k, al, a[i], lda, b[i], ldb, be, c__[i], ldc);
+            order[reinterpret_cast<uintptr_t>(c__[i])] = i;
+        }
+        uintptr_t end{0};
+        for (auto const& e : order) {
+            if (e.first < end || order.size() != static_cast<size_t>(batch)) {
+                fail(cudaErrorInvalidValue, "gemm: results of a batch overlap");
+                return;
+            }
+            end = e.first + matrix_bytes(m, n, ldc);
+        }
+        for (int i = 0; i < batch; i++) {
+            do_gemm<true>(oa, ob, m, n, k, al, a[i], lda, b[i], ldb, be, c__[i], ldc);
         }
     });
     return CUBLAS_STATUS_SUCCESS;
@@ -642,6 +717,7 @@ cufftResult
 cufftDestroy(cufftHandle h)
 {
     STANDIN_LOCK;
+    check_idle("cufftDestroy");
     return fft_plans.erase(h) ? CUFFT_SUCCESS : CUFFT_INVALID_PLAN;
 }
 

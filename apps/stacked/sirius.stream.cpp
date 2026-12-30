@@ -532,6 +532,40 @@ checkpoint_name(Options const& o__)
     return o__.output + ".checkpoint";
 }
 
+/// Start, steady state and end of the run: the steady state is what a long list would give.
+static void
+print_phases(Stream_stats const& s__, Stream_options const& options__)
+{
+    auto percent = [](double x, double y) { return y > 0 ? 100 * x / y : 0.0; };
+    std::printf("\n%-8s %8s %9s %10s | %9s %9s | %29s | %8s\n", "", "seconds", "finished", "per hour", "device",
+                "device", "device idle, % of time", "threads");
+    std::printf("%-8s %8s %9s %10s | %9s %9s | %9s %9s %9s | %8s\n", "", "", "", "", "thread, %", "works, %", "empty",
+                "threads", "serial", "busy, %");
+    char const* names[] = {"start", "steady", "end"};
+    for (int i = 0; i < 3; i++) {
+        auto const& p = s__.phase[i];
+        std::printf("%-8s %8.1f %9i %10.0f | %9.0f %9.0f | %9.0f %9.0f %9.0f | %8.0f\n", names[i], p.seconds,
+                    p.num_done, p.seconds > 0 ? p.num_done * 3600 / p.seconds : 0.0, percent(p.device_busy, p.seconds),
+                    percent(p.device_waiting, p.seconds), percent(p.idle_empty, p.seconds),
+                    percent(p.idle_threads, p.seconds), percent(p.idle_serial, p.seconds),
+                    percent(p.host_busy, p.seconds * options__.num_workers));
+    }
+    std::printf("start: until two times as many crystals are finished as were in work at once; end: no crystals are "
+                "left to replace "
+                "finished ones\n"
+                "device idle: empty - no crystal is ready for it; threads - all host threads are busy; serial - all "
+                "crystals are in\n             their host part, but there are free host threads: more crystals at once "
+                "would help\n");
+    auto const& p = s__.phase[Stream_stats::steady];
+    if (p.num_done < s__.max_active || p.seconds < 5) {
+        std::printf("NO STEADY STATE: the list or the time was too short, at least %i crystals must be finished\n",
+                    3 * std::max(1, s__.max_active));
+    } else {
+        std::printf("steady state: %.0f crystals per hour\n", p.num_done * 3600 / p.seconds);
+    }
+    std::fflush(stdout);
+}
+
 /// Compute everything that is not in the output yet; if the list is not empty then only crystals from this list.
 /** Returns 0 if all is done and 3 if it was stopped. */
 int
@@ -643,7 +677,8 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 auto const& d = s.device;
                 std::cout << std::setprecision(2) << "\ndevice thread, seconds: idle " << s.device_idle
                           << ", waiting for the device " << d.seconds_waiting << ", starting work on the device "
-                          << d.seconds - d.seconds_waiting << ", own work " << s.device_busy - d.seconds << "\n  stages:";
+                          << d.seconds - d.seconds_waiting << ", own work " << s.device_busy - d.seconds
+                          << "\n  stages:";
                 for (auto const& e : s.stage_seconds) {
                     std::cout << " " << e.first << " " << e.second;
                 }
@@ -660,6 +695,10 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 std::cout << "\nEIGEN-SOLVER: " << s.device.num_eig_repeated << " matrices were repeated one by one, "
                           << s.device.num_eig_failed << " of them failed again, " << s.device.num_eig_bad_input
                           << " contained infinite numbers or NaNs; first: " << s.device.first_eig_repeated;
+            }
+            std::cout << std::flush;
+            if (s.num_band_calls) {
+                print_phases(s, options);
             }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]
                       << " reused" << std::endl;

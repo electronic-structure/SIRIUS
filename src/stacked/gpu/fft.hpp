@@ -16,8 +16,16 @@
  *  - transform along y only the planes x that carry sticks (~50% of all);
  *  - transform along x, multiply by the potential and transform back within one kernel.
  *
- *  Two compact buffers are used per transform: A[z, stick] and B[z, y, ix]. One application of the potential reads and
- *  writes about 3 box volumes of device memory; library transforms of the full box need about 14.
+ *  There are two sets of kernels:
+ *
+ *  - planes: a block holds a whole plane (x,y) in shared memory and makes there the transforms along y and x, the
+ *    product with the potential and the way back. Only the sticks A[stick, z] go through the device memory: about 0.8
+ *    box volumes are read and written for one application of the potential;
+ *  - lines: for large boxes, each direction is a kernel of its own. Two compact buffers are used per transform:
+ *    A[z, stick] and B[z, y, ix], which makes about 3 box volumes. Library transforms of the full box need about 14.
+ *
+ *  Reading of the device memory takes hundreds of cycles, but many reads can be on their way. Therefore a thread first
+ *  reads all indices which it needs, then all elements, and there is no branch in between.
  *
  *  The one-dimensional transforms are done in place in shared memory, several lines per block. The way to real space
  *  is decimation in frequency (natural input, permuted output) and the way back is its exact adjoint, so the
@@ -40,13 +48,27 @@ constexpr int fft_max_size = 256;
 constexpr int fft_max_radix  = 10;
 constexpr int fft_max_stages = 8;
 
+/// One stage of a transform of length n.
+struct Fft_stage
+{
+    int radix;
+    /* length of the sub-transforms at the beginning of the stage, the same after it, n / length */
+    int length;
+    int m;
+    int step;
+    /* number of short transforms per line */
+    int count;
+    /* see divide() */
+    unsigned int inv_m;
+};
+
 /// Tables of a one-dimensional transform.
 struct Fft_line
 {
     /* length, 0 if there is a prime factor larger than 5 */
     int n;
     int num_stages;
-    int radix[fft_max_stages];
+    Fft_stage stage[fft_max_stages];
     /* device: exp(2 pi i k / n) */
     zc const* w;
     /* device: position after the last stage -> index of the output */
@@ -65,6 +87,10 @@ struct Sphere
     int const* ymap;
     /* [x] -> ix or -1 */
     int const* xmap;
+    /* [ix] -> x */
+    int const* xlist;
+    /* [x] -> x or -1 */
+    int const* xself;
 };
 
 /// A range of bands of one job.
@@ -79,6 +105,8 @@ struct Fft_piece
     /* number of blocks per transform */
     int stick_blocks;
     int plane_blocks;
+    /* kernels for planes: distance between lines along x in shared memory */
+    int width;
     int ngk;
     int64_t ld_psi;
     int64_t ld_hpsi;
@@ -364,102 +392,294 @@ with_radix(int radix, F&& f)
     }
 }
 
-/// Length of the sub-transforms at the beginning of a stage.
-STACKED_DEVICE int
-stage_length(Fft_line const& f, int stage)
+/// Number for divide(); zero stands for the division by one.
+STACKED_CONSTEXPR unsigned int
+reciprocal(int d)
 {
-    int len = f.n;
-    for (int i = 0; i < stage; i++) {
-        len /= f.radix[i];
-    }
-    return len;
+    return 0xffffffffu / static_cast<unsigned int>(d) + 1u;
 }
 
+/// i / d without a division, exact if i * d < 2^32.
+STACKED_DEVICE int
+divide(int i, unsigned int inv)
+{
+    return inv == 0 ? i : static_cast<int>((static_cast<uint64_t>(static_cast<unsigned int>(i)) * inv) >> 32);
+}
+
+/// Read a[i] or take zero if i is negative. There is no branch: it would hold up the reads behind it.
+STACKED_DEVICE zc
+read_or_zero(zc const* a, int i)
+{
+    zc const z = a[i < 0 ? 0 : i];
+    return zc{i < 0 ? 0.0 : z.x, i < 0 ? 0.0 : z.y};
+}
+
+/// Place of a set of lines in shared memory.
+/** Distances which are odd numbers let 32 neighbouring threads reach different banks of the memory. */
+struct Line_layout
+{
+    /* distance between elements of a line and between lines */
+    int element;
+    int line;
+    /* if given: the position of the line is taken from this table */
+    int const* map;
+
+    STACKED_DEVICE int
+    first(int i) const
+    {
+        return map ? map[i] : line * i;
+    }
+};
+
 /// One stage of decimation in frequency.
-/** The first stage takes its input from load(line, index), the last stage gives its output to store(line, index).
+/** The first stage takes its input from in, the last stage gives its output to out:
+ *   - find(line, index) returns an integer, it may read tables;
+ *   - get(i) and put(i, value) access the element with this integer.
+ *  With KEEP the result of the last stage stays in shared memory in permuted order.
  *  LINE_FAST: neighbouring threads work on neighbouring lines (otherwise on neighbouring elements of one line).
  *  This decides if the accesses to the device memory are consecutive. */
-template <int S, bool LINE_FAST, int T, typename Load, typename Store>
+template <int S, bool LINE_FAST, bool KEEP, int T, typename In, typename Out>
 STACKED_DEVICE void
-fft_stage(Fft_line const& f, int stage, int tid, int num_lines, zc* shm, Load&& load, Store&& store)
+fft_stage(Fft_line const& f, int stage, int tid, int num_lines, zc* shm, Line_layout const& layout, In const& in,
+          Out const& out)
 {
-    int const n      = f.n;
-    int const len    = stage_length(f, stage);
-    bool const first = (stage == 0);
-    bool const last  = (stage == f.num_stages - 1);
+    Fft_stage const g = f.stage[stage];
+    bool const first  = (stage == 0);
+    bool const last   = (stage == f.num_stages - 1);
 
-    with_radix(f.radix[stage], [&](auto r) {
-        constexpr int R = decltype(r)::value;
-        int const m     = len / R;
-        int const nb    = n / R;
-        int const count = nb * num_lines;
+    with_radix(g.radix, [&](auto r) {
+        constexpr int R        = decltype(r)::value;
+        int const count        = g.count * num_lines;
+        int const fast         = LINE_FAST ? num_lines : g.count;
+        unsigned int const inv = reciprocal(fast);
         for (int t = tid; t < count; t += T) {
-            int const line = LINE_FAST ? t % num_lines : t / nb;
-            int const k    = LINE_FAST ? t / num_lines : t % nb;
-            int const j    = k % m;
-            int const base = (k / m) * len + j;
+            int const slow = divide(t, inv);
+            int const line = LINE_FAST ? t - slow * fast : slow;
+            int const k    = LINE_FAST ? slow : t - slow * fast;
+            int const sub  = divide(k, g.inv_m);
+            int const j    = k - sub * g.m;
+            int const base = sub * g.length + j;
+            zc* const p    = shm + layout.first(line);
             zc a[R];
-            STACKED_UNROLL
-            for (int q = 0; q < R; q++) {
-                a[q] = first ? load(line, base + m * q) : shm[line + num_lines * (base + m * q)];
-            }
-            Dft<S, R>::apply(a);
-            if (!last) {
+            if (first) {
+                int h[R];
                 STACKED_UNROLL
-                for (int q = 1; q < R; q++) {
-                    zc w = f.w[j * q * (n / len)];
-                    a[q] = a[q] * (S > 0 ? w : conj(w));
+                for (int q = 0; q < R; q++) {
+                    h[q] = in.find(line, base + g.m * q);
                 }
                 STACKED_UNROLL
                 for (int q = 0; q < R; q++) {
-                    shm[line + num_lines * (base + m * q)] = a[q];
+                    a[q] = in.get(h[q]);
                 }
             } else {
                 STACKED_UNROLL
                 for (int q = 0; q < R; q++) {
-                    store(line, f.index[base + q], a[q]);
+                    a[q] = p[layout.element * (base + g.m * q)];
                 }
+            }
+            Dft<S, R>::apply(a);
+            if (!last) {
+                zc w[R];
+                STACKED_UNROLL
+                for (int q = 1; q < R; q++) {
+                    w[q] = f.w[j * q * g.step];
+                }
+                STACKED_UNROLL
+                for (int q = 1; q < R; q++) {
+                    a[q] = a[q] * (S > 0 ? w[q] : conj(w[q]));
+                }
+            }
+            if (!last || KEEP) {
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    p[layout.element * (base + g.m * q)] = a[q];
+                }
+            } else {
+                int h[R];
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    h[q] = f.index[base + q];
+                }
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    h[q] = out.find(line, h[q]);
+                }
+                out.put(h, a);
             }
         }
     });
 }
 
-/// Adjoint of fft_stage<+1>: decimation in time with the opposite sign.
-template <int T, typename Store>
+/// Adjoint of fft_stage<+1>: decimation in time with the opposite sign; the last step (stage 0) gives its output to out.
+template <int T, typename Out>
 STACKED_DEVICE void
-fft_stage_back(Fft_line const& f, int stage, int tid, int num_lines, zc* shm, Store&& store)
+fft_stage_back(Fft_line const& f, int stage, int tid, int num_lines, zc* shm, Line_layout const& layout, Out const& out)
 {
-    int const n   = f.n;
-    int const len = stage_length(f, stage);
+    Fft_stage const g = f.stage[stage];
 
-    with_radix(f.radix[stage], [&](auto r) {
-        constexpr int R = decltype(r)::value;
-        int const m     = len / R;
-        int const nb    = n / R;
-        int const count = nb * num_lines;
+    with_radix(g.radix, [&](auto r) {
+        constexpr int R        = decltype(r)::value;
+        int const count        = g.count * num_lines;
+        unsigned int const inv = reciprocal(num_lines);
         for (int t = tid; t < count; t += T) {
-            int const line = t % num_lines;
-            int const k    = t / num_lines;
-            int const j    = k % m;
-            int const base = (k / m) * len + j;
+            int const k    = divide(t, inv);
+            int const line = t - k * num_lines;
+            int const sub  = divide(k, g.inv_m);
+            int const j    = k - sub * g.m;
+            int const base = sub * g.length + j;
+            zc* const p    = shm + layout.first(line);
             zc a[R];
-            a[0] = shm[line + num_lines * base];
+            zc w[R];
             STACKED_UNROLL
             for (int q = 1; q < R; q++) {
-                a[q] = shm[line + num_lines * (base + m * q)] * conj(f.w[j * q * (n / len)]);
+                w[q] = f.w[j * q * g.step];
             }
-            Dft<-1, R>::apply(a);
             STACKED_UNROLL
             for (int q = 0; q < R; q++) {
-                if (stage == 0) {
-                    store(line, base + m * q, a[q]);
-                } else {
-                    shm[line + num_lines * (base + m * q)] = a[q];
+                a[q] = p[layout.element * (base + g.m * q)];
+            }
+            STACKED_UNROLL
+            for (int q = 1; q < R; q++) {
+                a[q] = a[q] * conj(w[q]);
+            }
+            Dft<-1, R>::apply(a);
+            if (stage == 0) {
+                int h[R];
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    h[q] = out.find(line, base + g.m * q);
+                }
+                out.put(h, a);
+            } else {
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    p[layout.element * (base + g.m * q)] = a[q];
                 }
             }
         }
     });
 }
+
+/// Nothing to read or write.
+struct No_access
+{
+    STACKED_DEVICE int
+    find(int, int) const
+    {
+        return -1;
+    }
+    STACKED_DEVICE zc
+    get(int) const
+    {
+        return zc{0, 0};
+    }
+    template <int R>
+    STACKED_DEVICE void
+    put(int const (&)[R], zc const (&)[R]) const
+    {
+    }
+};
+
+/// Array with the element (line, index) at offset + line * i + index * j.
+struct Regular_access
+{
+    zc* a;
+    int offset;
+    int line;
+    int element;
+
+    STACKED_DEVICE int
+    find(int l, int i) const
+    {
+        return offset + line * l + element * i;
+    }
+    STACKED_DEVICE zc
+    get(int i) const
+    {
+        return a[i];
+    }
+    template <int R>
+    STACKED_DEVICE void
+    put(int const (&h)[R], zc const (&v)[R]) const
+    {
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            a[h[q]] = v[q];
+        }
+    }
+};
+
+/// Array of which some lines along the direction of the transform do not exist.
+/** The element is at offset + line * l + distance * map[map_line * l + index]. */
+struct Sparse_access
+{
+    zc* a;
+    int const* map;
+    int map_line;
+    int offset;
+    int line;
+    int distance;
+
+    STACKED_DEVICE int
+    find(int l, int i) const
+    {
+        int const k = map[map_line * l + i];
+        return k < 0 ? -1 : offset + line * l + distance * k;
+    }
+    STACKED_DEVICE zc
+    get(int i) const
+    {
+        return read_or_zero(a, i);
+    }
+    template <int R>
+    STACKED_DEVICE void
+    put(int const (&h)[R], zc const (&v)[R]) const
+    {
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            if (h[q] >= 0) {
+                a[h[q]] = v[q];
+            }
+        }
+    }
+};
+
+/// Result of H: kinetic energy is added.
+struct Hpsi_access
+{
+    zc* hpsi;
+    zc const* psi;
+    double const* ekin;
+    double scale;
+    /* [z + n2 * line] -> index of G+k or -1 */
+    int const* map;
+    int n2;
+
+    STACKED_DEVICE int
+    find(int l, int i) const
+    {
+        return map[n2 * l + i];
+    }
+    template <int R>
+    STACKED_DEVICE void
+    put(int const (&h)[R], zc const (&v)[R]) const
+    {
+        zc p[R];
+        double e[R];
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            int const i = h[q] < 0 ? 0 : h[q];
+            p[q]        = psi[i];
+            e[q]        = ekin[i];
+        }
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            if (h[q] >= 0) {
+                hpsi[h[q]] = scale * v[q] + e[q] * p[q];
+            }
+        }
+    }
+};
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* native kernels */
@@ -477,7 +697,8 @@ enum class fft_step
 };
 
 /// Transformations along y and z. A block works on several lines of one band.
-template <fft_step STEP>
+/** PLANES: the buffer A has the order [stick, z] instead of [z, stick]. */
+template <fft_step STEP, bool PLANES = false>
 struct Fft_yz_kernel
 {
     static constexpr int num_threads = 128;
@@ -527,64 +748,247 @@ struct Fft_yz_kernel
     STACKED_DEVICE void
     phase(int stage, int tid, State const& s, void* shm__) const
     {
-        zc* shm              = static_cast<zc*>(shm__);
-        Fft_piece const& p   = s.p;
-        int64_t const n2     = p.n2;
-        int64_t const n1     = p.n1;
-        int const c          = s.is + p.nspin * s.ib;
-        zc* a                = p.a + n2 * p.sphere.num_sticks * c;
-        zc* b                = p.b + n2 * n1 * p.sphere.num_x * c;
-        constexpr int T      = num_threads;
+        zc* shm            = static_cast<zc*>(shm__);
+        Fft_piece const& p = s.p;
+        int const n2       = p.n2;
+        int const n1       = p.n1;
+        int const c        = s.is + p.nspin * s.ib;
+        int const ns       = p.sphere.num_sticks;
+        zc* a              = p.a + static_cast<int64_t>(n2) * ns * c;
+        zc* b              = p.b + static_cast<int64_t>(n2) * n1 * p.sphere.num_x * c;
+        constexpr int T    = num_threads;
+        /* neighbouring lines are neighbours in shared memory */
+        Line_layout const layout{s.num | 1, 1, nullptr};
 
-        if constexpr (STEP == fft_step::z_to_real) {
-            zc const* psi = p.psi + p.ld_psi * s.ib + static_cast<int64_t>(p.ngk) * s.is;
-            fft_stage<1, false, T>(
-                    *p.line2, stage, tid, s.num, shm,
-                    [&](int line, int z) {
-                        int ig = p.sphere.zmap[z + n2 * (s.first + line)];
-                        return ig < 0 ? zc{0, 0} : psi[ig];
-                    },
-                    [&](int line, int z, zc val) { a[z + n2 * (s.first + line)] = val; });
-        }
-        if constexpr (STEP == fft_step::y_to_real) {
+        if constexpr (STEP == fft_step::z_to_real || STEP == fft_step::z_to_recip) {
+            int64_t const c0 = static_cast<int64_t>(p.ngk) * s.is;
+            zc const* psi    = p.psi + p.ld_psi * s.ib + c0;
+            int const* zmap  = p.sphere.zmap + static_cast<int64_t>(n2) * s.first;
+            Regular_access const sticks =
+                    PLANES ? Regular_access{a, s.first, 1, ns} : Regular_access{a, n2 * s.first, n2, 1};
+            /* neighbouring threads should access neighbouring elements of the device memory */
+            bool const first = (stage == 0);
+            if constexpr (STEP == fft_step::z_to_real) {
+                Sparse_access const in{const_cast<zc*>(psi), zmap, n2, 0, 0, 1};
+                if (first || !PLANES) {
+                    fft_stage<1, false, false, T>(*p.line2, stage, tid, s.num, shm, layout, in, sticks);
+                } else {
+                    fft_stage<1, true, false, T>(*p.line2, stage, tid, s.num, shm, layout, in, sticks);
+                }
+            } else {
+                Hpsi_access const out{p.hpsi + p.ld_hpsi * s.ib + c0,
+                                      psi,
+                                      p.ekin,
+                                      1.0 / (static_cast<double>(p.n0) * p.n1 * p.n2),
+                                      zmap,
+                                      n2};
+                if (first && PLANES) {
+                    fft_stage<-1, true, false, T>(*p.line2, stage, tid, s.num, shm, layout, sticks, out);
+                } else {
+                    fft_stage<-1, false, false, T>(*p.line2, stage, tid, s.num, shm, layout, sticks, out);
+                }
+            }
+        } else {
             int const* ymap = p.sphere.ymap + n1 * s.ix;
-            fft_stage<1, true, T>(
-                    *p.line1, stage, tid, s.num, shm,
-                    [&](int line, int y) {
-                        int is = ymap[y];
-                        return is < 0 ? zc{0, 0} : a[s.first + line + n2 * is];
-                    },
-                    [&](int line, int y, zc val) { b[s.first + line + n2 * (y + n1 * s.ix)] = val; });
-        }
-        if constexpr (STEP == fft_step::y_to_recip) {
-            int const* ymap = p.sphere.ymap + n1 * s.ix;
-            fft_stage<-1, true, T>(
-                    *p.line1, stage, tid, s.num, shm,
-                    [&](int line, int y) { return b[s.first + line + n2 * (y + n1 * s.ix)]; },
-                    [&](int line, int y, zc val) {
-                        int is = ymap[y];
-                        if (is >= 0) {
-                            a[s.first + line + n2 * is] = val;
-                        }
-                    });
-        }
-        if constexpr (STEP == fft_step::z_to_recip) {
-            zc const* psi      = p.psi + p.ld_psi * s.ib + static_cast<int64_t>(p.ngk) * s.is;
-            zc* hpsi           = p.hpsi + p.ld_hpsi * s.ib + static_cast<int64_t>(p.ngk) * s.is;
-            double const scale = 1.0 / (static_cast<double>(p.n0) * p.n1 * p.n2);
-            fft_stage<-1, false, T>(
-                    *p.line2, stage, tid, s.num, shm, [&](int line, int z) { return a[z + n2 * (s.first + line)]; },
-                    [&](int line, int z, zc val) {
-                        int ig = p.sphere.zmap[z + n2 * (s.first + line)];
-                        if (ig >= 0) {
-                            hpsi[ig] = scale * val + p.ekin[ig] * psi[ig];
-                        }
-                    });
+            Sparse_access const sticks{a, ymap, 0, s.first, 1, n2};
+            Regular_access const lines{b + static_cast<int64_t>(n2) * n1 * s.ix, s.first, 1, n2};
+            if constexpr (STEP == fft_step::y_to_real) {
+                fft_stage<1, true, false, T>(*p.line1, stage, tid, s.num, shm, layout, sticks, lines);
+            } else {
+                fft_stage<-1, true, false, T>(*p.line1, stage, tid, s.num, shm, layout, lines, sticks);
+            }
         }
     }
 };
 
-/// Transform along x, multiply by the potential, transform back. B is updated in place.
+/// Multiply a wave-function in R points by the potential.
+template <int NSPIN, int R>
+STACKED_DEVICE void
+apply_potential(double const* const* v, int64_t const (&ir)[R], zc (&a)[NSPIN][R])
+{
+    double u[NSPIN * NSPIN][R];
+    STACKED_UNROLL
+    for (int i = 0; i < NSPIN * NSPIN; i++) {
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            u[i][q] = v[i][ir[q]];
+        }
+    }
+    STACKED_UNROLL
+    for (int q = 0; q < R; q++) {
+        if constexpr (NSPIN == 1) {
+            a[0][q] = u[0][q] * a[0][q];
+        } else {
+            zc const up = a[0][q];
+            zc const dn = a[1][q];
+            a[0][q]     = u[0][q] * up + zc{u[2][q], -u[3][q]} * dn;
+            a[1][q]     = u[1][q] * dn + zc{u[2][q], u[3][q]} * up;
+        }
+    }
+}
+
+/// Density of one band in R points: add what is in sum, put the result there or to the device memory.
+template <int NSPIN, int R>
+STACKED_DEVICE void
+add_to_density(double w, zc const (&a)[NSPIN][R], bool first, bool save, double* const (&sum)[R], int sum_size,
+               double* rho, int64_t nr, int64_t const (&ir)[R])
+{
+    STACKED_UNROLL
+    for (int q = 0; q < R; q++) {
+        double d[NSPIN * NSPIN];
+        d[0] = w * norm2(a[0][q]);
+        if constexpr (NSPIN == 2) {
+            zc const c = a[0][q] * conj(a[1][q]);
+            d[1]       = w * norm2(a[1][q]);
+            d[2]       = 2 * w * c.x;
+            d[3]       = -2 * w * c.y;
+        }
+        STACKED_UNROLL
+        for (int i = 0; i < NSPIN * NSPIN; i++) {
+            if (!first) {
+                d[i] += sum[q][sum_size * i];
+            }
+            if (save) {
+                rho[ir[q] + nr * i] = d[i];
+            } else {
+                sum[q][sum_size * i] = d[i];
+            }
+        }
+    }
+}
+
+/// Transform lines along x, multiply by the potential, transform back: phase ph of 2 * num_stages - 1.
+/** Input and output are described by b; row(line) is the position of the line in the box. */
+template <int NSPIN, bool LINE_FAST, int T, typename Row>
+STACKED_DEVICE void
+fft_x_local(Fft_piece const& p, int ph, int tid, int num_lines, zc* shm, int spin_size, Line_layout const& layout,
+            Sparse_access const (&b)[NSPIN], Row const& row)
+{
+    Fft_line const& f = *p.line0;
+    int const last    = f.num_stages - 1;
+
+    if (ph < last) {
+        STACKED_UNROLL
+        for (int is = 0; is < NSPIN; is++) {
+            fft_stage<1, true, false, T>(f, ph, tid, num_lines, shm + spin_size * is, layout, b[is], No_access{});
+        }
+        return;
+    }
+    if (ph > last) {
+        STACKED_UNROLL
+        for (int is = 0; is < NSPIN; is++) {
+            fft_stage_back<T>(f, 2 * last - ph, tid, num_lines, shm + spin_size * is, layout, b[is]);
+        }
+        return;
+    }
+    /* the last stage to real space and the first stage back have the same elements in hand */
+    with_radix(f.stage[last].radix, [&](auto r) {
+        constexpr int R        = decltype(r)::value;
+        int const nb           = f.stage[last].count;
+        int const count        = nb * num_lines;
+        int const fast         = LINE_FAST ? num_lines : nb;
+        unsigned int const inv = reciprocal(fast);
+        for (int t = tid; t < count; t += T) {
+            int const slow = divide(t, inv);
+            int const line = LINE_FAST ? t - slow * fast : slow;
+            int const base = R * (LINE_FAST ? slow : t - slow * fast);
+            zc* const s    = shm + layout.first(line);
+            int64_t ir[R];
+            int64_t const r0 = row(line);
+            STACKED_UNROLL
+            for (int q = 0; q < R; q++) {
+                ir[q] = r0 + f.index[base + q];
+            }
+            zc a[NSPIN][R];
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    a[is][q] = last == 0 ? b[is].get(b[is].find(line, base + q))
+                                         : s[spin_size * is + layout.element * (base + q)];
+                }
+                Dft<1, R>::apply(a[is]);
+            }
+            apply_potential<NSPIN>(p.v, ir, a);
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                Dft<-1, R>::apply(a[is]);
+                if (last == 0) {
+                    int h[R];
+                    STACKED_UNROLL
+                    for (int q = 0; q < R; q++) {
+                        h[q] = b[is].find(line, base + q);
+                    }
+                    b[is].put(h, a[is]);
+                } else {
+                    STACKED_UNROLL
+                    for (int q = 0; q < R; q++) {
+                        s[spin_size * is + layout.element * (base + q)] = a[is][q];
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Transform lines of the band ib along x and add up the density.
+/** The running sum is kept in shared memory; the last band puts it to the device memory. */
+template <int NSPIN, bool LINE_FAST, int T, typename Row>
+STACKED_DEVICE void
+fft_x_density(Fft_piece const& p, int ib, int stage, int tid, int num_lines, zc* shm, int spin_size,
+              Line_layout const& layout, Sparse_access const (&b)[NSPIN], Row const& row)
+{
+    Fft_line const& f = *p.line0;
+    int const last    = f.num_stages - 1;
+
+    if (stage < last) {
+        STACKED_UNROLL
+        for (int is = 0; is < NSPIN; is++) {
+            fft_stage<1, true, false, T>(f, stage, tid, num_lines, shm + spin_size * is, layout, b[is], No_access{});
+        }
+        return;
+    }
+    double* const sum = reinterpret_cast<double*>(shm + spin_size * NSPIN);
+    int64_t const nr  = static_cast<int64_t>(p.n0) * p.n1 * p.n2;
+    double const w    = p.weight[ib];
+    with_radix(f.stage[last].radix, [&](auto r) {
+        constexpr int R        = decltype(r)::value;
+        int const nb           = f.stage[last].count;
+        int const count        = nb * num_lines;
+        int const fast         = LINE_FAST ? num_lines : nb;
+        unsigned int const inv = reciprocal(fast);
+        for (int t = tid; t < count; t += T) {
+            int const slow = divide(t, inv);
+            int const line = LINE_FAST ? t - slow * fast : slow;
+            int const base = R * (LINE_FAST ? slow : t - slow * fast);
+            int const pos  = layout.first(line);
+            int64_t ir[R];
+            int64_t const r0 = row(line);
+            STACKED_UNROLL
+            for (int q = 0; q < R; q++) {
+                ir[q] = r0 + f.index[base + q];
+            }
+            zc a[NSPIN][R];
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                STACKED_UNROLL
+                for (int q = 0; q < R; q++) {
+                    a[is][q] = last == 0 ? b[is].get(b[is].find(line, base + q))
+                                         : shm[pos + spin_size * is + layout.element * (base + q)];
+                }
+                Dft<1, R>::apply(a[is]);
+            }
+            double* d[R];
+            STACKED_UNROLL
+            for (int q = 0; q < R; q++) {
+                d[q] = sum + pos + layout.element * (base + q);
+            }
+            add_to_density<NSPIN>(w, a, ib == 0, ib == p.nband - 1, d, spin_size, p.rho, nr, ir);
+        }
+    });
+}
+
+/// Lines along x of one band, which are neighbours along z: potential. B is updated in place.
 template <int NSPIN>
 struct Fft_x_local_kernel
 {
@@ -622,94 +1026,25 @@ struct Fft_x_local_kernel
     STACKED_DEVICE void
     phase(int ph, int tid, State const& s, void* shm__) const
     {
-        zc* shm            = static_cast<zc*>(shm__);
         Fft_piece const& p = s.p;
-        Fft_line const& f  = *p.line0;
-        int64_t const n2   = p.n2;
-        int64_t const n1   = p.n1;
-        int64_t const nbuf = n2 * n1 * p.sphere.num_x;
-        /* element [0, ix = 0] of this set of lines */
-        zc* b              = p.b + nbuf * NSPIN * s.ib + s.first + n2 * s.y;
-        int const last     = f.num_stages - 1;
-        constexpr int T    = num_threads;
-
-        auto load = [&](int is, int line, int x) {
-            int ix = p.sphere.xmap[x];
-            return ix < 0 ? zc{0, 0} : b[line + n2 * n1 * ix + nbuf * is];
-        };
-        auto store = [&](int is, int line, int x, zc val) {
-            int ix = p.sphere.xmap[x];
-            if (ix >= 0) {
-                b[line + n2 * n1 * ix + nbuf * is] = val;
-            }
-        };
-
-        if (ph < last) {
-            for (int is = 0; is < NSPIN; is++) {
-                fft_stage<1, true, T>(
-                        f, ph, tid, s.num, shm + fft_block_points * is,
-                        [&](int line, int x) { return load(is, line, x); }, [](int, int, zc) {});
-            }
-        } else if (ph > last) {
-            for (int is = 0; is < NSPIN; is++) {
-                fft_stage_back<T>(f, 2 * last - ph, tid, s.num, shm + fft_block_points * is,
-                                  [&](int line, int x, zc val) { store(is, line, x, val); });
-            }
-        } else {
-            /* the last stage to real space and the first stage back have the same elements in hand */
-            int const n   = f.n;
-            int const num = s.num;
-            with_radix(f.radix[last], [&](auto r) {
-                constexpr int R = decltype(r)::value;
-                int const nb    = n / R;
-                int const count = nb * num;
-                for (int t = tid; t < count; t += T) {
-                    int const line = t / nb;
-                    int const base = (t % nb) * R;
-                    zc a[NSPIN][R];
-                    STACKED_UNROLL
-                    for (int is = 0; is < NSPIN; is++) {
-                        STACKED_UNROLL
-                        for (int q = 0; q < R; q++) {
-                            a[is][q] = last == 0 ? load(is, line, base + q)
-                                                 : shm[fft_block_points * is + line + num * (base + q)];
-                        }
-                        Dft<1, R>::apply(a[is]);
-                    }
-                    int64_t const r0 = p.n0 * (s.y + n1 * (s.first + line));
-                    STACKED_UNROLL
-                    for (int q = 0; q < R; q++) {
-                        int64_t const ir = r0 + f.index[base + q];
-                        if constexpr (NSPIN == 1) {
-                            a[0][q] = p.v[0][ir] * a[0][q];
-                        } else {
-                            zc const up = a[0][q];
-                            zc const dn = a[1][q];
-                            double const vx = p.v[2][ir];
-                            double const vy = p.v[3][ir];
-                            a[0][q]         = p.v[0][ir] * up + zc{vx, -vy} * dn;
-                            a[1][q]         = p.v[1][ir] * dn + zc{vx, vy} * up;
-                        }
-                    }
-                    STACKED_UNROLL
-                    for (int is = 0; is < NSPIN; is++) {
-                        Dft<-1, R>::apply(a[is]);
-                        STACKED_UNROLL
-                        for (int q = 0; q < R; q++) {
-                            if (last == 0) {
-                                store(is, line, base + q, a[is][q]);
-                            } else {
-                                shm[fft_block_points * is + line + num * (base + q)] = a[is][q];
-                            }
-                        }
-                    }
-                }
-            });
+        int const n01      = p.n2 * p.n1;
+        Sparse_access b[NSPIN];
+        STACKED_UNROLL
+        for (int is = 0; is < NSPIN; is++) {
+            b[is] = Sparse_access{p.b + static_cast<int64_t>(n01) * p.sphere.num_x * (NSPIN * s.ib + is),
+                                  p.sphere.xmap,
+                                  0,
+                                  s.first + p.n2 * s.y,
+                                  1,
+                                  n01};
         }
+        fft_x_local<NSPIN, false, num_threads>(
+                p, ph, tid, s.num, static_cast<zc*>(shm__), fft_block_points, Line_layout{s.num | 1, 1, nullptr}, b,
+                [&](int line) { return p.n0 * (s.y + static_cast<int64_t>(p.n1) * (s.first + line)); });
     }
 };
 
-/// Transform along x and add up the density of all bands of a piece.
+/// Lines along x, which are neighbours along z: density of all bands of a piece.
 /** The sum goes to a separate array per piece. They are added to the final density in the order of jobs by
  *  Rho_sum_kernel: there are no races, no atomics and the result does not depend on what else is in the batch. */
 template <int NSPIN>
@@ -745,88 +1080,158 @@ struct Fft_x_density_kernel
     STACKED_DEVICE void
     phase(int ph, int tid, State const& s, void* shm__) const
     {
-        zc* shm            = static_cast<zc*>(shm__);
         Fft_piece const& p = s.p;
-        Fft_line const& f  = *p.line0;
-        int64_t const n2   = p.n2;
-        int64_t const n1   = p.n1;
-        int64_t const nbuf = n2 * n1 * p.sphere.num_x;
-        int const last     = f.num_stages - 1;
-        int const ib       = ph / f.num_stages;
-        int const stage    = ph % f.num_stages;
-        zc const* b        = p.b + nbuf * NSPIN * ib + s.first + n2 * s.y;
-        /* running sum of the density */
-        double* sum        = reinterpret_cast<double*>(shm + fft_block_points * NSPIN);
-        constexpr int T    = num_threads;
-
-        auto load = [&](int is, int line, int x) {
-            int ix = p.sphere.xmap[x];
-            return ix < 0 ? zc{0, 0} : b[line + n2 * n1 * ix + nbuf * is];
-        };
-
-        if (stage < last) {
-            for (int is = 0; is < NSPIN; is++) {
-                fft_stage<1, true, T>(
-                        f, stage, tid, s.num, shm + fft_block_points * is,
-                        [&](int line, int x) { return load(is, line, x); }, [](int, int, zc) {});
-            }
-            return;
+        int const n01      = p.n2 * p.n1;
+        int const ns       = p.line0->num_stages;
+        int const ib       = ph / ns;
+        Sparse_access b[NSPIN];
+        STACKED_UNROLL
+        for (int is = 0; is < NSPIN; is++) {
+            b[is] = Sparse_access{p.b + static_cast<int64_t>(n01) * p.sphere.num_x * (NSPIN * ib + is),
+                                  p.sphere.xmap,
+                                  0,
+                                  s.first + p.n2 * s.y,
+                                  1,
+                                  n01};
         }
-        double const w    = p.weight[ib];
-        bool const save   = (ib == p.nband - 1);
-        int64_t const nr  = static_cast<int64_t>(p.n0) * n1 * n2;
-        int const num     = s.num;
-        int const n       = f.n;
-        with_radix(f.radix[last], [&](auto r) {
-            constexpr int R = decltype(r)::value;
-            int const nb    = n / R;
-            int const count = nb * num;
-            for (int t = tid; t < count; t += T) {
-                int const line = t / nb;
-                int const base = (t % nb) * R;
-                zc a[NSPIN][R];
-                STACKED_UNROLL
-                for (int is = 0; is < NSPIN; is++) {
-                    STACKED_UNROLL
-                    for (int q = 0; q < R; q++) {
-                        a[is][q] =
-                                last == 0 ? load(is, line, base + q) : shm[fft_block_points * is + line + num * (base + q)];
-                    }
-                    Dft<1, R>::apply(a[is]);
-                }
-                int64_t const r0 = p.n0 * (s.y + n1 * (s.first + line));
-                STACKED_UNROLL
-                for (int q = 0; q < R; q++) {
-                    int const pos    = line + num * (base + q);
-                    int64_t const ir = r0 + f.index[base + q];
-                    double d[NSPIN * NSPIN];
-                    d[0] = w * norm2(a[0][q]);
-                    if constexpr (NSPIN == 2) {
-                        zc const c = a[0][q] * conj(a[1][q]);
-                        d[1]       = w * norm2(a[1][q]);
-                        d[2]       = 2 * w * c.x;
-                        d[3]       = -2 * w * c.y;
-                    }
-                    STACKED_UNROLL
-                    for (int i = 0; i < NSPIN * NSPIN; i++) {
-                        if (ib > 0) {
-                            d[i] += sum[pos + fft_block_points * i];
-                        }
-                        if (save) {
-                            p.rho[ir + nr * i] = d[i];
-                        } else {
-                            sum[pos + fft_block_points * i] = d[i];
-                        }
-                    }
-                }
-            }
-        });
+        fft_x_density<NSPIN, false, num_threads>(
+                p, ib, ph - ns * ib, tid, s.num, static_cast<zc*>(shm__), fft_block_points,
+                Line_layout{s.num | 1, 1, nullptr}, b,
+                [&](int line) { return p.n0 * (s.y + static_cast<int64_t>(p.n1) * (s.first + line)); });
     }
 };
 
-/// Shared memory of the density kernel in complex numbers: wave-functions and running sums.
-template <int NSPIN>
-constexpr int fft_density_shared = fft_block_points * NSPIN + fft_block_points * NSPIN * NSPIN / 2;
+/// A plane z = const of one band: along y and x to real space, potential, and back.
+/** A[stick, z] is updated in place. The plane has the size width * n1 in shared memory. After the transform along y
+ *  the lines along x are in permuted order; they never have to be sorted because the way back is the exact adjoint. */
+template <int NSPIN, int T>
+struct Fft_plane_local_kernel
+{
+    static constexpr int num_threads = T;
+
+    Fft_piece const* pieces;
+    int const* prefix;
+    int num_pieces;
+
+    struct State
+    {
+        Fft_piece p;
+        int ib;
+        int z;
+    };
+
+    STACKED_DEVICE int
+    begin(int block, State& s) const
+    {
+        int i = find_job(prefix, num_pieces, block);
+        s.p   = pieces[i];
+        block -= prefix[i];
+        s.ib = block / s.p.n2;
+        s.z  = block % s.p.n2;
+        return 2 * (s.p.line1->num_stages + s.p.line0->num_stages) - 1;
+    }
+
+    STACKED_DEVICE void
+    phase(int ph, int tid, State const& s, void* shm__) const
+    {
+        zc* shm            = static_cast<zc*>(shm__);
+        Fft_piece const& p = s.p;
+        int const size     = p.width * p.n1;
+        int const ns       = p.sphere.num_sticks;
+        int const s1       = p.line1->num_stages;
+        int const s0       = p.line0->num_stages;
+        zc* a              = p.a + static_cast<int64_t>(ns) * (s.z + p.n2 * (NSPIN * s.ib));
+
+        if (ph < s1 || ph >= s1 + 2 * s0 - 1) {
+            Line_layout const layout{p.width, 0, p.sphere.xlist};
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                Sparse_access const sticks{a + static_cast<int64_t>(ns) * p.n2 * is, p.sphere.ymap, p.n1, 0, 0, 1};
+                if (ph < s1) {
+                    fft_stage<1, true, true, T>(*p.line1, ph, tid, p.sphere.num_x, shm + size * is, layout, sticks,
+                                                No_access{});
+                } else {
+                    fft_stage_back<T>(*p.line1, 2 * (s1 + s0) - 2 - ph, tid, p.sphere.num_x, shm + size * is, layout,
+                                      sticks);
+                }
+            }
+        } else {
+            Sparse_access b[NSPIN];
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                b[is] = Sparse_access{shm + size * is, p.sphere.xself, 0, 0, p.width, 1};
+            }
+            fft_x_local<NSPIN, true, T>(
+                    p, ph - s1, tid, p.n1, shm, size, Line_layout{1, p.width, nullptr}, b,
+                    [&](int line) { return p.n0 * (p.line1->index[line] + static_cast<int64_t>(p.n1) * s.z); });
+        }
+    }
+};
+
+/// A plane z = const of all bands of a piece: along y and x to real space, density.
+template <int NSPIN, int T>
+struct Fft_plane_density_kernel
+{
+    static constexpr int num_threads = T;
+
+    Fft_piece const* pieces;
+    int const* prefix;
+    int num_pieces;
+
+    struct State
+    {
+        Fft_piece p;
+        int z;
+    };
+
+    STACKED_DEVICE int
+    begin(int block, State& s) const
+    {
+        int i = find_job(prefix, num_pieces, block);
+        s.p   = pieces[i];
+        s.z   = block - prefix[i];
+        return s.p.nband * (s.p.line1->num_stages + s.p.line0->num_stages);
+    }
+
+    STACKED_DEVICE void
+    phase(int ph, int tid, State const& s, void* shm__) const
+    {
+        zc* shm            = static_cast<zc*>(shm__);
+        Fft_piece const& p = s.p;
+        int const size     = p.width * p.n1;
+        int const ns       = p.sphere.num_sticks;
+        int const s1       = p.line1->num_stages;
+        int const s0       = p.line0->num_stages;
+        int const ib       = ph / (s1 + s0);
+        int const stage    = ph - ib * (s1 + s0);
+
+        if (stage < s1) {
+            zc* a = p.a + static_cast<int64_t>(ns) * (s.z + p.n2 * (NSPIN * ib));
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                Sparse_access const sticks{a + static_cast<int64_t>(ns) * p.n2 * is, p.sphere.ymap, p.n1, 0, 0, 1};
+                fft_stage<1, true, true, T>(*p.line1, stage, tid, p.sphere.num_x, shm + size * is,
+                                            Line_layout{p.width, 0, p.sphere.xlist}, sticks, No_access{});
+            }
+        } else {
+            Sparse_access b[NSPIN];
+            STACKED_UNROLL
+            for (int is = 0; is < NSPIN; is++) {
+                b[is] = Sparse_access{shm + size * is, p.sphere.xself, 0, 0, p.width, 1};
+            }
+            fft_x_density<NSPIN, true, T>(
+                    p, ib, stage - s1, tid, p.n1, shm, size, Line_layout{1, p.width, nullptr}, b,
+                    [&](int line) { return p.n0 * (p.line1->index[line] + static_cast<int64_t>(p.n1) * s.z); });
+        }
+    }
+};
+
+/// Shared memory of a kernel in complex numbers: wave-functions and running sums of the density.
+STACKED_CONSTEXPR int
+fft_shared_size(int points, int nspin, bool density)
+{
+    return points * nspin + (density ? (points * nspin * nspin + 1) / 2 : 0);
+}
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* sum of the densities of pieces */
