@@ -28,6 +28,10 @@ behave in the same way. `S|phi>` is never computed: `H` and `S` are written with
 - After `diagonalize()` the wave-functions are on the device. Call `wave_functions_to_host()` before forces and
   stress, and `wave_functions_to_device()` if they were changed on the host. `update_geometry()` and then
   `set_potential()` must be called when atoms or the lattice have moved; wave-functions are kept.
+- These functions have two halves: `prepare_...()`, `unpack_...()` and `finish_valence()` work on the host only and may
+  run in any thread; `upload()`, `fetch_wave_functions()` and `to_device()` use the backend. The stream calls the first
+  ones in the worker threads, so that the thread of the device does not compute anything.
+- Projectors stay on the device if it has enough free memory, otherwise they are sent again in each call.
 - Not supported: full potential, meta-GGA, the "exact" solver, `gamma_point = true` (set it to false: the results are
   the same), Hubbard correction with non-collinear magnetism.
 
@@ -43,6 +47,8 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 - Stacks: bands are computed when half of the active crystals is ready (`--min_stack`), density when all crystals of the
   last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
   nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more
+  active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.
 - Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
   The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
   always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
@@ -69,3 +75,9 @@ Without a GPU, `-DSIRIUS_STACKED_CUDA_STANDIN=ON` builds the same source as plai
          apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp -lcublas -lcufft -lcusolver -o test_stacked_backend
     ./test_stacked_backend --bench
     SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas ./test_stacked_backend --no_tests --bench
+
+The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DSIRIUS_USE_FP32=OFF`, target
+`sirius.stream`; SpFFT and SPLA must have been built with CUDA, but the engine does not use them on the device.
+
+`apps/stacked/gh200_first_run.sh` does all of this on a machine with a GPU: test, benchmark, comparison with the CPU and
+the stream with 64 and 256 crystals and 1, 18 and 72 host threads. It writes one log file (`--help`).

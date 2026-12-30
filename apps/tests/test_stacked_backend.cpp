@@ -1265,6 +1265,47 @@ struct Bench_options
     int repeat;
 };
 
+/// Rate of copies between ordinary host memory and the device, in the sizes which the stream uses.
+void
+benchmark_copies(Backend& b__, int repeat__)
+{
+    std::printf("\n%-34s %14s %14s\n", "copies of ordinary memory", "to device", "to host [GB/s]");
+    for (size_t kb : {16, 256, 1024, 8192, 65536, 262144}) {
+        size_t bytes = kb << 10;
+        if (b__.available() < bytes + bytes / 4) {
+            break;
+        }
+        /* small arrays are sent many at a time as in the real program */
+        size_t total = std::max(bytes, size_t(64) << 20);
+        if (b__.available() < total + total / 4) {
+            total = bytes;
+        }
+        size_t const n = total / bytes;
+        std::vector<char> host(total, 1);
+        Device_array<char> dev(b__, total);
+        double best[] = {1e10, 1e10};
+        for (int i = 0; i <= repeat__; i++) {
+            for (int dir : {0, 1}) {
+                char dummy;
+                b__.copy_to_host(&dummy, dev.data(), 1);
+                auto t0 = std::chrono::steady_clock::now();
+                for (size_t j = 0; j < n; j++) {
+                    if (dir == 0) {
+                        b__.copy_to_device(dev.data() + j * bytes, &host[j * bytes], bytes);
+                    } else {
+                        b__.copy_to_host(&host[j * bytes], dev.data() + j * bytes, bytes);
+                    }
+                }
+                b__.copy_to_host(&dummy, dev.data(), 1);
+                best[dir] = std::min(best[dir],
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+        std::printf("%8zu x %8zu KB %27.2f %14.2f\n", n, kb, total / best[0] / 1e9, total / best[1] / 1e9);
+        std::fflush(stdout);
+    }
+}
+
 /// Kernels for crystals of about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors.
 static void
 benchmark_stacked(Backend& b__, Bench_options o__)
@@ -1570,6 +1611,7 @@ main(int argn, char** argv)
             if (args.exist("crystals")) {
                 crystals = {args.value<int>("crystals")};
             }
+            benchmark_copies(*backend, args.value<int>("repeat", 5));
             for (int c : crystals) {
                 try {
                     benchmark_stacked(*backend, {c, args.value<int>("kpoints", 30), args.value<int>("bands", 60),
