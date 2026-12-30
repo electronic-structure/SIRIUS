@@ -426,6 +426,8 @@ Crystal::create_context()
 
     comm_ = std::make_unique<mpi::Communicator>(mpi::Communicator::self().duplicate());
     ctx_  = std::make_unique<Simulation_context>(in, *comm_);
+    /* the engine makes them on the device; for all atoms they are as large as the wave-functions */
+    ctx_->store_beta_projectors(false);
 
     auto& inp = ctx_->cfg().parameters();
     if (inp.gamma_point() && !(inp.ngridk()[0] * inp.ngridk()[1] * inp.ngridk()[2] == 1)) {

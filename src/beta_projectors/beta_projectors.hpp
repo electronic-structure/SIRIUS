@@ -100,7 +100,7 @@ class Beta_projectors : public Beta_projectors_base<T>
 
         // TODO: can be improved... nlcglib might ask for beta coefficients on host,
         // create them such that they are there in any case
-        if (true) { // current implementation: store all beta-projectors in host memory
+        if (ctx__.store_beta_projectors()) { // default: store all beta-projectors in host memory
             this->pw_coeffs_all_atoms_ = mdarray<std::complex<T>, 3>({this->num_gkvec_loc(), this->num_beta(), 1});
             for (int ichunk = 0; ichunk < this->num_chunks(); ichunk++) {
                 /* wrap chunk of beta-projectors */

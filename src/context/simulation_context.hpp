@@ -249,6 +249,9 @@ class Simulation_context : public Simulation_parameters
     /// Phase factors for atom types.
     mdarray<std::complex<double>, 2> phase_factors_t_;
 
+    /// Keep beta-projectors of all atoms in memory.
+    bool store_beta_projectors_{true};
+
     /// Lattice coordinats of G-vectors in a GPU-friendly ordering.
     mdarray<int, 2> gvec_coord_;
 
@@ -607,6 +610,19 @@ class Simulation_context : public Simulation_parameters
             re__[i]    = are * pz[z] - aim * pz[z + 1];
             im__[i]    = are * pz[z + 1] + aim * pz[z];
         }
+    }
+
+    /// False if beta-projectors of all atoms are not kept by k-points, but generated when they are needed.
+    bool
+    store_beta_projectors() const
+    {
+        return store_beta_projectors_;
+    }
+
+    void
+    store_beta_projectors(bool store__)
+    {
+        store_beta_projectors_ = store__;
     }
 
     inline auto const&
