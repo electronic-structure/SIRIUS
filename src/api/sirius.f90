@@ -44,9 +44,16 @@ type sirius_H0_handler
     type(C_PTR) :: handler_ptr_ = C_NULL_PTR
 end type
 
+!> @brief Opaque wrapper for the extrapolation between molecular dynamics steps.
+type sirius_md_extrapolation_handler
+    private
+    type(C_PTR) :: handler_ptr_ = C_NULL_PTR
+end type
+
 !> @brief Free any of the SIRIUS handlers (context, ground state or k-points).
 interface sirius_free_handler
-    module procedure sirius_free_handler_ctx, sirius_free_handler_ks, sirius_free_handler_dft, sirius_free_handler_H0
+    module procedure sirius_free_handler_ctx, sirius_free_handler_ks, sirius_free_handler_dft, sirius_free_handler_H0, &
+        sirius_free_handler_md
 end interface
 
 contains
@@ -7413,6 +7420,145 @@ call sirius_get_xc_geometry_derivatives_aux(gs_handler_ptr,num_atoms_ptr,atoms_p
 &lattice_ptr,error_code_ptr)
 end subroutine sirius_get_xc_geometry_derivatives
 
+!
+!> @brief Create an object for the extrapolation of wave-functions and density between molecular dynamics steps.
+!> @param [out] md_handler Handler of the newly created MD extrapolation object.
+!> @param [in] wave_functions Extrapolate wave-functions and subspace Hamiltonian; otherwise the last wave-functions are used (default is true).
+!> @param [in] density Extrapolate density and magnetization instead of computing them from the wave-functions (default is false).
+!> @param [out] error_code Error code.
+subroutine sirius_create_md_extrapolation(md_handler,wave_functions,density,error_code)
+implicit none
+!
+type(sirius_md_extrapolation_handler), target, intent(out) :: md_handler
+logical, optional, target, intent(in) :: wave_functions
+logical, optional, target, intent(in) :: density
+integer, optional, target, intent(out) :: error_code
+!
+type(C_PTR) :: md_handler_ptr
+type(C_PTR) :: wave_functions_ptr
+logical(C_BOOL), target :: wave_functions_c_type
+type(C_PTR) :: density_ptr
+logical(C_BOOL), target :: density_c_type
+type(C_PTR) :: error_code_ptr
+!
+interface
+subroutine sirius_create_md_extrapolation_aux(md_handler,wave_functions,density,&
+&error_code)&
+&bind(C, name="sirius_create_md_extrapolation")
+use, intrinsic :: ISO_C_BINDING
+type(C_PTR), value :: md_handler
+type(C_PTR), value :: wave_functions
+type(C_PTR), value :: density
+type(C_PTR), value :: error_code
+end subroutine
+end interface
+!
+md_handler_ptr = C_NULL_PTR
+md_handler_ptr = C_LOC(md_handler%handler_ptr_)
+wave_functions_ptr = C_NULL_PTR
+if (present(wave_functions)) then
+wave_functions_c_type = wave_functions
+wave_functions_ptr = C_LOC(wave_functions_c_type)
+endif
+density_ptr = C_NULL_PTR
+if (present(density)) then
+density_c_type = density
+density_ptr = C_LOC(density_c_type)
+endif
+error_code_ptr = C_NULL_PTR
+if (present(error_code)) then
+error_code_ptr = C_LOC(error_code)
+endif
+call sirius_create_md_extrapolation_aux(md_handler_ptr,wave_functions_ptr,density_ptr,&
+&error_code_ptr)
+end subroutine sirius_create_md_extrapolation
+
+!
+!> @brief Store the converged ground state of the current time step.
+!> @details
+!> Must be called before the atoms are moved.
+!> @param [in] md_handler MD extrapolation handler.
+!> @param [in] gs_handler Ground state handler.
+!> @param [out] error_code Error code.
+subroutine sirius_md_store(md_handler,gs_handler,error_code)
+implicit none
+!
+type(sirius_md_extrapolation_handler), target, intent(in) :: md_handler
+type(sirius_ground_state_handler), target, intent(in) :: gs_handler
+integer, optional, target, intent(out) :: error_code
+!
+type(C_PTR) :: md_handler_ptr
+type(C_PTR) :: gs_handler_ptr
+type(C_PTR) :: error_code_ptr
+!
+interface
+subroutine sirius_md_store_aux(md_handler,gs_handler,error_code)&
+&bind(C, name="sirius_md_store")
+use, intrinsic :: ISO_C_BINDING
+type(C_PTR), value :: md_handler
+type(C_PTR), value :: gs_handler
+type(C_PTR), value :: error_code
+end subroutine
+end interface
+!
+md_handler_ptr = C_NULL_PTR
+md_handler_ptr = C_LOC(md_handler%handler_ptr_)
+gs_handler_ptr = C_NULL_PTR
+gs_handler_ptr = C_LOC(gs_handler%handler_ptr_)
+error_code_ptr = C_NULL_PTR
+if (present(error_code)) then
+error_code_ptr = C_LOC(error_code)
+endif
+call sirius_md_store_aux(md_handler_ptr,gs_handler_ptr,error_code_ptr)
+end subroutine sirius_md_store
+
+!
+!> @brief Generate the initial guess (wave-functions, density and potential) for the new atomic positions.
+!> @details
+!> Must be called after sirius_update_ground_state().
+!> @param [in] md_handler MD extrapolation handler.
+!> @param [in] gs_handler Ground state handler.
+!> @param [out] done False if the wave-functions were not extrapolated; the subspace has to be initialized by the caller.
+!> @param [out] error_code Error code.
+subroutine sirius_md_extrapolate(md_handler,gs_handler,done,error_code)
+implicit none
+!
+type(sirius_md_extrapolation_handler), target, intent(in) :: md_handler
+type(sirius_ground_state_handler), target, intent(in) :: gs_handler
+logical, target, intent(out) :: done
+integer, optional, target, intent(out) :: error_code
+!
+type(C_PTR) :: md_handler_ptr
+type(C_PTR) :: gs_handler_ptr
+type(C_PTR) :: done_ptr
+logical(C_BOOL), target :: done_c_type
+type(C_PTR) :: error_code_ptr
+!
+interface
+subroutine sirius_md_extrapolate_aux(md_handler,gs_handler,done,error_code)&
+&bind(C, name="sirius_md_extrapolate")
+use, intrinsic :: ISO_C_BINDING
+type(C_PTR), value :: md_handler
+type(C_PTR), value :: gs_handler
+type(C_PTR), value :: done
+type(C_PTR), value :: error_code
+end subroutine
+end interface
+!
+md_handler_ptr = C_NULL_PTR
+md_handler_ptr = C_LOC(md_handler%handler_ptr_)
+gs_handler_ptr = C_NULL_PTR
+gs_handler_ptr = C_LOC(gs_handler%handler_ptr_)
+done_ptr = C_NULL_PTR
+done_ptr = C_LOC(done_c_type)
+error_code_ptr = C_NULL_PTR
+if (present(error_code)) then
+error_code_ptr = C_LOC(error_code)
+endif
+call sirius_md_extrapolate_aux(md_handler_ptr,gs_handler_ptr,done_ptr,error_code_ptr)
+done = done_c_type
+end subroutine sirius_md_extrapolate
+
 
 subroutine sirius_free_handler_ctx(handler, error_code)
     implicit none
@@ -7441,5 +7587,12 @@ subroutine sirius_free_handler_H0(handler, error_code)
     integer, optional, target, intent(out) :: error_code
     call sirius_free_object_handler(handler%handler_ptr_, error_code)
 end subroutine sirius_free_handler_H0
+
+subroutine sirius_free_handler_md(handler, error_code)
+    implicit none
+    type(sirius_md_extrapolation_handler), intent(inout) :: handler
+    integer, optional, target, intent(out) :: error_code
+    call sirius_free_object_handler(handler%handler_ptr_, error_code)
+end subroutine sirius_free_handler_md
 
 end module

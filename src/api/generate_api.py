@@ -49,6 +49,10 @@ type_info = {
     'H0_handler' : {
         'f_type' : 'type(sirius_H0_handler)',
         'c_type' : 'type(C_PTR)'
+    },
+    'md_handler' : {
+        'f_type' : 'type(sirius_md_extrapolation_handler)',
+        'c_type' : 'type(C_PTR)'
     }
 }
 
@@ -189,7 +193,7 @@ class Argument:
                 out.write(f'{self.name()}_c_type = {self.name()}\n')
             if self.attr().pass_by() == 'ptr':
                 out.write(f'{self.name()}_ptr = C_LOC({self.name()}_c_type)\n')
-        elif self.type_id() in ['gs_handler', 'ks_handler', 'ctx_handler']:
+        elif self.type_id() in ['gs_handler', 'ks_handler', 'ctx_handler', 'md_handler']:
             if self.attr().pass_by() == 'ptr':
                 out.write(f'{self.name()}_ptr = C_LOC({self.name()}%handler_ptr_)\n')
         else:
@@ -419,9 +423,16 @@ type sirius_H0_handler
     type(C_PTR) :: handler_ptr_ = C_NULL_PTR
 end type
 
+!> @brief Opaque wrapper for the extrapolation between molecular dynamics steps.
+type sirius_md_extrapolation_handler
+    private
+    type(C_PTR) :: handler_ptr_ = C_NULL_PTR
+end type
+
 !> @brief Free any of the SIRIUS handlers (context, ground state or k-points).
 interface sirius_free_handler
-    module procedure sirius_free_handler_ctx, sirius_free_handler_ks, sirius_free_handler_dft, sirius_free_handler_H0
+    module procedure sirius_free_handler_ctx, sirius_free_handler_ks, sirius_free_handler_dft, sirius_free_handler_H0, &
+        sirius_free_handler_md
 end interface
 
 contains
@@ -484,6 +495,13 @@ subroutine sirius_free_handler_H0(handler, error_code)
     integer, optional, target, intent(out) :: error_code
     call sirius_free_object_handler(handler%handler_ptr_, error_code)
 end subroutine sirius_free_handler_H0
+
+subroutine sirius_free_handler_md(handler, error_code)
+    implicit none
+    type(sirius_md_extrapolation_handler), intent(inout) :: handler
+    integer, optional, target, intent(out) :: error_code
+    call sirius_free_object_handler(handler%handler_ptr_, error_code)
+end subroutine sirius_free_handler_md
 
 end module
 '''

@@ -27,28 +27,36 @@ set(SIRIUS_SCF_FLAGS_cpu_band_parallel    --control.processing_unit=cpu --contro
 
 # todo: Add OMP_NUM_THREADS + srun / mpiexec flags here too?
 
+# Add a verification test in the directory verification/${dir} for each label; the remaining arguments are passed to sirius.scf
+function(sirius_add_verification_test name dir ref_file)
+    foreach(label ${SIRIUS_SCF_LABELS})
+        set(full_test_name "sirius.scf_${name}_${label}")
+        set(_TEST_COMMAND $<TARGET_FILE:sirius.scf> --test_against=${ref_file} ${ARGN} ${SIRIUS_SCF_FLAGS_${label}})
+        if(${label} MATCHES "parallel")
+            if(MPIRUN)
+                string(REPLACE " " ";" _MPIRUN ${MPIRUN})
+            else()
+                set(_MPIRUN "")
+            endif()
+            set(_TEST_COMMAND ${_MPIRUN} ${CMAKE_SOURCE_DIR}/ci/mpi-ctest.sh ${_TEST_COMMAND})
+        endif()
+        add_test(NAME "${full_test_name}" COMMAND ${_TEST_COMMAND}
+                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/verification/${dir}")
+        set_tests_properties("${full_test_name}" PROPERTIES LABELS "integration_test ${label}")
+    endforeach()
+endfunction()
+
 if(BUILD_TESTING)
     set(CTEST_OUTPUT_ON_FAILURE 1)
     file(GLOB dirs LIST_DIRECTORIES true "${CMAKE_SOURCE_DIR}/verification/test*")
 
     foreach(full_path ${dirs})
         get_filename_component(test_name "${full_path}" NAME)
-        set(test_name "sirius.scf_${test_name}")
-
-        foreach(label ${SIRIUS_SCF_LABELS})
-            set(full_test_name "${test_name}_${label}")
-            set(flags "${SIRIUS_SCF_FLAGS_${label}}")
-            set(_TEST_COMMAND $<TARGET_FILE:sirius.scf> --test_against=output_ref.json ${flags})
-            if(${label} MATCHES "parallel")
-                if(MPIRUN)
-                    string(REPLACE " " ";" _MPIRUN ${MPIRUN})
-                else()
-                        set(_MPIRUN "")
-                endif()
-                set(_TEST_COMMAND ${_MPIRUN} ${CMAKE_SOURCE_DIR}/ci/mpi-ctest.sh ${_TEST_COMMAND})
-            endif()
-            add_test(NAME "${full_test_name}" COMMAND ${_TEST_COMMAND} WORKING_DIRECTORY "${full_path}")
-            set_tests_properties("${full_test_name}" PROPERTIES LABELS "integration_test ${label}")
-        endforeach()
+        sirius_add_verification_test(${test_name} ${test_name} output_ref.json)
     endforeach()
+
+    # extrapolation of wave-functions and density between molecular dynamics steps
+    set(SIRIUS_MD_FLAGS --task=9 --num_md_steps=5 --dt2_over_m=0.2)
+    sirius_add_verification_test(md01_wf md01 output_ref_wf.json ${SIRIUS_MD_FLAGS} --extrapolate=wf)
+    sirius_add_verification_test(md01_wf_rho md01 output_ref_wf_rho.json ${SIRIUS_MD_FLAGS} --extrapolate=wf+rho)
 endif()
