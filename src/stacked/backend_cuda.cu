@@ -19,6 +19,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -27,6 +28,7 @@
 #include <new>
 #include <numeric>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_map>
 
 #include <cublas_v2.h>
@@ -75,6 +77,13 @@ env_megabytes(char const* name__, size_t default__)
         return static_cast<size_t>(std::atoll(str)) << 20;
     }
     return default__;
+}
+
+double
+env_number(char const* name__, double default__)
+{
+    char const* str = std::getenv(name__);
+    return str && *str ? std::atof(str) : default__;
 }
 
 /// Read a choice from the environment; the first option is the default.
@@ -168,13 +177,16 @@ class Backend_cuda : public Backend
     enum fft_method
     {
         fft_native,
-        fft_cufft
+        fft_cufft,
+        fft_lines,
+        fft_planes
     };
     enum gemm_method
     {
         gemm_auto,
         gemm_native,
-        gemm_cublas
+        gemm_cublas,
+        gemm_cublas_batched
     };
     enum eig_method
     {
@@ -194,8 +206,19 @@ class Backend_cuda : public Backend
 
     int fft_{fft_native};
     int gemm_{gemm_auto};
+    int gemm_tile_{0};
+    double gemm_large_{0};
     int eig_{eig_auto};
     bool check_{false};
+    /* time of each kernel: the queue is emptied before and after it, which costs some speed */
+    bool profile_{false};
+    struct Kernel_time
+    {
+        double seconds{0};
+        int64_t launches{0};
+        int64_t blocks{0};
+    };
+    std::map<std::string, Kernel_time> kernel_time_;
     size_t fft_chunk_{0};
 
     /* device memory: work space, tables of spheres and user arrays share one block */
@@ -212,6 +235,8 @@ class Backend_cuda : public Backend
     void* tables_{nullptr};
     Fft_line const* lines_{nullptr};
     std::vector<int> line_supported_;
+    /* shared memory that a block may use, in bytes */
+    int max_shared_{0};
 
     /* pinned memory for descriptors on their way to the device: a ring of segments, each guarded by an event */
     static constexpr int num_segments_ = 4;
@@ -441,6 +466,48 @@ class Backend_cuda : public Backend
         return h;
     }
 
+    /// Call a function which queues work on the device, count it and measure the time if this is wanted.
+    template <typename F>
+    void
+    timed(char const* label__, int64_t num_blocks__, F&& f__)
+    {
+        stats_.num_device_calls++;
+        if (!profile_) {
+            f__();
+            return;
+        }
+        CALL_CUDA(cudaStreamSynchronize, (stream_));
+        auto const start = std::chrono::steady_clock::now();
+        f__();
+        CALL_CUDA(cudaStreamSynchronize, (stream_));
+        auto& t = kernel_time_[label__];
+        t.seconds += seconds_since(start);
+        t.launches++;
+        t.blocks += num_blocks__;
+    }
+
+    void
+    print_profile() const
+    {
+        if (kernel_time_.empty()) {
+            return;
+        }
+        std::printf("%-64s %12s %10s %12s\n", "time of kernels (SIRIUS_STACKED_PROFILE)", "time [ms]", "launches",
+                    "blocks");
+        for (auto const& e : kernel_time_) {
+            /* names look like N6sirius7stacked3gpu13Fft_yz_kernelILNS1_8fft_stepE0ELb1EEE */
+            std::string name  = e.first;
+            size_t const from = name.find("3gpu");
+            if (from != std::string::npos) {
+                name = name.substr(from + 4);
+                name = name.substr(std::min(name.find_first_not_of("0123456789"), name.size()));
+            }
+            std::printf("%-64s %12.3f %10lld %12lld\n", name.c_str(), e.second.seconds * 1e3,
+                        static_cast<long long>(e.second.launches), static_cast<long long>(e.second.blocks));
+        }
+        std::fflush(stdout);
+    }
+
     template <typename K>
     void
     run(K const& k__, int64_t num_blocks__, int num_shared__ = 0)
@@ -449,8 +516,8 @@ class Backend_cuda : public Backend
             throw std::runtime_error("stacked engine: too much work for one launch");
         }
         if (num_blocks__ > 0) {
-            launch(stream_, k__, static_cast<int>(num_blocks__), num_shared__);
-            stats_.num_device_calls++;
+            timed(typeid(K).name(), num_blocks__,
+                  [&]() { launch(stream_, k__, static_cast<int>(num_blocks__), num_shared__); });
         }
     }
 
@@ -524,10 +591,14 @@ class Backend_cuda : public Backend
             stick[xy]     = 0;
             xmap[xy % n0] = 0;
         }
-        Sphere s{0, 0, nullptr, nullptr, nullptr};
+        Sphere s{};
+        std::vector<int> xlist;
+        std::vector<int> xself(n0, -1);
         for (int x = 0; x < n0; x++) {
             if (xmap[x] == 0) {
-                xmap[x] = s.num_x++;
+                xmap[x]  = s.num_x++;
+                xself[x] = x;
+                xlist.push_back(x);
                 for (int y = 0; y < n1; y++) {
                     if (stick[x + n0 * y] == 0) {
                         stick[x + n0 * y] = s.num_sticks++;
@@ -537,7 +608,7 @@ class Backend_cuda : public Backend
         }
         size_t const size_z = static_cast<size_t>(s.num_sticks) * n2;
         size_t const size_y = static_cast<size_t>(s.num_x) * n1;
-        size_t const bytes  = (size_z + size_y + n0) * sizeof(int);
+        size_t const bytes  = (size_z + size_y + 2 * n0 + s.num_x) * sizeof(int);
 
         void* memory = spheres_memory_.allocate(bytes);
         if (!memory) {
@@ -572,10 +643,14 @@ class Backend_cuda : public Backend
                 h[size_z + xy / n0 + static_cast<size_t>(n1) * xmap[xy % n0]] = stick[xy];
             }
             std::copy(xmap.begin(), xmap.end(), h + size_z + size_y);
+            std::copy(xself.begin(), xself.end(), h + size_z + size_y + n0);
+            std::copy(xlist.begin(), xlist.end(), h + size_z + size_y + 2 * n0);
             CALL_CUDA(cudaMemcpyAsync, (d, h, bytes, cudaMemcpyHostToDevice, stream_));
-            s.zmap = d;
-            s.ymap = d + size_z;
-            s.xmap = d + size_z + size_y;
+            s.zmap  = d;
+            s.ymap  = d + size_z;
+            s.xmap  = d + size_z + size_y;
+            s.xself = s.xmap + n0;
+            s.xlist = s.xself + n0;
         } catch (...) {
             spheres_memory_.deallocate(memory);
             throw;
@@ -633,11 +708,35 @@ class Backend_cuda : public Backend
     /* ------------------------------------------------------------------------------------------------------------ */
     /* local potential and density */
 
+    /// Size of a plane in shared memory: distance between lines and number of points.
+    static std::pair<int, int>
+    plane_size(int n0__, int n1__)
+    {
+        int const width = n0__ | 1;
+        return {width, width * n1__};
+    }
+
+    /// Kernels for planes need the whole plane in shared memory.
+    /** The potential takes many short kernels: at least two blocks should run on a processor at the same time.
+     *  This is decided by the box of the job alone, results do not depend on the other jobs. */
+    bool
+    use_planes(Band_job const& job__, bool density__) const
+    {
+        if (fft_ == fft_lines) {
+            return false;
+        }
+        size_t const bytes =
+                sizeof(zc) * fft_shared_size(plane_size(job__.box[0], job__.box[1]).second, job__.nspin, density__);
+        size_t const most = max_shared_;
+        return bytes <= ((density__ || fft_ == fft_planes) ? most : most / 2);
+    }
+
     /// Common entry: check, choose the method.
     void
     run_bands(std::vector<Band_job> const& jobs__, bool density__)
     {
-        std::vector<Band_job> native;
+        std::vector<Band_job> planes;
+        std::vector<Band_job> lines;
         std::vector<Band_job> library;
         for (auto const& e : jobs__) {
             for (int i = 0; i < 3; i++) {
@@ -664,18 +763,19 @@ class Backend_cuda : public Backend
                 check_pointer(e.ekin, e.ngk * sizeof(double), "ekin");
             }
             stats_.num_fft += static_cast<int64_t>(e.nvec) * e.nspin * (density__ ? 1 : 2);
-            bool ok = (fft_ == fft_native);
+            bool ok = (fft_ != fft_cufft);
             for (int i = 0; i < 3; i++) {
                 ok = ok && e.box[i] <= fft_max_size && line_supported_[e.box[i]];
             }
-            (ok ? native : library).push_back(e);
+            (ok ? (use_planes(e, density__) ? planes : lines) : library).push_back(e);
         }
-        run_native(native, density__);
+        run_native(planes, density__, true);
+        run_native(lines, density__, false);
         run_library(library, density__);
     }
 
     void
-    run_native(std::vector<Band_job> const& jobs__, bool density__)
+    run_native(std::vector<Band_job> const& jobs__, bool density__, bool planes__)
     {
         if (jobs__.empty()) {
             return;
@@ -689,9 +789,9 @@ class Backend_cuda : public Backend
             }
             auto const middle = jobs__.begin() + jobs__.size() / 2;
             call_++;
-            run_native({jobs__.begin(), middle}, density__);
+            run_native({jobs__.begin(), middle}, density__, planes__);
             call_++;
-            run_native({middle, jobs__.end()}, density__);
+            run_native({middle, jobs__.end()}, density__, planes__);
             return;
         }
 
@@ -703,7 +803,7 @@ class Backend_cuda : public Backend
         size_t const limit = std::min(fft_chunk_, work_size_ / 8 * 7);
 
         auto flush = [&]() {
-            submit_native(chunk, chunk_jobs, chunk_first, density__);
+            submit_native(chunk, chunk_jobs, chunk_first, density__, planes__);
             chunk.clear();
             chunk_jobs.clear();
             chunk_first.clear();
@@ -712,7 +812,8 @@ class Backend_cuda : public Backend
 
         /* equal shares of lines for all blocks */
         auto num_lines = [](int total, int length) {
-            int const most = std::max(1, fft_block_points / length);
+            /* an odd number, see Line_layout */
+            int const most = std::max(1, (fft_block_points / length - 1) | 1);
             int const nb   = (total + most - 1) / most;
             return (total + nb - 1) / nb;
         };
@@ -730,6 +831,7 @@ class Backend_cuda : public Backend
             p.stick_blocks = (s.num_sticks + p.stick_lines - 1) / p.stick_lines;
             p.plane_lines  = num_lines(p.n2, std::max(p.n0, p.n1));
             p.plane_blocks = (p.n2 + p.plane_lines - 1) / p.plane_lines;
+            p.width        = plane_size(p.n0, p.n1).first;
             p.ngk          = e.ngk;
             p.ld_psi       = e.ld_psi;
             p.ld_hpsi      = e.ld_hpsi;
@@ -743,7 +845,7 @@ class Backend_cuda : public Backend
             }
 
             size_t const band_bytes =
-                    sizeof(zc) * e.nspin * p.n2 * (s.num_sticks + static_cast<size_t>(s.num_x) * p.n1);
+                    sizeof(zc) * e.nspin * p.n2 * (s.num_sticks + (planes__ ? 0 : static_cast<size_t>(s.num_x) * p.n1));
             size_t const rho_bytes = density__ ? sizeof(double) * e.nspin * e.nspin * e.num_points() : 0;
             auto piece_bytes       = [&](int nband) {
                 return aligned(band_bytes * nband) + 2 * memory_alignment + aligned(rho_bytes);
@@ -836,7 +938,7 @@ class Backend_cuda : public Backend
 
     void
     submit_native(std::vector<Fft_piece>& pieces__, std::vector<Band_job const*> const& jobs__,
-                  std::vector<int> const& first__, bool density__)
+                  std::vector<int> const& first__, bool density__, bool planes__)
     {
         if (pieces__.empty()) {
             return;
@@ -851,7 +953,9 @@ class Backend_cuda : public Backend
             auto& p         = pieces__[i];
             size_t const nt = static_cast<size_t>(p.nspin) * p.nband;
             p.a             = static_cast<zc*>(work_allocate(sizeof(zc) * nt * p.n2 * p.sphere.num_sticks));
-            p.b             = static_cast<zc*>(work_allocate(sizeof(zc) * nt * p.n2 * p.n1 * p.sphere.num_x));
+            if (!planes__) {
+                p.b = static_cast<zc*>(work_allocate(sizeof(zc) * nt * p.n2 * p.n1 * p.sphere.num_x));
+            }
             if (density__) {
                 size_t const nr = static_cast<size_t>(p.n0) * p.n1 * p.n2;
                 p.rho           = static_cast<double*>(work_allocate(sizeof(double) * nr * p.nspin * p.nspin));
@@ -860,8 +964,13 @@ class Backend_cuda : public Backend
             }
         }
 
-        /* descriptors: pieces and for each launch the number of the first block of each piece */
-        constexpr int num_prefix = 4;
+        /* descriptors: pieces and for each launch the number of the first block of each piece:
+            - transforms along z;
+            - lines along y (not for planes);
+            - lines along x or planes (large ones separately), first for collinear, then for spinor wave-functions */
+        constexpr int num_prefix = 6;
+        constexpr int points_128 = 3072;
+        std::array<int, num_prefix> num_shared{};
         Descriptors descr(*this, Descriptors::bytes<Fft_piece>(n) + num_prefix * Descriptors::bytes<int>(n + 1) +
                                          Descriptors::bytes<double>(num_weights) + rho.bytes());
         auto pieces = descr.get<Fft_piece>(n);
@@ -885,9 +994,15 @@ class Backend_cuda : public Backend
             }
             int64_t const nt = static_cast<int64_t>(p.nspin) * p.nband;
             num_blocks[0] += nt * p.stick_blocks;
-            num_blocks[1] += nt * p.plane_blocks * p.sphere.num_x;
-            /* transforms along x: collinear and spinor wave-functions are launched separately */
-            num_blocks[1 + p.nspin] += static_cast<int64_t>(p.plane_blocks) * p.n1 * (density__ ? 1 : p.nband);
+            int const points = planes__ ? plane_size(p.n0, p.n1).second : fft_block_points;
+            int const k      = 2 * p.nspin + (planes__ && points > points_128);
+            if (planes__) {
+                num_blocks[k] += static_cast<int64_t>(p.n2) * (density__ ? 1 : p.nband);
+            } else {
+                num_blocks[1] += nt * p.plane_blocks * p.sphere.num_x;
+                num_blocks[k] += static_cast<int64_t>(p.plane_blocks) * p.n1 * (density__ ? 1 : p.nband);
+            }
+            num_shared[k]   = std::max(num_shared[k], fft_shared_size(points, p.nspin, density__));
             pieces.first[i] = p;
             if (*std::max_element(num_blocks.begin(), num_blocks.end()) > INT_MAX) {
                 throw std::runtime_error("stacked engine: too much work for one launch");
@@ -899,20 +1014,47 @@ class Backend_cuda : public Backend
         }
         descr.send();
 
-        auto const* pd = pieces.second;
-        run(Fft_yz_kernel<fft_step::z_to_real>{pd, prefix[0].second, n}, num_blocks[0], fft_block_points);
-        run(Fft_yz_kernel<fft_step::y_to_real>{pd, prefix[1].second, n}, num_blocks[1], fft_block_points);
-        if (density__) {
-            run(Fft_x_density_kernel<1>{pd, prefix[2].second, n}, num_blocks[2], fft_density_shared<1>);
-            run(Fft_x_density_kernel<2>{pd, prefix[3].second, n}, num_blocks[3], fft_density_shared<2>);
-            run(sum.first, sum.second);
-            stats_.num_fft_calls += 3;
+        auto const* pd        = pieces.second;
+        int64_t const calls   = stats_.num_device_calls;
+        constexpr auto z_real = fft_step::z_to_real;
+        constexpr auto z_back = fft_step::z_to_recip;
+        /* launch number i of the list above */
+        auto go = [&](auto kernel, int i, int shared) {
+            kernel.pieces     = pd;
+            kernel.prefix     = prefix[i].second;
+            kernel.num_pieces = n;
+            run(kernel, num_blocks[i], shared);
+        };
+        if (planes__) {
+            go(Fft_yz_kernel<z_real, true>{}, 0, fft_block_points);
+            if (density__) {
+                go(Fft_plane_density_kernel<1, 128>{}, 2, num_shared[2]);
+                go(Fft_plane_density_kernel<1, 256>{}, 3, num_shared[3]);
+                go(Fft_plane_density_kernel<2, 128>{}, 4, num_shared[4]);
+                go(Fft_plane_density_kernel<2, 256>{}, 5, num_shared[5]);
+            } else {
+                go(Fft_plane_local_kernel<1, 128>{}, 2, num_shared[2]);
+                go(Fft_plane_local_kernel<1, 256>{}, 3, num_shared[3]);
+                go(Fft_plane_local_kernel<2, 128>{}, 4, num_shared[4]);
+                go(Fft_plane_local_kernel<2, 256>{}, 5, num_shared[5]);
+                go(Fft_yz_kernel<z_back, true>{}, 0, fft_block_points);
+            }
         } else {
-            run(Fft_x_local_kernel<1>{pd, prefix[2].second, n}, num_blocks[2], fft_block_points);
-            run(Fft_x_local_kernel<2>{pd, prefix[3].second, n}, num_blocks[3], 2 * fft_block_points);
-            run(Fft_yz_kernel<fft_step::y_to_recip>{pd, prefix[1].second, n}, num_blocks[1], fft_block_points);
-            run(Fft_yz_kernel<fft_step::z_to_recip>{pd, prefix[0].second, n}, num_blocks[0], fft_block_points);
-            stats_.num_fft_calls += 5;
+            go(Fft_yz_kernel<z_real>{}, 0, fft_block_points);
+            go(Fft_yz_kernel<fft_step::y_to_real>{}, 1, fft_block_points);
+            if (density__) {
+                go(Fft_x_density_kernel<1>{}, 2, num_shared[2]);
+                go(Fft_x_density_kernel<2>{}, 4, num_shared[4]);
+            } else {
+                go(Fft_x_local_kernel<1>{}, 2, num_shared[2]);
+                go(Fft_x_local_kernel<2>{}, 4, num_shared[4]);
+                go(Fft_yz_kernel<fft_step::y_to_recip>{}, 1, fft_block_points);
+                go(Fft_yz_kernel<z_back>{}, 0, fft_block_points);
+            }
+        }
+        stats_.num_fft_calls += stats_.num_device_calls - calls;
+        if (density__) {
+            run(sum.first, sum.second);
         }
         work_used_ = mark;
     }
@@ -1112,9 +1254,8 @@ class Backend_cuda : public Backend
                 auto& plan = get_plan(box__, b);
                 CALL_LIB(cufftSetWorkArea, (plan.handle, lib_memory));
                 auto* data = reinterpret_cast<cufftDoubleComplex*>(p);
-                CALL_LIB(cufftExecZ2Z, (plan.handle, data, data, direction));
+                timed("cufftExecZ2Z", b, [&]() { CALL_LIB(cufftExecZ2Z, (plan.handle, data, data, direction)); });
                 stats_.num_fft_calls++;
-                stats_.num_device_calls++;
                 p += nr * b;
             }
         };
@@ -1279,23 +1420,28 @@ class Backend_cuda : public Backend
             double* const e = w + w_pos;
             int err{0};
             if (mth == eig_jacobi) {
-                err = cusolverDnZheevjBatched(solver_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n0, zz, n0, e,
-                                              static_cast<cuDoubleComplex*>(dev_work),
-                                              static_cast<int>(lwork.first / sizeof(cuDoubleComplex)), info + first,
-                                              jacobi_params_, count);
-                stats_.num_device_calls++;
+                timed("cusolverDnZheevjBatched", count, [&]() {
+                    err = cusolverDnZheevjBatched(solver_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n0, zz, n0,
+                                                  e, static_cast<cuDoubleComplex*>(dev_work),
+                                                  static_cast<int>(lwork.first / sizeof(cuDoubleComplex)), info + first,
+                                                  jacobi_params_, count);
+                });
             } else if (mth == eig_batched) {
-                err = cusolverDnXsyevBatched(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-                                             n0, CUDA_C_64F, z, n0, CUDA_R_64F, e, CUDA_C_64F, dev_work, lwork.first,
-                                             hst_work, lwork.second, info + first, count);
-                stats_.num_device_calls++;
+                timed("cusolverDnXsyevBatched", count, [&]() {
+                    err = cusolverDnXsyevBatched(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR,
+                                                 CUBLAS_FILL_MODE_LOWER, n0, CUDA_C_64F, z, n0, CUDA_R_64F, e,
+                                                 CUDA_C_64F, dev_work, lwork.first, hst_work, lwork.second,
+                                                 info + first, count);
+                });
             } else {
                 for (int i = 0; i < count && err == 0; i++) {
-                    err = cusolverDnXsyevd(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
-                                           n0, CUDA_C_64F, z + static_cast<size_t>(n0) * n0 * i, n0, CUDA_R_64F,
-                                           e + static_cast<size_t>(n0) * i, CUDA_C_64F, dev_work, lwork.first, hst_work,
-                                           lwork.second, info + first + i);
-                    stats_.num_device_calls++;
+                    timed("cusolverDnXsyevd", 1, [&]() {
+                        err = cusolverDnXsyevd(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR,
+                                               CUBLAS_FILL_MODE_LOWER, n0, CUDA_C_64F,
+                                               z + static_cast<size_t>(n0) * n0 * i, n0, CUDA_R_64F,
+                                               e + static_cast<size_t>(n0) * i, CUDA_C_64F, dev_work, lwork.first,
+                                               hst_work, lwork.second, info + first + i);
+                    });
                 }
             }
             if (err == 0) {
@@ -1404,7 +1550,12 @@ class Backend_cuda : public Backend
             line_supported_[n] = 1;
             line[n].n          = n;
             line[n].num_stages = static_cast<int>(radix.size());
-            std::copy(radix.begin(), radix.end(), line[n].radix);
+            int length         = n;
+            for (size_t i = 0; i < radix.size(); i++) {
+                int const m      = length / radix[i];
+                line[n].stage[i] = Fft_stage{radix[i], length, m, n / length, n / radix[i], reciprocal(m)};
+                length           = m;
+            }
             line[n].w     = dev_root + pos;
             line[n].index = dev_idx + pos;
             for (int k = 0; k < n; k++) {
@@ -1453,10 +1604,15 @@ class Backend_cuda : public Backend
     void
     setup()
     {
-        fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft"});
-        gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas"});
+        fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes"});
+        gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas", "cublas_batched"});
+        gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE",
+                                {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8", "64x64x16", "32x32x64"});
         eig_       = env_choice("SIRIUS_STACKED_EIG", {"auto", "jacobi", "batched", "single"});
         check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
+        profile_   = env_choice("SIRIUS_STACKED_PROFILE", {"0", "1"}) == 1;
+        /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on */
+        gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", 100);
         fft_chunk_ = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
 
         if (!have_cuda_device()) {
@@ -1464,6 +1620,7 @@ class Backend_cuda : public Backend
         }
         CALL_CUDA(cudaGetDevice, (&device_));
         CALL_CUDA(cudaSetDevice, (device_));
+        CALL_CUDA(cudaDeviceGetAttribute, (&max_shared_, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
         CALL_CUDA(cudaStreamCreateWithFlags, (&stream_, cudaStreamNonBlocking));
         for (auto& e : segment_event_) {
             CALL_CUDA(cudaEventCreateWithFlags, (&e, cudaEventDisableTiming));
@@ -1518,6 +1675,7 @@ class Backend_cuda : public Backend
 
     ~Backend_cuda() override
     {
+        this->print_profile();
         this->release();
     }
 
@@ -1649,15 +1807,87 @@ class Backend_cuda : public Backend
         run_bands(jobs, true);
     }
 
+    /// All products of the list in one launch.
+    template <typename K>
+    void
+    gemm_native_kernel(std::vector<Gemm_job const*> const& jobs__)
+    {
+        int const n = static_cast<int>(jobs__.size());
+        Descriptors descr(*this, Descriptors::bytes<Gemm_item>(n) + Descriptors::bytes<int>(n + 1));
+        auto items  = descr.get<Gemm_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        int64_t num_blocks{0};
+        for (int i = 0; i < n; i++) {
+            auto const& e = *jobs__[i];
+            Gemm_item g;
+            g.m             = e.m;
+            g.n             = e.n;
+            g.k             = e.alpha == complex_t(0, 0) ? 0 : e.k;
+            g.conj_a        = e.op_a == 'C';
+            g.conj_b        = e.op_b == 'C';
+            g.overwrite     = e.beta == complex_t(0, 0);
+            g.lda           = e.lda;
+            g.ldb           = e.ldb;
+            g.ldc           = e.ldc;
+            g.alpha         = zc{e.alpha.real(), e.alpha.imag()};
+            g.beta          = zc{e.beta.real(), e.beta.imag()};
+            g.a             = dev(e.a);
+            g.b             = dev(e.b);
+            g.c             = dev(e.c);
+            items.first[i]  = g;
+            prefix.first[i] = static_cast<int>(num_blocks);
+            num_blocks += K::num_blocks(e.m, e.n);
+        }
+        descr.send();
+        run(K{items.second, prefix.second, n}, num_blocks, K::num_shared);
+    }
+
+    /// Products of equal shape in one call of the library.
+    void
+    gemm_library_batched(std::vector<Gemm_job const*> const& jobs__)
+    {
+        using shape_key = std::tuple<char, char, int, int, int, int, int, int, double, double, double, double>;
+        std::map<shape_key, std::vector<Gemm_job const*>> shapes;
+        for (auto const* e : jobs__) {
+            shapes[shape_key(e->op_a, e->op_b, e->m, e->n, e->k, e->lda, e->ldb, e->ldc, e->alpha.real(),
+                             e->alpha.imag(), e->beta.real(), e->beta.imag())]
+                    .push_back(e);
+        }
+        for (auto const& kv : shapes) {
+            auto const& list = kv.second;
+            auto const& e    = *list[0];
+            size_t const n   = list.size();
+            Descriptors descr(*this, 3 * Descriptors::bytes<void*>(n));
+            auto a = descr.get<cuDoubleComplex const*>(n);
+            auto b = descr.get<cuDoubleComplex const*>(n);
+            auto c = descr.get<cuDoubleComplex*>(n);
+            for (size_t i = 0; i < n; i++) {
+                a.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->a);
+                b.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->b);
+                c.first[i] = reinterpret_cast<cuDoubleComplex*>(list[i]->c);
+            }
+            descr.send();
+            auto const al = make_cuDoubleComplex(e.alpha.real(), e.alpha.imag());
+            auto const be = make_cuDoubleComplex(e.beta.real(), e.beta.imag());
+            timed("cublasZgemmBatched", n, [&]() {
+                CALL_LIB(cublasZgemmBatched, (blas_, e.op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N,
+                                              e.op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N, e.m, e.n, e.k, &al, a.second,
+                                              e.lda, b.second, e.ldb, &be, c.second, e.ldc, static_cast<int>(n)));
+            });
+        }
+    }
+
+    /// Our kernel for small products, cuBLAS for large ones.
+    /** The result of a job must not depend on the other jobs, therefore the choice is made by the size of the job alone
+     *  and cuBLAS gets large products one by one: it returns the same bits for the same call on the same type of
+     *  device, but nothing is promised for the same product in batches of different length. */
     void
     gemm(std::vector<Gemm_job> const& jobs__) override
     {
         Entry entry(*this);
         stats_.num_jobs += jobs__.size();
 
-        /* jobs with equal parameters can share a library call */
-        using shape_key = std::tuple<bool, bool, int, int, int, int, int, int, double, double, double, double>;
-        std::map<shape_key, std::vector<Gemm_job const*>> library;
+        std::vector<Gemm_job const*> library;
         std::vector<Gemm_job const*> native;
 
         for (auto const& e : jobs__) {
@@ -1680,75 +1910,56 @@ class Backend_cuda : public Backend
                 check_matrix(e.a, e.lda, ca ? e.k : e.m, ca ? e.m : e.k, "matrix A");
                 check_matrix(e.b, e.ldb, cb ? e.n : e.k, cb ? e.k : e.n, "matrix B");
             }
-            /* a single product fills the device if it takes much longer than a launch (4e9 flops: ~0.2 ms) */
-            bool const large = 8.0 * e.m * e.n * e.k > 4e9;
-            if (!empty && (gemm_ == gemm_cublas || (gemm_ == gemm_auto && large))) {
-                library[shape_key(ca, cb, e.m, e.n, e.k, e.lda, e.ldb, e.ldc, e.alpha.real(), e.alpha.imag(),
-                                  e.beta.real(), e.beta.imag())]
-                        .push_back(&e);
+            bool const large = 8.0 * e.m * e.n * e.k > gemm_large_;
+            if (!empty && gemm_ != gemm_native && (gemm_ != gemm_auto || large)) {
+                library.push_back(&e);
             } else {
                 native.push_back(&e);
             }
         }
 
         if (!native.empty()) {
-            int const n = static_cast<int>(native.size());
-            Descriptors descr(*this, Descriptors::bytes<Gemm_item>(n) + Descriptors::bytes<int>(n + 1));
-            auto items  = descr.get<Gemm_item>(n);
-            auto prefix = descr.get<int>(n + 1);
-            int64_t num_blocks{0};
-            for (int i = 0; i < n; i++) {
-                auto const& e = *native[i];
-                Gemm_item g;
-                g.m             = e.m;
-                g.n             = e.n;
-                g.k             = e.alpha == complex_t(0, 0) ? 0 : e.k;
-                g.conj_a        = e.op_a == 'C';
-                g.conj_b        = e.op_b == 'C';
-                g.overwrite     = e.beta == complex_t(0, 0);
-                g.lda           = e.lda;
-                g.ldb           = e.ldb;
-                g.ldc           = e.ldc;
-                g.alpha         = zc{e.alpha.real(), e.alpha.imag()};
-                g.beta          = zc{e.beta.real(), e.beta.imag()};
-                g.a             = dev(e.a);
-                g.b             = dev(e.b);
-                g.c             = dev(e.c);
-                items.first[i]  = g;
-                prefix.first[i] = static_cast<int>(num_blocks);
-                num_blocks += static_cast<int64_t>(num_tiles(e.m)) * num_tiles(e.n);
-            }
-            descr.send();
-            run(Gemm_kernel{items.second, prefix.second, n}, num_blocks, tile_shared);
-        }
-
-        for (auto const& kv : library) {
-            auto const& list = kv.second;
-            auto const& e    = *list[0];
-            auto const oa    = e.op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N;
-            auto const ob    = e.op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N;
-            auto const al    = make_cuDoubleComplex(e.alpha.real(), e.alpha.imag());
-            auto const be    = make_cuDoubleComplex(e.beta.real(), e.beta.imag());
-            if (list.size() == 1) {
-                CALL_LIB(cublasZgemm, (blas_, oa, ob, e.m, e.n, e.k, &al, reinterpret_cast<cuDoubleComplex const*>(e.a),
-                                       e.lda, reinterpret_cast<cuDoubleComplex const*>(e.b), e.ldb, &be,
-                                       reinterpret_cast<cuDoubleComplex*>(e.c), e.ldc));
-            } else {
-                size_t const n = list.size();
-                Descriptors descr(*this, 3 * Descriptors::bytes<void*>(n));
-                auto a = descr.get<cuDoubleComplex const*>(n);
-                auto b = descr.get<cuDoubleComplex const*>(n);
-                auto c = descr.get<cuDoubleComplex*>(n);
-                for (size_t i = 0; i < n; i++) {
-                    a.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->a);
-                    b.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->b);
-                    c.first[i] = reinterpret_cast<cuDoubleComplex*>(list[i]->c);
+            /* the choice is the same for all jobs of a run */
+            switch (gemm_tile_) {
+                case 1: {
+                    gemm_native_kernel<Gemm_kernel<64, 32, 32>>(native);
+                    break;
                 }
-                descr.send();
-                CALL_LIB(cublasZgemmBatched, (blas_, oa, ob, e.m, e.n, e.k, &al, a.second, e.lda, b.second, e.ldb, &be,
-                                              c.second, e.ldc, static_cast<int>(n)));
+                case 2: {
+                    gemm_native_kernel<Gemm_kernel<64, 64, 32>>(native);
+                    break;
+                }
+                case 3: {
+                    gemm_native_kernel<Gemm_kernel<64, 64, 32, 8, 4>>(native);
+                    break;
+                }
+                case 4: {
+                    gemm_native_kernel<Gemm_kernel<64, 64, 16>>(native);
+                    break;
+                }
+                case 5: {
+                    gemm_native_kernel<Gemm_kernel<32, 32, 64>>(native);
+                    break;
+                }
+                default: {
+                    gemm_native_kernel<Gemm_kernel<>>(native);
+                }
             }
-            stats_.num_device_calls++;
+        }
+        if (gemm_ == gemm_cublas_batched) {
+            gemm_library_batched(library);
+            return;
+        }
+        for (auto const* e : library) {
+            auto const al = make_cuDoubleComplex(e->alpha.real(), e->alpha.imag());
+            auto const be = make_cuDoubleComplex(e->beta.real(), e->beta.imag());
+            timed("cublasZgemm", 1, [&]() {
+                CALL_LIB(cublasZgemm,
+                         (blas_, e->op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N, e->op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N,
+                          e->m, e->n, e->k, &al, reinterpret_cast<cuDoubleComplex const*>(e->a), e->lda,
+                          reinterpret_cast<cuDoubleComplex const*>(e->b), e->ldb, &be,
+                          reinterpret_cast<cuDoubleComplex*>(e->c), e->ldc));
+            });
         }
     }
 

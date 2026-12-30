@@ -19,7 +19,7 @@ typedef enum
     CUFFT_INVALID_PLAN  = 1,
     CUFFT_INVALID_VALUE = 4,
     CUFFT_INVALID_SIZE  = 8,
-    CUFFT_NO_WORKSPACE  = 14
+    CUFFT_NO_WORKSPACE  = 13
 } cufftResult;
 
 typedef enum
