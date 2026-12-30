@@ -279,7 +279,7 @@ Geometry_optimizer::init_hessian(std::vector<int> const& zn__)
 }
 
 void
-Geometry_optimizer::set_hint(nlohmann::json const& hint__)
+Geometry_optimizer::set_hint(nlohmann::json const& hint__, bool check__)
 {
     auto h0 = h_;
     try {
@@ -290,6 +290,8 @@ Geometry_optimizer::set_hint(nlohmann::json const& hint__)
         h_ = h0;
         throw;
     }
+    h_springs_   = h0;
+    check_hint_  = check__;
     h_is_scaled_ = true;
 }
 
@@ -384,6 +386,19 @@ Geometry_optimizer::update_hessian(std::vector<double> const& dx__, std::vector<
     auto hx    = multiply(h_, dx__);
     double xhx = dot_product(dx__, hx);
     double xg  = dot_product(dx__, dg__);
+    if (num_steps_ == 1 && !h_springs_.empty() && xhx > 0) {
+        hint_ratio_ = xg / xhx;
+        if (check_hint_ && !(hint_ratio_ > 1 / max_hint_error && hint_ratio_ < max_hint_error)) {
+            /* this crystal is not like the model: go on as without a hint */
+            hint_dropped_ = true;
+            h_is_scaled_  = false;
+            h_            = h_springs_;
+            h_first_      = h_springs_;
+            hx            = multiply(h_, dx__);
+            xhx           = dot_product(dx__, hx);
+        }
+        h_springs_.clear();
+    }
     if (xhx <= 0) {
         return;
     }
