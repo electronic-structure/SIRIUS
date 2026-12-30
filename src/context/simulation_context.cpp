@@ -37,12 +37,14 @@
 namespace sirius {
 
 /// Create a grid of SpFFT. The communicator is duplicated by SpFFT and it is not needed for a single rank.
+/** Up to version 1.1.1 the grid without a communicator allocates too little memory on the GPU for real functions
+ *  (https://github.com/eth-cscs/SpFFT/pull/65), so it is used only on the host. */
 template <typename G>
 static std::unique_ptr<G>
 create_spfft_grid(int nx__, int ny__, int nz__, int num_zcol__, int local_nz__, SpfftProcessingUnitType pu__,
                   int num_threads__, mpi::Communicator const& comm__)
 {
-    if (comm__.size() == 1) {
+    if (comm__.size() == 1 && pu__ == SPFFT_PU_HOST) {
         return std::make_unique<G>(nx__, ny__, nz__, num_zcol__, pu__, num_threads__);
     }
     return std::make_unique<G>(nx__, ny__, nz__, num_zcol__, local_nz__, pu__, num_threads__, comm__.native(),
