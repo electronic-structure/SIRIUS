@@ -19,7 +19,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <nlohmann/json.hpp>
+#include "core/json.hpp"
 #include "dft/dft_ground_state.hpp"
 #include "stacked/crystal_bands.hpp"
 #include "stacked/geometry_optimizer.hpp"
