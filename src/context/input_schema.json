@@ -629,7 +629,7 @@
                         "cold",
                         "fermi_dirac",
                         "gaussian_spline",
-                        "methfesel_paxton"
+                        "methfessel_paxton"
                     ],
                     "title": "Type of occupancy smearing."
                 },
