@@ -1722,7 +1722,7 @@ class Backend_cuda : public Backend
     }
 
     void
-    setup()
+    setup(double share__)
     {
         fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes"});
         gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas", "cublas_batched"});
@@ -1763,7 +1763,11 @@ class Backend_cuda : public Backend
         size_t free{0};
         size_t total{0};
         CALL_CUDA(cudaMemGetInfo, (&free, &total));
-        size_t size = env_megabytes("SIRIUS_STACKED_GPU_MEMORY", free / 100 * 85) / memory_alignment * memory_alignment;
+        /* a second backend does not find the memory of the first one free */
+        size_t const given = env_megabytes("SIRIUS_STACKED_GPU_MEMORY", 0);
+        size_t size        = given ? static_cast<size_t>(given * share__)
+                                   : std::min(free / 100 * 85, static_cast<size_t>(total / 100 * 85 * share__));
+        size               = size / memory_alignment * memory_alignment;
         CALL_CUDA(cudaMalloc, (&p, size));
         block_ = static_cast<char*>(p);
         /* cudaMalloc aligns to 256 bytes at least, but this is not promised */
@@ -1783,10 +1787,10 @@ class Backend_cuda : public Backend
     }
 
   public:
-    Backend_cuda()
+    explicit Backend_cuda(double share__)
     {
         try {
-            this->setup();
+            this->setup(share__);
         } catch (...) {
             this->release();
             throw;
@@ -2451,9 +2455,9 @@ have_cuda_device() noexcept
 }
 
 std::unique_ptr<Backend>
-make_backend_cuda()
+make_backend_cuda(double share__)
 {
-    return std::unique_ptr<Backend>(new Backend_cuda());
+    return std::unique_ptr<Backend>(new Backend_cuda(share__));
 }
 
 } // namespace sirius::stacked

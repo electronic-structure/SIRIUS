@@ -41,9 +41,9 @@ finalize(bool)
 const double twopi = 6.2831853071795864769;
 namespace stacked {
 std::unique_ptr<Backend>
-make_backend(std::string const&)
+make_backend(std::string const&, double share__)
 {
-    return make_backend_cuda();
+    return make_backend_cuda(share__);
 }
 } // namespace stacked
 } // namespace sirius

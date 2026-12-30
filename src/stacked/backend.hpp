@@ -262,8 +262,9 @@ class Backend
 };
 
 /// Create a backend: "cpu", "cuda" or "auto" (cuda if it is compiled in and a device is present).
+/** \param share__  Part of the device memory which this backend may take if several of them work on the same device. */
 std::unique_ptr<Backend>
-make_backend(std::string const& name__);
+make_backend(std::string const& name__, double share__ = 1);
 
 /// Typed device array which returns its memory to the backend.
 template <typename T>
