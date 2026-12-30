@@ -14,6 +14,26 @@ Solves many small crystals together. Bands, k-points and crystals are packed int
 Rules: a crystal gives the same answer alone, in any batch and in any order; energies, forces and stresses agree with
 `sirius.scf` to 1e-6 at tight convergence.
 
+## Band solver
+
+`band_solver.cpp` is a block Davidson method with the same convergence criteria and the same parameters
+(`iterative_solver`) as the normal solver; it needs the same number of applications of H, so self-consistent loops
+behave in the same way. `S|phi>` is never computed: `H` and `S` are written with one set of projectors, and only
+`phi`, the local part of `H|phi>` and `<p|phi>` are stored.
+
+- Problems (crystal, k-point, spin) which do not fit into the device memory wait until others are finished. The result
+  does not depend on it. `Crystal_bands::device_bytes()` is what a crystal needs if nothing has to wait.
+- Errors (NaN, S-operator which is not positive definite, too few plane-waves, not enough memory for one k-point) are
+  returned in `Band_request::error` and `Density_request::error` of that crystal only.
+- After `diagonalize()` the wave-functions are on the device. Call `wave_functions_to_host()` before forces and
+  stress, and `wave_functions_to_device()` if they were changed on the host. `update_geometry()` and then
+  `set_potential()` must be called when atoms or the lattice have moved; wave-functions are kept.
+- Not supported: full potential, meta-GGA, the "exact" solver, `gamma_point = true` (set it to false: the results are
+  the same), Hubbard correction with non-collinear magnetism.
+
+`test_stacked_bands --input=a.json,b.json` compares with the normal code, `--scf` runs self-consistent loops alone and
+in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a very small basis.
+
 ## CUDA backend
 
 `backend_cuda.cu` with the kernels in `gpu/` needs only cudart, cuBLAS, cuFFT and cuSOLVER. The settings
