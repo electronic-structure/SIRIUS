@@ -23,6 +23,7 @@ Inputs are folders with sirius.json.
 import argparse
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -329,6 +330,12 @@ def memory(args):
     return peaks[4] < peaks[1] * 1.1 + 20
 
 
+def cpu_time():
+    # processor time of all finished child processes; it depends less on other users of the machine than wall time
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
 def throughput(args):
     jobs = []
     for i in range(args.repeat):
@@ -337,6 +344,7 @@ def throughput(args):
     print("load before:", os.getloadavg())
     # several copies of the old program take inputs from the same list
     base = os.path.join(args.work, "old")
+    cpu0 = cpu_time()
     t0 = time.time()
     todo = list(jobs)
     running = {}
@@ -356,16 +364,20 @@ def throughput(args):
                                               env=dict(os.environ, OMP_NUM_THREADS="1"))
         time.sleep(0.05)
     t_old = time.time() - t0
+    cpu1 = cpu_time()
     print("load between:", os.getloadavg())
     t0 = time.time()
     res = run_stream(args, "throughput", [j for _, j in jobs], args.options)
     t_new = time.time() - t0
+    cpu2 = cpu_time()
     print("load after:", os.getloadavg())
     n_ok = sum(r["status"] == "ok" for r in res.values())
     print("%i crystals (%i ok): %i copies of the old program %.1f s, stream with %i threads %.1f s" %
           (len(jobs), n_ok, args.threads, t_old, args.threads, t_new))
     print("crystals per hour: old %.0f, stream %.0f, ratio %.2f" %
           (3600 * len(jobs) / t_old, 3600 * n_ok / t_new, t_old / t_new))
+    print("processor time: old %.1f s, stream %.1f s, ratio %.2f" %
+          (cpu1 - cpu0, cpu2 - cpu1, (cpu1 - cpu0) / (cpu2 - cpu1)))
     return n_ok == len(jobs)
 
 
