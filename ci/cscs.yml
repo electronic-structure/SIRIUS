@@ -25,8 +25,8 @@ build sirius cuda:
     paths:
       - builddir.tar
   variables:
-    # only what sirius.scf and sirius.stream need; +vcsqnm: relaxations of sirius.scf
-    SPEC: sirius@=develop +cuda +apps +scalapack +vcsqnm
+    # only what sirius.scf and sirius.stream need, one rank per calculation needs no ScaLAPACK; +vcsqnm: relaxations of sirius.scf
+    SPEC: sirius@=develop +cuda +apps ~scalapack +vcsqnm
     CUDA_ARCH: 90
     SLURM_TIMELIMIT: '00:30:00'
   script:
