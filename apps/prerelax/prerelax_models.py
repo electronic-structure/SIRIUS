@@ -190,6 +190,14 @@ class MatterSimModel:
         self.potential.model.eval()
 
     def evaluate(self, geometries):
+        old = self.torch.get_default_dtype()
+        self.torch.set_default_dtype(self.dtype)
+        try:
+            return self._evaluate(geometries)
+        finally:
+            self.torch.set_default_dtype(old)
+
+    def _evaluate(self, geometries):
         args = self.potential.model.model_args
         batch = next(
             iter(

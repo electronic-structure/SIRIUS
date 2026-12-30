@@ -45,7 +45,7 @@ class Refused(Exception):
 
 
 class TooFar(Refused):
-    """The model minimum is suspiciously far away. The original geometry is kept, the Hessian there is still useful."""
+    """The model minimum is suspiciously different. The original geometry is kept, the Hessian there is still useful."""
 
 
 class BadInput(Refused):
@@ -346,7 +346,7 @@ class Options:
     smax = 0.03 * GPA  # eV/A^3
     max_steps = 150
     max_move = 0.15  # A, largest step of an atom
-    max_volume_change = 0.15
+    max_volume_change = 0.10
     max_strain = 0.10
     max_displacement = 0.6  # A
     max_energy_gain = 0.25  # eV/atom
@@ -598,7 +598,7 @@ def _check_result(crystal, z, kinds, n_ops, modes, q, lattice, pos, frac, e0, e1
         raise Refused(f"model energy drops by {(e0 - e1) / len(z):.2f} eV per atom")
     n = num_symmetries(lattice, frac, kinds, opt.symprec_check)
     if n != n_ops:
-        raise Refused(f"number of symmetry operations would change from {n_ops} to {n}")
+        raise TooFar(f"number of symmetry operations would change from {n_ops} to {n}")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
