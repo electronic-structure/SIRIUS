@@ -77,6 +77,22 @@ axpy_scatter_gpu_double_complex_double(int nwf__, void const* alpha__, void cons
 void
 axpy_scatter_gpu_double_double(int nwf__, void const* alpha__, void const* x__, int ld1__, int const* idx__, void* y__,
                                int ld2__, int ngv_loc__);
+
+void
+axpby_gpu_float_complex_float(int nwf__, void const* alpha__, void const* x__, int ld1__, void const* beta__, void* y__,
+                              int ld2__, int ngv_loc__);
+
+void
+axpby_gpu_float_float(int nwf__, void const* alpha__, void const* x__, int ld1__, void const* beta__, void* y__,
+                      int ld2__, int ngv_loc__);
+
+void
+axpy_scatter_gpu_float_complex_float(int nwf__, void const* alpha__, void const* x__, int ld1__, int const* idx__,
+                                     void* y__, int ld2__, int ngv_loc__);
+
+void
+axpy_scatter_gpu_float_float(int nwf__, void const* alpha__, void const* x__, int ld1__, int const* idx__, void* y__,
+                             int ld2__, int ngv_loc__);
 }
 #endif
 
@@ -1415,6 +1431,9 @@ axpby(memory_t mem__, wf::spin_range spins__, wf::band_range br__, F const* alph
     if (x__) {
         RTE_ASSERT(x__->ld() == y__->ld());
     }
+    if (br__.size() == 0 || y__->ld() == 0) {
+        return;
+    }
     if (is_host_memory(mem__)) {
         for (auto s = spins__.begin(); s != spins__.end(); s++) {
             auto spy = y__->actual_spin_index(s);
@@ -1446,36 +1465,45 @@ axpby(memory_t mem__, wf::spin_range spins__, wf::band_range br__, F const* alph
         }
     } else {
 #if defined(SIRIUS_GPU)
+        mdarray<F, 1> alpha;
+        if (x__) {
+            alpha = mdarray<F, 1>({br__.size()}, const_cast<F*>(alpha__));
+            alpha.allocate(mem__).copy_to(mem__);
+        }
+        mdarray<F, 1> beta({br__.size()}, const_cast<F*>(beta__));
+        beta.allocate(mem__).copy_to(mem__);
+
+        auto ldx       = x__ ? x__->ld() : 0;
+        auto ptr_alpha = x__ ? alpha.at(mem__) : nullptr;
+
         for (auto s = spins__.begin(); s != spins__.end(); s++) {
             auto spy   = y__->actual_spin_index(s);
             auto spx   = x__ ? x__->actual_spin_index(s) : spy;
             auto ptr_y = y__->at(mem__, 0, spy, wf::band_index(br__.begin()));
             auto ptr_x = x__ ? x__->at(mem__, 0, spx, wf::band_index(br__.begin())) : nullptr;
 
-            mdarray<F, 1> alpha;
-            if (x__) {
-                alpha = mdarray<F, 1>({br__.size()}, const_cast<F*>(alpha__));
-                alpha.allocate(mem__).copy_to(mem__);
-            }
-            mdarray<F, 1> beta({br__.size()}, const_cast<F*>(beta__));
-            beta.allocate(mem__).copy_to(mem__);
-
-            auto ldx       = x__ ? x__->ld() : 0;
-            auto ptr_alpha = x__ ? alpha.at(mem__) : nullptr;
-
-            if (std::is_same<T, double>::value) {
-
-                if (std::is_same<F, double>::value) {
+            if constexpr (std::is_same_v<T, double>) {
+                if constexpr (std::is_same_v<F, double>) {
                     axpby_gpu_double_double(br__.size(), ptr_alpha, ptr_x, ldx, beta.at(mem__), ptr_y, y__->ld(),
                                             y__->ld());
-                }
-                if (std::is_same<F, std::complex<double>>::value) {
+                } else if constexpr (std::is_same_v<F, std::complex<double>>) {
                     axpby_gpu_double_complex_double(br__.size(), ptr_alpha, ptr_x, ldx, beta.at(mem__), ptr_y,
                                                     y__->ld(), y__->ld());
+                } else {
+                    RTE_THROW("[wf::axpby] unsupported scalar type for double GPU kernel");
                 }
-            }
-            if (std::is_same<T, float>::value) {
-                RTE_THROW("[wf::axpby] implement GPU kernel for float");
+            } else if constexpr (std::is_same_v<T, float>) {
+                if constexpr (std::is_same_v<F, float>) {
+                    axpby_gpu_float_float(br__.size(), ptr_alpha, ptr_x, ldx, beta.at(mem__), ptr_y, y__->ld(),
+                                          y__->ld());
+                } else if constexpr (std::is_same_v<F, std::complex<float>>) {
+                    axpby_gpu_float_complex_float(br__.size(), ptr_alpha, ptr_x, ldx, beta.at(mem__), ptr_y, y__->ld(),
+                                                  y__->ld());
+                } else {
+                    RTE_THROW("[wf::axpby] unsupported scalar type for float GPU kernel");
+                }
+            } else {
+                RTE_THROW("[wf::axpby] unsupported wave-function type for GPU kernel");
             }
         }
 #endif
@@ -1488,10 +1516,14 @@ axpy_scatter(memory_t mem__, wf::spin_range spins__, F const* alphas__, Wave_fun
              Wave_functions<T>* y__, int n__)
 {
     PROFILE("wf::axpy_scatter");
+    if (n__ <= 0 || y__->ld() == 0) {
+        return;
+    }
+    RTE_ASSERT(x__ != nullptr);
     if (is_host_memory(mem__)) {
         for (auto s = spins__.begin(); s != spins__.end(); s++) {
             auto spy = y__->actual_spin_index(s);
-            auto spx = x__ ? x__->actual_spin_index(s) : spy;
+            auto spx = x__->actual_spin_index(s);
             #pragma omp parallel for
             for (int i = 0; i < n__; i++) {
                 auto ii    = idx__[i];
@@ -1506,31 +1538,41 @@ axpy_scatter(memory_t mem__, wf::spin_range spins__, F const* alphas__, Wave_fun
         }
     } else {
 #if defined(SIRIUS_GPU)
+        mdarray<F, 1> alpha({n__}, const_cast<F*>(alphas__));
+        alpha.allocate(mem__).copy_to(mem__);
+
+        mdarray<int, 1> idx({n__}, const_cast<int*>(idx__));
+        idx.allocate(mem__).copy_to(mem__);
+
         for (auto s = spins__.begin(); s != spins__.end(); s++) {
             auto spy = y__->actual_spin_index(s);
-            auto spx = x__ ? x__->actual_spin_index(s) : spy;
+            auto spx = x__->actual_spin_index(s);
 
             auto ptr_y = y__->at(mem__, 0, spy, wf::band_index(0));
             auto ptr_x = x__->at(mem__, 0, spx, wf::band_index(0));
 
-            mdarray<F, 1> alpha({n__}, const_cast<F*>(alphas__));
-            alpha.allocate(mem__).copy_to(mem__);
-
-            mdarray<int, 1> idx({n__}, const_cast<int*>(idx__));
-            idx.allocate(mem__).copy_to(mem__);
-
-            if (std::is_same<T, double>::value) {
-                if (std::is_same<F, double>::value) {
+            if constexpr (std::is_same_v<T, double>) {
+                if constexpr (std::is_same_v<F, double>) {
                     axpy_scatter_gpu_double_double(n__, alpha.at(mem__), ptr_x, x__->ld(), idx.at(mem__), ptr_y,
                                                    y__->ld(), y__->ld());
-                }
-                if (std::is_same<F, std::complex<double>>::value) {
+                } else if constexpr (std::is_same_v<F, std::complex<double>>) {
                     axpy_scatter_gpu_double_complex_double(n__, alpha.at(mem__), ptr_x, x__->ld(), idx.at(mem__), ptr_y,
                                                            y__->ld(), y__->ld());
+                } else {
+                    RTE_THROW("[wf::axpy_scatter] unsupported scalar type for double GPU kernel");
                 }
-            }
-            if (std::is_same<T, float>::value) {
-                RTE_THROW("[wf::axpy_scatter] implement GPU kernel for float");
+            } else if constexpr (std::is_same_v<T, float>) {
+                if constexpr (std::is_same_v<F, float>) {
+                    axpy_scatter_gpu_float_float(n__, alpha.at(mem__), ptr_x, x__->ld(), idx.at(mem__), ptr_y,
+                                                 y__->ld(), y__->ld());
+                } else if constexpr (std::is_same_v<F, std::complex<float>>) {
+                    axpy_scatter_gpu_float_complex_float(n__, alpha.at(mem__), ptr_x, x__->ld(), idx.at(mem__), ptr_y,
+                                                         y__->ld(), y__->ld());
+                } else {
+                    RTE_THROW("[wf::axpy_scatter] unsupported scalar type for float GPU kernel");
+                }
+            } else {
+                RTE_THROW("[wf::axpy_scatter] unsupported wave-function type for GPU kernel");
             }
         }
 #endif
