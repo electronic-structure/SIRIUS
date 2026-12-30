@@ -1,9 +1,9 @@
 #!/bin/bash
 # Job on one GH200: apps/stacked/gh200_first_run.sh and, if it has no problems, apps/stacked/gh200_compare.sh.
-# Runs inside the uenv of the build job, SIRIUS is unpacked in $STAGE.
+# Runs inside the uenv of the build job, SIRIUS is unpacked in $GH200_STAGE.
 
-STAGE="${STAGE:-/dev/shm/spack-stage}"
-UENV="${UENV_MOUNT:-/user-environment}"
+GH200_STAGE="${GH200_STAGE:-/dev/shm/spack-stage}"
+UENV="${GH200_UENV:-/user-environment}"
 stop() {
     echo "STOP: $*"
     exit 1
@@ -16,8 +16,8 @@ program() {
 }
 
 echo "=================== set-up ==================="
-SIRIUS_SCF="$(program sirius.scf "$STAGE")"
-SIRIUS_STREAM="$(program sirius.stream "$STAGE")"
+SIRIUS_SCF="$(program sirius.scf "$GH200_STAGE")"
+SIRIUS_STREAM="$(program sirius.stream "$GH200_STAGE")"
 [ -n "$SIRIUS_SCF" ] || stop "no sirius.scf in the result of the build job"
 [ -n "$SIRIUS_STREAM" ] || stop "no sirius.stream in the result of the build job"
 export SIRIUS_SCF SIRIUS_STREAM
@@ -31,7 +31,7 @@ cuda="$(dirname "$(dirname "$nvcc")")"
 gxx="$(program g++ "$UENV/env")"
 [ -n "$gxx" ] || gxx="$(program g++ "$UENV")"
 [ -n "$gxx" ] || stop "g++ is not in the uenv"
-export CXX="$gxx"
+export GH200_CXX="$gxx"
 gcclib="$(dirname "$(readlink -f "$("$gxx" -print-file-name=libstdc++.so.6)")")"
 export PATH="$(dirname "$nvcc"):$PATH"
 # the test of the kernels is compiled without paths of the libraries
@@ -102,11 +102,11 @@ done
 # ------------------------------------------------------------------------------------------------------------------
 # both scripts print everything that is in their logs
 export OMP_NUM_THREADS=1
-WORK="$work/first_run" ./apps/stacked/gh200_first_run.sh gh200_first_run.log
+GH200_WORK="$work/first_run" ./apps/stacked/gh200_first_run.sh gh200_first_run.log
 code=$?
 if [ $code != 0 ]; then
     echo
     echo "gh200_first_run.sh has problems (exit code $code): gh200_compare.sh is not started"
     exit $code
 fi
-WORK="$work/compare" ./apps/stacked/gh200_compare.sh gh200_compare.log
+GH200_WORK="$work/compare" ./apps/stacked/gh200_compare.sh gh200_compare.log
