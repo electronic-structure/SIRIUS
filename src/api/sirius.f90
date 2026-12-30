@@ -7204,7 +7204,9 @@ end subroutine sirius_set_xc_point_callback
 !> With ns=4 the density, gradient and kinetic density and their derivatives
 !> use the component order total, z, x, y. No local spin rotation is applied.
 !> Registering another XC callback resets this mode. Requires norm-conserving
-!> pseudopotentials, CPU iterative diagonalization, fixed geometry and no symmetry.
+!> pseudopotentials, CPU iterative diagonalization and fixed geometry.
+!> With symmetry enabled, the complete quadrature and both weight arrays must
+!> be invariant under the magnetic group. Spin components rotate with this group.
 !> @param [in] handler Simulation context handler.
 !> @param [in] enabled Enable four-component point XC.
 !> @param [out] error_code Error code.

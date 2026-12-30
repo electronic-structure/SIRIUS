@@ -15,8 +15,8 @@ namespace sirius {
 
 /// Group projector and its discrete transpose on a symmetry-closed atom quadrature.
 /** Complete blocks may reside on different ranks. Both weight arrays must be
- *  preserved. Scalar and collinear fields use the same point permutations,
- *  with Cartesian gradient and spin rotations.
+ *  preserved. The magnetic group acts on the spin components of all fields
+ *  and independently on the Cartesian index of the density gradient.
  *  The real-space quadrature is not reduced or replaced by orbit weights.
  */
 class XC_point_symmetry
@@ -49,7 +49,15 @@ class XC_point_symmetry
         if (ns_ == 1) {
             return 1;
         }
-        return 0.5 * (1 + (s == t ? 1 : -1) * S(2, 2));
+        if (ns_ == 2) {
+            return 0.5 * (1 + (s == t ? 1 : -1) * S(2, 2));
+        }
+        // Spinor fields are (total, z, x, y), while S acts on (x, y, z).
+        if (s == 0 || t == 0) {
+            return s == t ? 1 : 0;
+        }
+        constexpr int axis[]{2, 0, 1};
+        return S(axis[s - 1], axis[t - 1]);
     }
 
     std::vector<double>
