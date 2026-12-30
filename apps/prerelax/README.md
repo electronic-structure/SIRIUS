@@ -74,6 +74,22 @@ The models were trained on PBE, with Hubbard U for oxides and fluorides of Co, C
 the cell is relaxed under the pressure that gives the volume expected for that functional (`prerelax_functionals.py`).
 For any other functional the geometry is kept and only the Hessian is written.
 
+## What it saves
+
+11 crystals of 2-6 atoms from experimental cells, relaxed by DFT with `Hinted_optimizer` on a CPU to 4e-5 Ha/bohr and 4e-6 Ha/bohr^3;
+default potential. Without the model the first Hessian is made of springs between neighbours.
+
+| | relaxation steps | SCF iterations | saving |
+|---|---|---|---|
+| 9 crystals with accepted geometry | 50 -> 27 | 825 -> 423 | 1.95 (1.04 to 2.91) |
+| 2 refused (TiS2, PbTiO3), Hessian only | 16 -> 14 | 344 -> 292 | 1.18 (0.85 to 1.36) |
+| all 11 | 66 -> 41 | 1169 -> 715 | 1.63 |
+
+Final volumes agree to 0.2 %, energies to 0.3 mHa per cell; the rest is the basis, which is frozen at the start of a
+relaxation. A restart with a fresh basis brings the energies to 0.003 mHa but costs the same with and without the model and
+lowers the saving (1.70 for the 9 accepted crystals). The cutoffs must be good enough: in a poor basis DFT relaxes to
+another cell than the one the model aims at, and the saving is lost.
+
 ## Tests
 
 `pytest test_prerelax.py` needs numpy, spglib and pytest. Tests with real models run when `PRERELAX_ORB_WEIGHTS` etc. are
