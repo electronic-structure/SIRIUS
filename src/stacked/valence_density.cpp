@@ -71,7 +71,7 @@ add_density_matrix(Impl const& c__, std::vector<complex_t> const& becp__, Densit
         auto& kp  = *c__.k[ik].kp;
         size_t np = c__.problem_size(ik).np;
         for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
-            int n     = kp.num_occupied_bands(ispn);
+            int n     = c__.num_occupied_bands(ik, ispn);
             auto becp = becp__.data() + c__.becp_offset(ik, ispn);
             if (!n) {
                 continue;
@@ -160,7 +160,7 @@ void
 finish_valence(Crystal_bands& crystal__, Density& density__)
 {
     auto& c = crystal__.impl();
-    if (c.rho_host.empty()) {
+    if (!c.has_rho) {
         throw std::runtime_error("stacked engine: valence density was not computed");
     }
     density__.zero_valence();
@@ -173,8 +173,8 @@ finish_valence(Crystal_bands& crystal__, Density& density__)
             density__.occupation_matrix().add_k_point_contribution(*kd.kp);
         }
     }
-    /* do not use it twice; the memory is kept */
-    c.rho_host.clear();
+    /* do not use it twice */
+    c.has_rho = false;
 }
 
 void
@@ -200,6 +200,7 @@ generate_valence(Backend& backend__, std::vector<Density_request>& requests__)
             auto& c = requests__[i].crystal->impl();
             c.rho_host.resize(rho[i].size());
             rho[i].download(c.rho_host.data());
+            c.has_rho = true;
             rho[i].reset();
             c.becp_host.resize(c.becp.size());
             c.becp.download(c.becp_host.data());
@@ -257,7 +258,7 @@ generate_valence(Backend& backend__, std::vector<Density_request>& requests__)
                 Density_job j;
                 j.box       = c.box;
                 j.ngk       = c.k[ik].ngk;
-                j.nvec      = kp.num_occupied_bands(ispn);
+                j.nvec      = c.num_occupied_bands(ik, ispn);
                 j.nspin     = c.num_sc;
                 j.box_index = c.box_index.data() + c.k[ik].gk_offset;
                 j.psi       = c.psi_ptr(ik, ispn);

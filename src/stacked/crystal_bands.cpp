@@ -142,6 +142,20 @@ Crystal_bands::Impl::Impl(Simulation_context& ctx__, K_point_set& kset__)
     num_hub        = num_hubbard_projectors(ctx);
     num_beta_type  = num_type_projectors(ctx);
     has_q          = ctx.unit_cell().augment();
+
+    auto const& itso = ctx.cfg().iterative_solver();
+
+    settings.num_starting_orbitals = itso.init_subspace() == "lcao" ? ctx.unit_cell().num_ps_atomic_wf().first : 0;
+    settings.num_spins             = ctx.num_spins();
+    settings.min_num_res           = itso.min_num_res();
+    settings.early_restart         = itso.early_restart();
+    settings.residual_tolerance    = itso.residual_tolerance();
+    settings.max_occupancy         = ctx.max_occupancy();
+    settings.min_occupancy         = ctx.min_occupancy() * ctx.max_occupancy();
+    settings.converge_by_energy    = itso.converge_by_energy();
+    settings.extra_ortho           = itso.extra_ortho();
+    settings.locking               = itso.locking();
+
     for (int x : {0, 1, 2}) {
         box[x] = ctx.fft_coarse_grid()[x];
     }

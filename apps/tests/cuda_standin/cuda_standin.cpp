@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <sys/mman.h>
 
@@ -38,6 +39,15 @@ struct Event
 struct Stream
 {
     std::deque<std::function<void()>> queue;
+    /* the thread which has used it last */
+    std::thread::id user;
+
+    void
+    push(std::function<void()> f__)
+    {
+        queue.push_back(std::move(f__));
+        user = std::this_thread::get_id();
+    }
 };
 
 namespace {
@@ -46,7 +56,8 @@ std::recursive_mutex mutex;
 std::map<uintptr_t, size_t> device_memory;
 std::map<uintptr_t, size_t> pinned_memory;
 size_t device_used{0};
-cudaError_t last_error{cudaSuccess};
+/* one for each host thread, as in the real runtime */
+thread_local cudaError_t last_error{cudaSuccess};
 /* wrong use of the device: stays, like the errors of the real one which stop all later work */
 cudaError_t device_error{cudaSuccess};
 int running{0};
@@ -155,11 +166,12 @@ failed(cudaError_t err__)
 }
 
 /// Memory, plans and work areas must not be released while queued work may still use them.
+/** Streams of other threads have nothing to do with it: each backend uses only its own memory. */
 void
 check_idle(char const* what__)
 {
     for (auto* e : streams) {
-        if (!e->queue.empty()) {
+        if (!e->queue.empty() && e->user == std::this_thread::get_id()) {
             fail(cudaErrorInvalidValue, std::string(what__) + " while work is queued");
         }
     }
@@ -179,7 +191,7 @@ void
 enqueue(cudaStream_t stream__, std::function<void()> f__)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    stream__->queue.push_back(std::move(f__));
+    stream__->push(std::move(f__));
     random_progress(stream__);
 }
 
@@ -416,7 +428,7 @@ cudaMemcpyAsync(void* dst, void const* src, size_t bytes, cudaMemcpyKind kind, c
     if (pinned && !to_device) {
         std::memset(dst, 0xff, bytes);
     }
-    stream->queue.push_back([=]() {
+    stream->push([=]() {
         if (to_device && pinned && small) {
             scan_for_host_pointers(src, bytes, "data sent to the device");
         }
@@ -441,7 +453,7 @@ cudaMemsetAsync(void* ptr, int value, size_t bytes, cudaStream_t stream)
         fail(cudaErrorInvalidValue, "memset with wrong pointer");
         return cudaErrorInvalidValue;
     }
-    stream->queue.push_back([=]() { std::memset(ptr, value, bytes); });
+    stream->push([=]() { std::memset(ptr, value, bytes); });
     return cudaSuccess;
 }
 
@@ -494,7 +506,7 @@ cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
     STANDIN_LOCK;
     event->done         = false;
     event_stream[event] = stream;
-    stream->queue.push_back([event]() { event->done = true; });
+    stream->push([event]() { event->done = true; });
     return cudaSuccess;
 }
 
