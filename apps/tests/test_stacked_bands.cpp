@@ -219,6 +219,19 @@ struct Crystal
         dft->potential().generate(dft->density(), ctx->use_symmetry(), true);
     }
 
+    /// Otherwise the normal solver uses a larger tolerance for empty bands.
+    void
+    occupy_all_bands()
+    {
+        for (int ik = 0; ik < kset->num_kpoints(); ik++) {
+            for (int ispn = 0; ispn < ctx->num_spinors(); ispn++) {
+                for (int j = 0; j < ctx->num_bands(); j++) {
+                    kset->get<double>(ik)->band_occupancy(j, ispn, ctx->max_occupancy());
+                }
+            }
+        }
+    }
+
     double
     empty_tolerance(double tol__) const
     {
@@ -473,13 +486,7 @@ test_bands(std::string const& fname__, json const& change__, Backend& backend__,
         int n1                 = ctx.num_loc_op_applied() - n0;
         auto e0                = c.band_energies();
         auto psi_ref_converged = r.converged;
-        for (int ik = 0; ik < c.kset->num_kpoints(); ik++) {
-            for (int ispn = 0; ispn < ctx.num_spinors(); ispn++) {
-                for (int j = 0; j < ctx.num_bands(); j++) {
-                    c.kset->get<double>(ik)->band_occupancy(j, ispn, ctx.max_occupancy());
-                }
-            }
-        }
+        c.occupy_all_bands();
         double t2 = now();
         auto req  = stacked_diagonalize(c, backend__, bands, tol, etol, num_steps);
         double t3 = now();
@@ -511,6 +518,31 @@ test_bands(std::string const& fname__, json const& change__, Backend& backend__,
     req = stacked_diagonalize(c, backend__, bands, 1e-6, 1e-6, 20);
     bands.wave_functions_to_host();
     test_density(c, backend__, bands);
+
+    /* move an atom and deform the lattice; wave-functions stay on the device */
+    auto& uc = ctx.unit_cell();
+    auto pos = uc.atom(0).position();
+    pos[0] += 0.01;
+    pos[2] -= 0.02;
+    uc.atom(0).set_position(pos);
+    auto lv = uc.lattice_vectors();
+    lv(0, 0) *= 1.01;
+    lv(1, 2) += 0.02;
+    uc.set_lattice_vectors(lv);
+    c.dft->update();
+    c.initial_potential();
+    Hamiltonian0<double> H1(c.dft->potential());
+    bands.update_geometry();
+    bands.set_potential(H1);
+    std::printf("  after a change of geometry:\n");
+    test_h_s(c, backend__, bands, H1);
+    c.occupy_all_bands();
+    req    = stacked_diagonalize(c, backend__, bands, 1e-10, 0, 3 * num_steps);
+    e1     = c.band_energies();
+    auto r = sirius::diagonalize<double, double>(H1, *c.kset, 1e-10, 3 * num_steps);
+    std::printf("  converged %i (normal) %i (stacked)\n", static_cast<int>(r.converged),
+                static_cast<int>(req.converged));
+    report("band energies", max_diff(c.band_energies(), e1), 1e-8);
 }
 
 /// Self-consistent loop of one crystal, same as in DFT_ground_state::find().
@@ -781,6 +813,7 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
         }
     };
     std::vector<std::string> error;
+    reset();
     size_t persistent = backend.stats().bytes_allocated;
     backend.reset_stats();
     auto e0     = solve_all(ptr, bands, backend, error);
