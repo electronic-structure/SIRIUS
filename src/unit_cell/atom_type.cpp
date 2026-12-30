@@ -1241,6 +1241,18 @@ Atom_type::read_hubbard_input()
             if (ho.contains("B")) {
                 coeff[1] = ho.B();
             }
+            /* Same defaults as in QE (init_hubbard() in PW/src/ldaU.f90) for parameters which are not in the input;
+               B = 0 would give F4/F2 = 1.8 for d-shells instead of ~0.625 (PRB 52, R5467) */
+            bool const has_c1 = ho.contains("B") || ho.contains("E2");
+            if (ho.l() == 2 && !has_c1) {
+                coeff[1] = 0.114774114774 * coeff[0];
+            }
+            if (ho.l() == 3 && !has_c1) {
+                coeff[1] = 0.002268 * coeff[0];
+            }
+            if (ho.l() == 3 && !ho.contains("E3")) {
+                coeff[2] = 0.0438 * coeff[0];
+            }
 
             std::vector<double> initial_occupancy;
 

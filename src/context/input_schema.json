@@ -1531,15 +1531,15 @@
                             },
                             "B": {
                                 "type": "number",
-                                "default": 0
+                                "title": "Parameter B of the full Hubbard correction for d-shells. If not set, 0.114774114774 * J is used."
                             },
                             "E2": {
                                 "type": "number",
-                                "default": 0
+                                "title": "Parameter E2 of the full Hubbard correction for f-shells. If not set, 0.002268 * J is used."
                             },
                             "E3": {
                                 "type": "number",
-                                "default": 0
+                                "title": "Parameter E3 of the full Hubbard correction for f-shells. If not set, 0.0438 * J is used."
                             },
                             "alpha": {
                                 "type": "number",
