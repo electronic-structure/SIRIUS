@@ -15,6 +15,7 @@
 #define __POTENTIAL_HPP__
 
 #include "density/density.hpp"
+#include "density/paw_local_fields.hpp"
 #include "function3d/lapw_xc_fields.hpp"
 #include "hubbard/hubbard.hpp"
 #include "unit_cell/basis_functions_index.hpp"
@@ -22,6 +23,7 @@
 #include "xc_functional.hpp"
 #include "dftd3_correction.hpp"
 #include "dftd4_correction.hpp"
+#include <optional>
 
 namespace sirius {
 
@@ -58,7 +60,13 @@ class Potential : public Field4D
     std::unique_ptr<Field4D> kinetic_potential_;
 
     void
-    xc_rg_meta(Density const& density__);
+    xc_rg_meta(Density const& density__, lapw_xc_field_adjoint_t* lapw__ = nullptr);
+
+    void
+    xc_lapw_meta(Density const& density__);
+
+    /// LAPW quadrature or PAW grid energy excluding compensation charge.
+    std::optional<double> meta_xc_energy_;
 
     bool external_xc_registered_{false};
     double external_xc_energy_{0};
@@ -129,6 +137,10 @@ class Potential : public Field4D
 
     /// Hartree contribution to total energy from PAW atoms.
     double paw_hartree_total_energy_{0.0};
+    double paw_meta_energy_{0};
+
+    /// AE and pseudo partial-wave maps shared by all PAW atoms of a type.
+    std::vector<std::array<std::unique_ptr<PAW_local_fields>, 2>> paw_meta_fields_;
 
     /// All-electron and pseudopotential parts of PAW potential.
     std::unique_ptr<PAW_field4D<double>> paw_potential_;
@@ -998,6 +1010,9 @@ Potential::energy_exc(Density const& density__) const
     if (external_xc_registered_) {
         return external_xc_energy_;
     }
+    if (meta_xc_energy_) {
+        return *meta_xc_energy_;
+    }
     double exc = (1 + add_delta_rho_xc_) * inner(density__.rho(), xc_energy_density());
     if (!ctx_.full_potential()) {
         exc += (1 + add_delta_rho_xc_) * inner(density__.rho_pseudo_core(), xc_energy_density().rg());
@@ -1023,6 +1038,8 @@ copy(Potential const& src__, Potential& dest__)
     }
     dest__.external_xc_energy_ = src__.external_xc_energy_;
     dest__.lapw_xc_            = src__.lapw_xc_;
+    dest__.meta_xc_energy_     = src__.meta_xc_energy_;
+    dest__.paw_meta_energy_    = src__.paw_meta_energy_;
     for (int j = 0; j < src__.ctx().num_mag_dims() + 1; j++) {
         copy(src__.component(j).rg(), dest__.component(j).rg());
         if (src__.ctx().full_potential()) {

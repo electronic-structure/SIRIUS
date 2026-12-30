@@ -235,6 +235,8 @@ class Density : public Field4D
         this density integrated does not reproduce the total number of core elctrons.
      */
     std::unique_ptr<Smooth_periodic_function<double>> rho_pseudo_core_{nullptr};
+    /// Frozen PAW core fields are excluded from mixing and valence contractions.
+    std::unique_ptr<Smooth_periodic_function<double>> tau_pseudo_core_;
 
     /// Valence tau and its collinear spin difference, mixed with rho/magnetization.
     std::unique_ptr<Field4D> kinetic_density_;
@@ -328,6 +330,9 @@ class Density : public Field4D
     /// Generate pseudo core charge density needed for non-linear core correction.
     void
     generate_pseudo_core_charge_density();
+
+    void
+    generate_pseudo_core_fields();
 
   public:
     /// Meta-GGA enables tau automatically. Other callers can request its storage explicitly.
@@ -515,6 +520,15 @@ class Density : public Field4D
     rho_pseudo_core() const
     {
         return *rho_pseudo_core_;
+    }
+
+    auto const&
+    tau_pseudo_core() const
+    {
+        if (!tau_pseudo_core_) {
+            RTE_THROW("pseudo-core kinetic density requires PAW meta-GGA");
+        }
+        return *tau_pseudo_core_;
     }
 
     inline auto const&
