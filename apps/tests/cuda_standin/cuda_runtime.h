@@ -77,8 +77,7 @@ typedef enum
     CUDA_C_64F = 5
 } cudaDataType;
 
-char const*
-cudaGetErrorString(cudaError_t);
+char const* cudaGetErrorString(cudaError_t);
 cudaError_t
 cudaGetLastError();
 cudaError_t
@@ -105,26 +104,19 @@ cudaError_t
 cudaMemsetAsync(void*, int, size_t, cudaStream_t);
 cudaError_t
 cudaStreamCreateWithFlags(cudaStream_t*, unsigned);
-cudaError_t
-cudaStreamDestroy(cudaStream_t);
-cudaError_t
-cudaStreamSynchronize(cudaStream_t);
+cudaError_t cudaStreamDestroy(cudaStream_t);
+cudaError_t cudaStreamSynchronize(cudaStream_t);
 cudaError_t
 cudaEventCreateWithFlags(cudaEvent_t*, unsigned);
-cudaError_t
-cudaEventDestroy(cudaEvent_t);
-cudaError_t
-cudaEventRecord(cudaEvent_t, cudaStream_t);
-cudaError_t
-cudaEventQuery(cudaEvent_t);
-cudaError_t
-cudaEventSynchronize(cudaEvent_t);
+cudaError_t cudaEventDestroy(cudaEvent_t);
+cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t);
+cudaError_t cudaEventQuery(cudaEvent_t);
+cudaError_t cudaEventSynchronize(cudaEvent_t);
 
 namespace cuda_standin {
 
 /// Queue work in the stream.
-void
-enqueue(cudaStream_t, std::function<void()>);
+void enqueue(cudaStream_t, std::function<void()>);
 
 /// Remember and print an error; the next call that returns an error code of the runtime will show it.
 void

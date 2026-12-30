@@ -336,8 +336,8 @@ cudaMalloc(void** ptr, size_t bytes)
         return cudaSuccess;
     }
     size_t const size = (bytes + 4095) / 4096 * 4096;
-    void* p = mmap(nullptr, size, running ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-                   -1, 0);
+    void* p           = mmap(nullptr, size, running ? PROT_READ | PROT_WRITE : PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         return cudaErrorMemoryAllocation;
     }
@@ -407,9 +407,9 @@ cudaMemcpyAsync(void* dst, void const* src, size_t bytes, cudaMemcpyKind kind, c
         fail(cudaErrorInvalidValue, "copy between overlapping arrays");
         return cudaErrorInvalidValue;
     }
-    void const* host   = to_device ? src : dst;
-    bool const pinned  = inside(pinned_memory, host, bytes);
-    bool const small   = bytes <= (1 << 22);
+    void const* host  = to_device ? src : dst;
+    bool const pinned = inside(pinned_memory, host, bytes);
+    bool const small  = bytes <= (1 << 22);
     /* host memory must not change as long as the copy is queued, and results must not be read before they are here */
     uint64_t const sum = to_device && pinned ? checksum(src, bytes) : 0;
     if (pinned && !to_device) {
@@ -901,8 +901,8 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
 {
     if (!h || n < 0 || lda < std::max<int64_t>(1, n) || batch < 1 || work_bytes < eig_bytes(n, batch) ||
         !on_device(a, sizeof(complex_t) * lda * n * batch) || !on_device(w, sizeof(double) * n * batch) ||
-        !on_device(work, work_bytes) || !on_device(info, sizeof(int) * batch) ||
-        jobz != CUSOLVER_EIG_MODE_VECTOR || (host_bytes && (!host_work || on_device(host_work, 1)))) {
+        !on_device(work, work_bytes) || !on_device(info, sizeof(int) * batch) || jobz != CUSOLVER_EIG_MODE_VECTOR ||
+        (host_bytes && (!host_work || on_device(host_work, 1)))) {
         return CUSOLVER_STATUS_INVALID_VALUE;
     }
     if (batched && env("CUDA_STANDIN_SYEV_REFUSE", 0)) {
