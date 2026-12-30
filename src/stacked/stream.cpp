@@ -106,7 +106,6 @@ class Stream
     Stream_stats stats_;
     /* part of the run, see Stream_stats */
     int phase_{Stream_stats::start};
-    int last_phase_{Stream_stats::start};
     clock_t::time_point phase_start_;
     int num_finished_{0};
 
@@ -155,18 +154,21 @@ class Stream
         if (next != phase_) {
             stats_.phase[phase_].seconds += seconds_since(phase_start_);
             phase_start_ = clock_t::now();
-            last_phase_  = phase_;
             phase_       = next;
         }
     }
 
-    /// Count time which ends now; what was before the change of the phase belongs to the last one.
+    /// Count time which ends now; what was before a change of the phase belongs to the phases before.
     void
     count_locked(double Stream_phase::* what__, double seconds__)
     {
-        double const now = std::min(seconds__, seconds_since(phase_start_));
-        stats_.phase[phase_].*what__ += now;
-        stats_.phase[last_phase_].*what__ += seconds__ - now;
+        double length = seconds_since(phase_start_);
+        for (int i = phase_; i >= 0; i--) {
+            double const part = i ? std::min(seconds__, length) : seconds__;
+            stats_.phase[i].*what__ += part;
+            seconds__ -= part;
+            length = i ? stats_.phase[i - 1].seconds : 0;
+        }
     }
 
     /// The device thread had nothing to do for some time: why?
