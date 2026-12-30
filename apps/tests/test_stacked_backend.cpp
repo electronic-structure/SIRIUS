@@ -2416,6 +2416,7 @@ main(int argn, char** argv)
                    {"bands=", "(int) number of bands for --bench (default: 60)"},
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
                    {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
+                   {"seed=", "(int) random numbers of --stress (default: 42)"},
                    {"matrix=", "(string) file of a matrix which has failed, see SIRIUS_STACKED_DUMP: solve it again"},
                    {"stack=", "(int) largest number of jobs in a stack of --stress (default: 1500)"},
                    {"scan", "compare the versions of the kernels for many sizes"},
@@ -2446,6 +2447,7 @@ main(int argn, char** argv)
             test_matrix(*backend, args.value<std::string>("matrix"), args.value<int>("stack", 1500));
         }
         if (args.exist("stress")) {
+            rng.seed(args.value<int>("seed", 42));
             stress(*backend, args.value<double>("stress"), args.value<int>("stack", 1500));
         }
         if (args.exist("bench")) {
