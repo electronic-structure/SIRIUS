@@ -232,20 +232,29 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
     size_t hist = ctx__.cfg().mixer().max_history();
     /* functions on the fine grid: density, potential, their parts, work arrays; history of the mixer in G-space */
     size_t bytes = nr * sizeof(double) * (12 * nmag + 16) + ng * 16 * (2 * hist * nmag + 20 * nmag);
+    size_t nproj = ctx__.unit_cell().num_ps_atomic_wf().first * (ctx__.hubbard_correction() ? 1 : 0);
+    size_t largest{0};
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto& type = ctx__.unit_cell().atom_type(iat);
         size_t nbf = type.mt_basis_size();
+        nproj += nbf * type.num_atoms();
         if (type.augment()) {
-            bytes += nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
+            size_t q = nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
+            bytes += q;
+            largest = std::max(largest, q);
         }
         bytes += 3 * type.num_atoms() * ng * 16 / 10;
     }
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
         size_t ngk = kset__.get<double>(ik)->num_gkvec();
         size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        bytes += ngk * 16 * (nwf + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
+        /* wave-functions and projectors exist twice: in SIRIUS and packed for the device */
+        bytes += ngk * 16 * (2 * nwf + 2 * nproj + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
     }
-    return bytes + (size_t(20) << 20);
+    /* temporary arrays of the augmentation, forces and stress */
+    bytes += largest * nmag;
+    /* measured: tables, small arrays and what the memory pool keeps */
+    return bytes + bytes / 2 + (size_t(30) << 20);
 }
 
 /* ------------------------------------------------- state machine ------------------------------------------------- */
@@ -336,7 +345,7 @@ Crystal::fail(std::string const& reason__)
         result_["reason"] = s;
     }
     saved_.reset();
-    next(bands_ ? stage_t::close : stage_t::host, phase_t::finish);
+    next(this->has_bands() ? stage_t::close : stage_t::host, phase_t::finish);
 }
 
 void
@@ -445,7 +454,6 @@ void
 Crystal::destroy_context()
 {
     bands_.reset();
-    H0_.reset();
     rho1_.reset();
     dft_.reset();
     kset_.reset();
@@ -503,7 +511,9 @@ Crystal::setup()
 
     dft_->density().initial_density();
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
-    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
+    bands_->prepare_starting_functions();
+    prepare_hamiltonian();
     if (job_.task != job_task_t::energy) {
         /* forces of the first point are not known yet, usually they are large */
         loose_          = true;
@@ -511,6 +521,14 @@ Crystal::setup()
     }
     begin_scf(ctx_->cfg().iterative_solver().energy_tolerance());
     next(stage_t::open, phase_t::occupancies);
+}
+
+/// Everything that the band solver needs from the present potential.
+void
+Crystal::prepare_hamiltonian()
+{
+    Hamiltonian0<double> H0(dft_->potential());
+    bands_->prepare_potential(H0);
 }
 
 /// Tolerance of the band solver for the first SCF step after a move of atoms.
@@ -570,7 +588,6 @@ Crystal::occupancies()
 {
     Timer t(*this, "occupancies");
 
-    H0_.reset();
     for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
         for (int is = 0; is < ctx_->num_spinors(); is++) {
             for (int j = 0; j < ctx_->num_bands(); j++) {
@@ -595,6 +612,7 @@ Crystal::potential()
     auto& itso      = ctx_->cfg().iterative_solver();
     {
         Timer t(*this, "density_host");
+        bands_->finish_valence(density);
         density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry());
     }
     {
@@ -648,10 +666,11 @@ Crystal::potential()
               << de << " (target " << scf_energy_tol_ << ")";
             result_["reason"] = s.str();
         }
+        bands_->prepare_fetch();
         next(stage_t::fetch, phase_t::end_of_scf);
         return;
     }
-    H0_ = std::make_unique<Hamiltonian0<double>>(potential);
+    prepare_hamiltonian();
     next(stage_t::bands, phase_t::occupancies);
 }
 
@@ -713,6 +732,10 @@ atomic_density(Simulation_context const& ctx__)
 void
 Crystal::end_of_scf()
 {
+    if (bands_) {
+        bands_->unpack_wave_functions();
+    }
+
     auto& uc = ctx_->unit_cell();
     int na   = uc.num_atoms();
     std::vector<r3::vector<double>> forces(na);
@@ -781,7 +804,7 @@ Crystal::end_of_scf()
         } else if (no_lapw_forces(*ctx_)) {
             result_["note"] = no_lapw_forces(*ctx_);
         }
-        next(bands_ ? stage_t::close : stage_t::host, phase_t::finish);
+        next(this->has_bands() ? stage_t::close : stage_t::host, phase_t::finish);
     };
 
     if (job_.task == job_task_t::energy) {
@@ -808,7 +831,7 @@ Crystal::end_of_scf()
         loose_           = false;
         scf_density_tol_ = density_tol_;
         scf_energy_tol_  = energy_tol_;
-        H0_              = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+        prepare_hamiltonian();
         next(stage_t::bands, phase_t::occupancies);
         return;
     }
@@ -1039,7 +1062,8 @@ Crystal::move(Geometry const& g__)
     }
 
     dft_->potential().generate(density, ctx_->use_symmetry(), true);
-    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    bands_->prepare_geometry();
+    prepare_hamiltonian();
     begin_scf(restart_tolerance());
     next(stage_t::move, phase_t::occupancies);
 }
@@ -1271,7 +1295,13 @@ Crystal::rebuild()
     saved_.reset();
 
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
-    H0_ = std::make_unique<Hamiltonian0<double>>(dft_->potential());
+    bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
+    if (wf_from_saved_) {
+        bands_->prepare_wave_functions();
+    } else {
+        bands_->prepare_starting_functions();
+    }
+    prepare_hamiltonian();
     begin_scf(restart_tolerance());
     next(stage_t::open, phase_t::occupancies);
 }
@@ -1421,11 +1451,8 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         case stage_t::open: {
             for (auto c : crystals__) {
                 guarded(*c, [&](Crystal& c) {
-                    c.bands_ = std::make_unique<Crystal_bands>(backend__, *c.ctx_, *c.kset_);
-                    c.bands_->set_potential(*c.H0_);
-                    if (c.wf_from_saved_) {
-                        c.bands_->wave_functions_to_device();
-                    }
+                    /* wave-functions of the previous basis are a part of it */
+                    c.bands_->to_device(backend__);
                 });
             }
             std::vector<Crystal*> list;
@@ -1469,7 +1496,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         case stage_t::move: {
             for (auto c : crystals__) {
                 guarded(*c, [&](Crystal& c) {
-                    c.bands_->update_geometry();
+                    c.bands_->upload();
                     c.next(stage_t::bands, phase_t::occupancies);
                 });
             }
@@ -1477,7 +1504,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         }
         case stage_t::bands: {
             for (auto c : crystals__) {
-                guarded(*c, [&](Crystal& c) { c.bands_->set_potential(*c.H0_); });
+                guarded(*c, [&](Crystal& c) { c.bands_->upload(); });
             }
             together(
                     band_request, [&](std::vector<Band_request>& r) { diagonalize(backend__, r); },
@@ -1493,6 +1520,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                         Density_request r;
                         r.crystal = c.bands_.get();
                         r.density = &c.dft_->density();
+                        r.split   = true;
                         return r;
                     },
                     [&](std::vector<Density_request>& r) { generate_valence(backend__, r); },
@@ -1502,7 +1530,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         case stage_t::fetch: {
             for (auto c : crystals__) {
                 guarded(*c, [&](Crystal& c) {
-                    c.bands_->wave_functions_to_host();
+                    c.bands_->fetch_wave_functions();
                     c.next(stage_t::host, phase_t::end_of_scf);
                 });
             }
@@ -1510,7 +1538,8 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         }
         case stage_t::close: {
             for (auto c : crystals__) {
-                c->bands_.reset();
+                /* host memory is released by a worker */
+                c->bands_->release_device();
                 c->next(stage_t::host, c->failed_ ? phase_t::finish : c->phase_);
             }
             break;

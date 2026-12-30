@@ -73,7 +73,7 @@ Options:
   --backend=NAME        cpu, cuda or auto (default: auto)
   --threads=N           number of host threads (default: all cores available to the process)
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
-                        (default auto: yes for a GPU, no for the CPU)
+                        (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
   --max_active=N        most crystals on the device at once (default 256)
   --min_stack=X         compute bands when this part of the active crystals is ready (default 0.5)
@@ -638,6 +638,19 @@ compute(Options const& o__, std::set<std::string> const& only__)
                           << s.num_band_crystals / n << " crystals) in " << s.num_band_calls << " calls, largest "
                           << s.max_band_problems << ", device busy "
                           << 100 * s.device_busy / (s.device_busy + s.device_idle + 1e-10) << "%";
+                /* The device is the limit if the thread mostly waits for it (or for host threads); time outside of the
+                 * backend is host work which keeps the device idle. */
+                auto const& d = s.device;
+                std::cout << std::setprecision(2) << "\ndevice thread, seconds: idle " << s.device_idle
+                          << ", waiting for the device " << d.seconds_waiting << ", starting work on the device "
+                          << d.seconds - d.seconds_waiting << ", own work " << s.device_busy - d.seconds << "\n  stages:";
+                for (auto const& e : s.stage_seconds) {
+                    std::cout << " " << e.first << " " << e.second;
+                }
+                std::cout << "\ndevice, per call of the band stage: launches " << d.num_device_calls / n << ", waits "
+                          << d.num_waits / n << ", copies " << d.num_copies / n << ", MB to device "
+                          << d.bytes_to_device / n / 1e6 << ", MB to host " << d.bytes_to_host / n / 1e6
+                          << "; peak memory " << d.bytes_peak / 1e9 << " GB";
             }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]
                       << " reused" << std::endl;

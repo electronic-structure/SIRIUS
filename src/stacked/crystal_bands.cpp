@@ -101,9 +101,8 @@ Crystal_bands::device_bytes(Simulation_context const& ctx__, K_point_set const& 
     return result;
 }
 
-Crystal_bands::Impl::Impl(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__)
-    : backend{backend__}
-    , ctx{ctx__}
+Crystal_bands::Impl::Impl(Simulation_context& ctx__, K_point_set& kset__)
+    : ctx{ctx__}
     , kset{kset__}
 {
     auto s = unsupported(ctx__);
@@ -135,15 +134,83 @@ Crystal_bands::Impl::Impl(Backend& backend__, Simulation_context& ctx__, K_point
         num_psi += static_cast<size_t>(size.m) * size.nb * num_spin_steps;
         num_becp += static_cast<size_t>(size.np) * size.nb * num_spin_steps;
     }
-    box_index = Device_array<int>(backend, num_gk);
-    ekin      = Device_array<double>(backend, num_gk);
-    h_diag    = Device_array<double>(backend, num_gk * ctx.num_spins());
-    o_diag    = Device_array<double>(backend, num_gk * ctx.num_spins());
-    potential = Device_array<double>(backend, num_coarse_points() * (ctx.num_mag_dims() + 1));
-    psi       = Device_array<complex_t>(backend, num_psi);
-    becp      = Device_array<complex_t>(backend, num_becp);
+    this->prepare_geometry();
+}
 
-    update_geometry();
+void
+Crystal_bands::Impl::allocate(Backend& backend__)
+{
+    /* release_device() is right also if one of the next lines throws */
+    backend = &backend__;
+
+    size_t num_gk{0};
+    size_t num_psi{0};
+    size_t num_becp{0};
+    for (int ik = 0; ik < static_cast<int>(k.size()); ik++) {
+        num_gk += k[ik].ngk;
+        num_psi  = psi_offset(ik, num_spin_steps);
+        num_becp = becp_offset(ik, num_spin_steps);
+    }
+    box_index = Device_array<int>(backend__, num_gk);
+    ekin      = Device_array<double>(backend__, num_gk);
+    h_diag    = Device_array<double>(backend__, num_gk * ctx.num_spins());
+    o_diag    = Device_array<double>(backend__, num_gk * ctx.num_spins());
+    potential = Device_array<double>(backend__, num_coarse_points() * (ctx.num_mag_dims() + 1));
+    psi       = Device_array<complex_t>(backend__, num_psi);
+    becp      = Device_array<complex_t>(backend__, num_becp);
+}
+
+void
+Crystal_bands::Impl::release_device()
+{
+    for (auto& e : k) {
+        e.projectors_device.reset();
+    }
+    box_index.reset();
+    ekin.reset();
+    h_diag.reset();
+    o_diag.reset();
+    potential.reset();
+    coupling.reset();
+    psi.reset();
+    becp.reset();
+    backend            = nullptr;
+    has_potential      = false;
+    has_wave_functions = false;
+}
+
+void
+Crystal_bands::Impl::upload()
+{
+    if (!backend) {
+        throw std::runtime_error("stacked engine: the crystal is not on the device");
+    }
+    if (new_geometry) {
+        box_index.upload(box_index_host.data());
+        ekin.upload(ekin_host.data());
+        new_geometry = false;
+    }
+    if (new_potential) {
+        potential.upload(potential_host.data());
+        /* zero blocks are not stored, so the size can change */
+        if (coupling.size() != coupling_host.size()) {
+            coupling.reset();
+            coupling = Device_array<complex_t>(*backend, coupling_host.size());
+        }
+        coupling.upload(coupling_host.data());
+        h_diag.upload(h_diag_host.data());
+        o_diag.upload(o_diag_host.data());
+        has_potential = true;
+        new_potential = false;
+    }
+    if (new_wave_functions) {
+        psi.upload(psi_host.data());
+        psi_host.clear();
+        psi_host.shrink_to_fit();
+        invalidate_projections();
+        has_wave_functions = true;
+        new_wave_functions = false;
+    }
 }
 
 Local_job
@@ -166,10 +233,12 @@ Crystal_bands::Impl::local_job(int ik__, int ispn__) const
 }
 
 void
-Crystal_bands::Impl::update_geometry()
+Crystal_bands::Impl::prepare_geometry()
 {
-    std::vector<int> idx;
-    std::vector<double> e;
+    auto& idx = box_index_host;
+    auto& e   = ekin_host;
+    idx.clear();
+    e.clear();
 
     for (auto& kd : k) {
         auto& gk = kd.kp->gkvec();
@@ -183,8 +252,9 @@ Crystal_bands::Impl::update_geometry()
             e.push_back(0.5 * gk.gkvec_cart(igloc).length2());
         }
 
-        /* projectors stay in the host memory and are copied to the device only when they are needed */
+        /* projectors stay in the host memory; the solver copies them to the device */
         kd.projectors.resize(static_cast<size_t>(kd.ngk) * num_projectors());
+        kd.projectors_uploaded = false;
         atom_beta.clear();
         if (num_beta) {
             auto gen    = kd.kp->beta_projectors().make_generator();
@@ -211,8 +281,7 @@ Crystal_bands::Impl::update_geometry()
             std::copy(src, src + kd.ngk, kd.projectors.data() + static_cast<size_t>(kd.ngk) * (num_beta + i));
         }
     }
-    box_index.upload(idx.data());
-    ekin.upload(e.data());
+    new_geometry = true;
 
     beta_block.clear();
     for (auto& a : atom_beta) {
@@ -227,32 +296,28 @@ Crystal_bands::Impl::update_geometry()
 }
 
 void
-Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
+Crystal_bands::Impl::prepare_potential(Hamiltonian0<double> const& H0__)
 {
     auto& uc = ctx.unit_cell();
 
     /* local potential */
     size_t nr = num_coarse_points();
-    std::vector<double> v(nr * (ctx.num_mag_dims() + 1));
+    auto& v   = potential_host;
+    v.resize(nr * (ctx.num_mag_dims() + 1));
     for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
         auto& f = H0__.local_op().veff(j);
         for (size_t ir = 0; ir < nr; ir++) {
             v[ir + nr * j] = f.value(static_cast<int>(ir));
         }
     }
-    potential.upload(v.data());
 
-    /* coupling matrices: first compute offsets, then set pointers when the address on the device is known */
-    std::vector<complex_t> c;
+    /* coupling matrices */
+    auto& c = coupling_host;
+    c.clear();
     auto add = [&](int size__) {
         size_t offset = c.size();
         c.resize(offset + static_cast<size_t>(size__) * size__, complex_t(0, 0));
         return offset;
-    };
-    struct Block_offset
-    {
-        int row, col, n;
-        long d, q;
     };
     auto is_zero = [&](size_t offset__) {
         return std::all_of(c.begin() + offset__, c.end(), [](complex_t z) { return z == complex_t(0, 0); });
@@ -261,7 +326,7 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
     /* position of spin blocks: H = ((0, 2), (3, 1)) */
     const std::array<int, 4> spin_row{0, 1, 0, 1};
     const std::array<int, 4> spin_col{0, 1, 1, 0};
-    std::array<std::vector<Block_offset>, 4> beta_blocks;
+    std::array<std::vector<Block>, 4> beta_blocks;
     auto fill = [&](int iop, int begin, int size, auto const& op) -> long {
         if (iop >= 2 && op.is_diag()) {
             return -1;
@@ -286,16 +351,16 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
     };
     for (int iop = 0; iop < num_ops; iop++) {
         for (auto& b : beta_block) {
-            Block_offset bo;
+            Block bo;
             bo.row = b.first;
             bo.col = b.first;
             if (num_ops == 4) {
                 bo.row += num_projectors() * spin_row[iop];
                 bo.col += num_projectors() * spin_col[iop];
             }
-            bo.n = b.second;
-            bo.d = fill(iop, b.first, b.second, H0__.D());
-            bo.q = has_q ? fill(iop, b.first, b.second, H0__.Q()) : -1;
+            bo.n        = b.second;
+            bo.d_offset = fill(iop, b.first, b.second, H0__.D());
+            bo.q_offset = has_q ? fill(iop, b.first, b.second, H0__.Q()) : -1;
             beta_blocks[iop].push_back(bo);
         }
     }
@@ -313,24 +378,6 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
             }
         }
     }
-    coupling_host = std::move(c);
-    if (coupling.size() != coupling_host.size()) {
-        coupling.reset();
-        coupling = Device_array<complex_t>(backend, coupling_host.size());
-    }
-    coupling.upload(coupling_host.data());
-
-    auto make_block = [&](Block_offset const& b) {
-        Block r;
-        r.row    = b.row;
-        r.col    = b.col;
-        r.n      = b.n;
-        r.d      = (b.d >= 0) ? coupling.data() + b.d : nullptr;
-        r.q      = (b.q >= 0) ? coupling.data() + b.q : nullptr;
-        r.d_host = (b.d >= 0) ? coupling_host.data() + b.d : nullptr;
-        r.q_host = (b.q >= 0) ? coupling_host.data() + b.q : nullptr;
-        return r;
-    };
     for (size_t ik = 0; ik < k.size(); ik++) {
         for (int ispn = 0; ispn < num_spin_steps; ispn++) {
             auto& p1 = k[ik].pass1[ispn];
@@ -340,19 +387,21 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
             for (int iop = 0; iop < num_ops; iop++) {
                 if (num_ops == 4 || iop == ispn) {
                     for (auto& b : beta_blocks[iop]) {
-                        (iop < 2 ? p1 : p2).push_back(make_block(b));
+                        (iop < 2 ? p1 : p2).push_back(b);
                     }
                 }
             }
             if (num_hub) {
-                p1.push_back(make_block({num_beta, num_beta, num_hub, u_offset[ik][ispn], -1}));
+                p1.push_back({num_beta, num_beta, num_hub, u_offset[ik][ispn], -1});
             }
         }
     }
 
     /* diagonal of H and S for the preconditioner; phase factors of atoms cancel, so atoms of a type are summed first */
-    std::vector<double> hd(h_diag.size());
-    std::vector<double> od(o_diag.size());
+    auto& hd = h_diag_host;
+    auto& od = o_diag_host;
+    hd.resize(ekin_host.size() * ctx.num_spins());
+    od.resize(ekin_host.size() * ctx.num_spins());
     for (auto& kd : k) {
         auto& gk = kd.kp->gkvec();
         for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
@@ -401,9 +450,7 @@ Crystal_bands::Impl::set_potential(Hamiltonian0<double> const& H0__)
             }
         }
     }
-    h_diag.upload(hd.data());
-    o_diag.upload(od.data());
-    has_potential = true;
+    new_potential = true;
 }
 
 void
@@ -413,7 +460,8 @@ coupling_jobs(Crystal_bands::Impl const& crystal__, int ik__, int ispn__, bool o
     auto make_jobs = [&](std::vector<Crystal_bands::Impl::Block> const& blocks, bool first,
                          std::vector<Gemm_job>& jobs) {
         for (auto& b : blocks) {
-            auto m = overlap__ ? b.q : b.d;
+            auto offset = overlap__ ? b.q_offset : b.d_offset;
+            auto m      = (offset < 0) ? nullptr : crystal__.coupling.data() + offset;
             if (!m && !first) {
                 continue;
             }
@@ -488,7 +536,7 @@ apply_h_s(Crystal_bands& crystal__, int ik__, int ispn__, int n__, complex_t con
           complex_t* sphi__)
 {
     auto& c  = crystal__.impl();
-    auto& b  = c.backend;
+    auto& b  = *c.backend;
     auto sz  = c.problem_size(ik__);
     size_t n = static_cast<size_t>(sz.m) * n__;
 
@@ -521,9 +569,15 @@ apply_h_s(Crystal_bands& crystal__, int ik__, int ispn__, int n__, complex_t con
     sphi.download(sphi__);
 }
 
-Crystal_bands::Crystal_bands(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__)
-    : impl_{std::make_unique<Impl>(backend__, ctx__, kset__)}
+Crystal_bands::Crystal_bands(Simulation_context& ctx__, K_point_set& kset__)
+    : impl_{std::make_unique<Impl>(ctx__, kset__)}
 {
+}
+
+Crystal_bands::Crystal_bands(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__)
+    : Crystal_bands(ctx__, kset__)
+{
+    this->to_device(backend__);
 }
 
 Crystal_bands::~Crystal_bands() = default;
@@ -531,28 +585,106 @@ Crystal_bands::~Crystal_bands() = default;
 Crystal_bands::Crystal_bands(Crystal_bands&&) noexcept = default;
 
 void
+Crystal_bands::to_device(Backend& backend__)
+{
+    impl_->allocate(backend__);
+    impl_->upload();
+}
+
+void
+Crystal_bands::release_device()
+{
+    impl_->release_device();
+}
+
+bool
+Crystal_bands::on_device() const
+{
+    return impl_->backend != nullptr;
+}
+
+void
+Crystal_bands::upload()
+{
+    impl_->upload();
+}
+
+void
+Crystal_bands::prepare_geometry()
+{
+    impl_->prepare_geometry();
+}
+
+void
+Crystal_bands::prepare_potential(Hamiltonian0<double> const& H0__)
+{
+    impl_->prepare_potential(H0__);
+}
+
+void
+Crystal_bands::prepare_starting_functions()
+{
+    for (int ik = 0; ik < static_cast<int>(impl_->k.size()); ik++) {
+        impl_->k[ik].start = starting_functions(*impl_, ik);
+    }
+}
+
+void
+Crystal_bands::finish_valence(Density& density__)
+{
+    stacked::finish_valence(*this, density__);
+}
+
+void
 Crystal_bands::update_geometry()
 {
-    impl_->update_geometry();
+    this->prepare_geometry();
+    this->upload();
 }
 
 void
 Crystal_bands::set_potential(Hamiltonian0<double> const& H0__)
 {
-    impl_->set_potential(H0__);
+    this->prepare_potential(H0__);
+    this->upload();
+}
+
+void
+Crystal_bands::prepare_fetch()
+{
+    auto& c  = *impl_;
+    int last = static_cast<int>(c.k.size()) - 1;
+    c.psi_host.resize(c.psi_offset(last, c.num_spin_steps));
+}
+
+void
+Crystal_bands::fetch_wave_functions()
+{
+    this->prepare_fetch();
+    impl_->psi.download(impl_->psi_host.data());
+    impl_->fetched = true;
 }
 
 void
 Crystal_bands::wave_functions_to_host()
 {
+    this->fetch_wave_functions();
+    this->unpack_wave_functions();
+}
+
+void
+Crystal_bands::unpack_wave_functions()
+{
     auto& c = *impl_;
-    std::vector<complex_t> buf(c.psi.size());
-    c.psi.download(buf.data());
+    if (!c.fetched) {
+        return;
+    }
+    auto& buf = c.psi_host;
     for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
         auto& wf = c.k[ik].kp->spinor_wave_functions();
         int ngk  = c.k[ik].ngk;
         for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
-            auto src = buf.data() + (c.psi_ptr(ik, ispn) - c.psi.data());
+            auto src = buf.data() + c.psi_offset(ik, ispn);
             for (int j = 0; j < c.num_bands; j++) {
                 for (int s = 0; s < c.num_sc; s++, src += ngk) {
                     std::copy(src, src + ngk, wf.at(memory_t::host, 0, wf::spin_index(ispn + s), wf::band_index(j)));
@@ -560,18 +692,29 @@ Crystal_bands::wave_functions_to_host()
             }
         }
     }
+    buf.clear();
+    buf.shrink_to_fit();
+    c.fetched = false;
 }
 
 void
 Crystal_bands::wave_functions_to_device()
 {
-    auto& c = *impl_;
-    std::vector<complex_t> buf(c.psi.size());
+    this->prepare_wave_functions();
+    this->upload();
+}
+
+void
+Crystal_bands::prepare_wave_functions()
+{
+    this->prepare_fetch();
+    auto& c   = *impl_;
+    auto& buf = c.psi_host;
     for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
         auto& wf = c.k[ik].kp->spinor_wave_functions();
         int ngk  = c.k[ik].ngk;
         for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
-            auto dst = buf.data() + (c.psi_ptr(ik, ispn) - c.psi.data());
+            auto dst = buf.data() + c.psi_offset(ik, ispn);
             for (int j = 0; j < c.num_bands; j++) {
                 for (int s = 0; s < c.num_sc; s++, dst += ngk) {
                     auto src = wf.at(memory_t::host, 0, wf::spin_index(ispn + s), wf::band_index(j));
@@ -580,9 +723,7 @@ Crystal_bands::wave_functions_to_device()
             }
         }
     }
-    c.psi.upload(buf.data());
-    c.invalidate_projections();
-    c.has_wave_functions = true;
+    c.new_wave_functions = true;
 }
 
 } // namespace sirius::stacked

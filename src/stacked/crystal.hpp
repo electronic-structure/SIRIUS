@@ -101,7 +101,6 @@ class Crystal
     std::unique_ptr<K_point_set> kset_;
     std::unique_ptr<DFT_ground_state> dft_;
     std::unique_ptr<Density> rho1_;
-    std::unique_ptr<Hamiltonian0<double>> H0_;
     std::unique_ptr<Crystal_bands> bands_;
     std::unique_ptr<Saved_state> saved_;
 
@@ -167,6 +166,9 @@ class Crystal
     restart_tolerance() const;
     void
     begin_scf(double solver_tol__);
+
+    void
+    prepare_hamiltonian();
     void
     occupancies();
     void
@@ -251,7 +253,7 @@ class Crystal
     bool
     has_bands() const
     {
-        return bands_ != nullptr;
+        return bands_ && bands_->on_device();
     }
 
     /// Memory on the device, known when the crystal waits for stage_t::open.

@@ -60,6 +60,7 @@ class Stream
         /* occupies memory of the device */
         bool active{false};
         size_t device_bytes{0};
+        /* known after the setup */
         size_t host_bytes{0};
         /* the item belongs to a worker or to the device thread at the moment */
         bool in_work{false};
@@ -92,7 +93,10 @@ class Stream
     size_t device_limit_{0};
     size_t device_used_{0};
     size_t host_limit_{0};
-    size_t host_used_{0};
+    /* largest crystal so far */
+    size_t host_largest_{0};
+    /* number of crystals of known size so far */
+    int num_known_{0};
     int64_t counter_{0};
     std::exception_ptr error_;
     std::mutex mutex_timers_;
@@ -137,7 +141,6 @@ class Stream
         std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
         for (auto e : list) {
             size_t d = e->crystal->device_bytes();
-            size_t h = e->crystal->host_bytes();
             if (d > device_limit_) {
                 std::stringstream s;
                 s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (device_limit_ >> 20)
@@ -145,14 +148,12 @@ class Stream
                 e->crystal->cancel(s.str());
                 continue;
             }
-            bool fits = num_active_ == 0 || (num_active_ < options_.max_active && device_used_ + d <= device_limit_ &&
-                                             host_used_ + h <= host_limit_);
+            bool fits =
+                    num_active_ == 0 || (num_active_ < options_.max_active && device_used_ + d <= device_limit_);
             if (fits) {
                 e->active       = true;
                 e->device_bytes = d;
-                e->host_bytes   = h;
                 device_used_ += d;
-                host_used_ += h;
                 num_active_++;
                 stats_.max_active = std::max(stats_.max_active, num_active_);
             }
@@ -176,7 +177,6 @@ class Stream
         if (e__.active) {
             e__.active = false;
             device_used_ -= e__.device_bytes;
-            host_used_ -= e__.host_bytes;
             num_active_--;
         }
     }
@@ -249,11 +249,25 @@ class Stream
         return stage_t::done;
     }
 
+    /// True if the host has memory for one more crystal.
+    /** All crystals which were read are counted. The size of a crystal is known only after its setup: until then it is
+     *  taken as large as the largest one, and as 1/8 of the memory while only a few are known. */
+    bool
+    host_memory_left_locked() const
+    {
+        size_t unknown = num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8) : host_largest_;
+        size_t used    = (num_reading_ + 1) * unknown;
+        for (auto& e : items_) {
+            used += e.host_bytes ? e.host_bytes : unknown;
+        }
+        return used <= host_limit_ || (items_.empty() && num_reading_ == 0);
+    }
+
     /// True if it is worth to prepare one more crystal.
     bool
     want_job_locked() const
     {
-        if (no_more_jobs_ || stop_) {
+        if (no_more_jobs_ || stop_ || !host_memory_left_locked()) {
             return false;
         }
         int waiting = num_waiting_locked() + num_reading_;
@@ -263,8 +277,7 @@ class Stream
         }
         /* a few crystals must be ready to replace those which leave */
         int ahead = std::max(options_.num_workers, num_active_ / 8);
-        return waiting < ahead && host_used_ < host_limit_ &&
-               (num_active_ < options_.max_active || waiting < options_.num_workers);
+        return waiting < ahead && (num_active_ < options_.max_active || waiting < options_.num_workers);
     }
 
     void
@@ -287,6 +300,10 @@ class Stream
             e->in_work = false;
             e->coming  = e->crystal->coming_stage();
             e->queue   = counter_++;
+            /* the stage is over, nobody else changes the crystal now */
+            num_known_ += (e->host_bytes == 0 && e->crystal->host_bytes() != 0);
+            e->host_bytes = e->crystal->host_bytes();
+            host_largest_ = std::max(host_largest_, e->host_bytes);
             /* the wave-functions are gone from the device */
             if (!e->crystal->has_bands() && e->crystal->stage() != stage_t::open) {
                 release_locked(*e);
@@ -423,6 +440,8 @@ class Stream
         std::stringstream warnings;
         rte::warning_stream() = &warnings;
 
+        /* do not count the start of the backend */
+        backend_->reset_stats();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
@@ -478,7 +497,9 @@ class Stream
             warnings.str("");
             warnings.clear();
             timer.clear(1000);
-            stats_.device_busy += std::chrono::duration<double>(clock_t::now() - t0).count();
+            double seconds = std::chrono::duration<double>(clock_t::now() - t0).count();
+            stats_.device_busy += seconds;
+            stats_.stage_seconds[to_string(stage)] += seconds;
             stats_.num_calls++;
             stats_.num_stacked += crystals.size();
             if (stage == stage_t::bands) {
@@ -489,6 +510,7 @@ class Stream
             }
             put_back(list);
         }
+        stats_.device = backend_->stats();
         backend_.reset();
     }
 
@@ -527,7 +549,9 @@ class Stream
         size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
         host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;
 
-        stack_ = options_.stack != Stream_options::stack_t::no;
+        /* each worker would take most of the memory of a GPU for itself: only one worker can have its own */
+        stack_ = options_.stack != Stream_options::stack_t::no ||
+                 (options_.num_workers > 1 && options_.backend != "cpu");
         std::vector<std::thread> threads;
         std::atomic<bool> device_ready{false};
         if (stack_) {
@@ -535,7 +559,7 @@ class Stream
                 guarded([&]() {
                     /* a GPU context belongs to the thread which works with it */
                     backend_ = make_backend(options_.backend);
-                    if (backend_->name() == "cpu" && options_.stack == Stream_options::stack_t::automatic) {
+                    if (backend_->name() == "cpu" && options_.stack != Stream_options::stack_t::yes) {
                         /* cores are the same for host and device stages, a queue between them would only cost time */
                         stack_ = false;
                         backend_.reset();
