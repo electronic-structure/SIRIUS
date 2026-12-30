@@ -100,6 +100,13 @@ Force::calc_forces_nonloc()
 {
     PROFILE("sirius::Force::calc_forces_nonloc");
 
+    if (nonlocal_sum_.size()) {
+        forces_nonloc_ = std::move(nonlocal_sum_);
+        nonlocal_sum_  = mdarray<double, 2>();
+        symmetrize_forces(ctx_.unit_cell(), forces_nonloc_);
+        return forces_nonloc_;
+    }
+
     if (ctx_.cfg().parameters().precision_wf() == "fp32") {
 #if defined(SIRIUS_USE_FP32)
         this->calc_forces_nonloc_aux<float>();

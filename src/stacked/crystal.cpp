@@ -757,6 +757,16 @@ Crystal::end_of_scf()
         }
     }
 
+    if (bands_ && with_forces && with_stress) {
+        /* the largest part of both for big cells: done together */
+        Timer t(*this, "forces");
+        mdarray<double, 2> f, s;
+        if (bands_->nonlocal_forces_stress(dft_->potential(), f, s)) {
+            dft_->forces().nonlocal_sum(std::move(f));
+            dft_->stress().nonlocal_sum(std::move(s));
+        }
+    }
+
     double fsum{0}, ssum{0};
     if (with_stress && (job_.task != job_task_t::relax_atoms)) {
         Timer t(*this, "stress");

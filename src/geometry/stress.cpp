@@ -1021,6 +1021,19 @@ Stress::calc_stress_vloc()
 r3::matrix<double>
 Stress::calc_stress_nonloc()
 {
+    if (nonlocal_sum_.size()) {
+        stress_nonloc_.zero();
+        for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ia++) {
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 3; j++) {
+                    stress_nonloc_(i, j) -= nonlocal_sum_(j * 3 + i, ia) / ctx_.unit_cell().omega();
+                }
+            }
+        }
+        nonlocal_sum_ = mdarray<double, 2>();
+        symmetrize_stress_tensor(ctx_.unit_cell().symmetry(), stress_nonloc_);
+        return stress_nonloc_;
+    }
     if (ctx_.cfg().parameters().precision_wf() == "fp32") {
 #if defined(SIRIUS_USE_FP32)
         if (ctx_.gamma_point()) {

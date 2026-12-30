@@ -108,6 +108,7 @@ set(_SOURCES
   "stacked/crystal.cpp"
   "stacked/crystal_bands.cpp"
   "stacked/geometry_optimizer.cpp"
+  "stacked/nonlocal_forces.cpp"
   "stacked/stream.cpp"
   "stacked/valence_density.cpp"
   )
