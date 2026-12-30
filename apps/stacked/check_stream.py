@@ -172,7 +172,12 @@ def mixed(args):
 
 
 def relax(args):
-    jobs = [dict(j, task=args.task) for j in jobs_of(args)]
+    jobs = []
+    for x in args.scale or [1.0]:
+        for j in jobs_of(args):
+            uc = j["unit_cell"]
+            uc["lattice_vectors_scale"] = uc.get("lattice_vectors_scale", 1.0) * x
+            jobs.append(dict(j, task=args.task, id=j["id"] + ("" if x == 1.0 else "_x%g" % x)))
     res = run_stream(args, "relax", jobs, args.options)
     ok = True
     for j in jobs:
@@ -389,6 +394,8 @@ def main():
     p.add_argument("--stream", required=True, help="sirius.stream")
     p.add_argument("--work", required=True, help="folder for inputs and results")
     p.add_argument("--task", default="relax_cell", help="for relax: relax_cell or relax_atoms")
+    p.add_argument("--scale", type=float, action="append",
+                   help="for relax: start from a cell scaled by this number (tests of large strains); can be repeated")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--tol", type=float, default=1e-6)
     p.add_argument("--density_tol", type=float, default=1e-9, help="0: as in the input")

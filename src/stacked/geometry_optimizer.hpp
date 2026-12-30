@@ -60,6 +60,8 @@ class Geometry_optimizer
     std::vector<double> x_;
     std::vector<double> g_;
     double e_{0};
+    /* false if the energy of the best point comes from another basis set */
+    bool same_energy_{true};
     /* point for which forces are expected */
     std::vector<double> x_trial_;
     double trust_{1};

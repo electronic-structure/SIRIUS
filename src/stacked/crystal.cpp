@@ -848,7 +848,9 @@ Crystal::end_of_scf()
 
     if (relaxed || out_of_steps) {
         /* go on with the basis, symmetry and k-points of the present geometry, most probably this is the last point */
-        last_point_ = out_of_steps;
+        last_point_    = out_of_steps;
+        relaxed_once_  = true;
+        same_gradient_ = false;
         loose_      = false;
         if (single_) {
             next(stage_t::host, phase_t::rebuild);
@@ -880,8 +882,7 @@ Crystal::end_of_scf()
                 }
             }
         } else if (new_basis_) {
-            /* from the second new basis on all gradients have the same meaning */
-            optimizer_->new_basis(num_rebuilds_ > 1);
+            optimizer_->new_basis(same_gradient_);
         }
         new_basis_ = false;
         if (fresh_) {
@@ -900,6 +901,20 @@ Crystal::end_of_scf()
         }
     }
     move(g);
+}
+
+/// Largest element of the strain which transforms one cell into another.
+static double
+max_strain(r3::matrix<double> const& from__, r3::matrix<double> const& to__)
+{
+    auto f = dot(to__, inverse(from__));
+    double result{0};
+    for (int x : {0, 1, 2}) {
+        for (int y : {0, 1, 2}) {
+            result = std::max(result, std::abs(f(x, y) - (x == y)));
+        }
+    }
+    return result;
 }
 
 /// True if a new simulation context for the present geometry would have the same plane-waves, k-points and symmetry.
@@ -1006,10 +1021,15 @@ Crystal::move(Geometry const& g__)
     density.rho().rg().f_pw_local(0) = uc.num_electrons() / uc.omega();
     density.fft_transform(1);
 
-    /* Lost symmetry: the set of k-points is not complete any more. Second reason: after the first change of the basis the
-     * crystal is close to the minimum, but the minimum of a fixed basis is not the final one if the cutoff is low. From
-     * now on each cell gets its own basis and the optimizer learns from gradients which all have the final meaning. */
-    if (uc.symmetry().size() < num_sym_start_ || (num_rebuilds_ > 0 && !same_basis())) {
+    /* Lost symmetry: the set of k-points is not complete any more. Second reason: the crystal was relaxed once and is
+     * close to the minimum, but the minimum of a fixed basis is not the final one if the cutoff is low. From now on each
+     * cell gets its own basis and the optimizer learns from gradients which all have the final meaning. Third reason:
+     * after a large change of the cell the old basis has a wrong cutoff. */
+    bool lost      = uc.symmetry().size() < num_sym_start_;
+    bool new_basis = relaxed_once_ && !same_basis();
+    if (lost || new_basis || max_strain(basis_lattice_, uc.lattice_vectors()) > 0.1) {
+        /* the change of the gradient because of the basis is small in comparison with that of a large strain */
+        same_gradient_ = !lost;
         save_state();
         next(stage_t::close, phase_t::rebuild);
         return;
@@ -1084,22 +1104,62 @@ Crystal::save_state()
     }
 }
 
+namespace {
+
+/// Index of a G-vector in another set or -1.
+/** Gvec::index_by_gvec() expects a vector inside of the box of its set. Vectors of the previous basis can be outside if
+ *  the cell became smaller. */
+class Gvec_lookup
+{
+  private:
+    fft::Gvec const& gvec_;
+    r3::vector<int> min_{0, 0, 0};
+    r3::vector<int> max_{0, 0, 0};
+
+  public:
+    explicit Gvec_lookup(fft::Gvec const& gvec__)
+        : gvec_(gvec__)
+    {
+        for (int ig = 0; ig < gvec__.count(); ig++) {
+            auto G = gvec__.gvec(gvec_index_t::local(ig));
+            for (int x : {0, 1, 2}) {
+                min_[x] = std::min(min_[x], G[x]);
+                max_[x] = std::max(max_[x], G[x]);
+            }
+        }
+    }
+
+    int
+    operator()(r3::vector<int> const& G__) const
+    {
+        for (int x : {0, 1, 2}) {
+            if (G__[x] < min_[x] || G__[x] > max_[x]) {
+                return -1;
+            }
+        }
+        return gvec_.index_by_gvec(G__);
+    }
+};
+
+} // namespace
+
 void
 Crystal::restore_density()
 {
     auto& density = dft_->density();
     double s      = saved_->omega / ctx_->unit_cell().omega();
     density.zero();
+    Gvec_lookup lookup(ctx_->gvec());
     for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
         for (size_t ig = 0; ig < saved_->gvec.size(); ig++) {
             auto z  = saved_->f[j][ig] * s;
-            int ig1 = ctx_->gvec().index_by_gvec(saved_->gvec[ig]);
+            int ig1 = lookup(saved_->gvec[ig]);
             if (ig1 >= 0) {
                 density.component(j).rg().f_pw_local(ig1) = z;
             }
             if (ctx_->gvec().reduced()) {
                 /* another half of the sphere can be stored in the new set */
-                ig1 = ctx_->gvec().index_by_gvec(saved_->gvec[ig] * (-1));
+                ig1 = lookup(saved_->gvec[ig] * (-1));
                 if (ig1 >= 0) {
                     density.component(j).rg().f_pw_local(ig1) = std::conj(z);
                 }
@@ -1157,9 +1217,10 @@ Crystal::restore_wave_functions()
         for (int is = 0; is < ctx_->num_spins(); is++) {
             wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, ctx_->num_bands()));
         }
+        Gvec_lookup lookup(kp.gkvec());
         for (size_t ig = 0; ig < src[ik]->gvec.size(); ig++) {
-            int ig1 = kp.gkvec().index_by_gvec(src[ik]->gvec[ig]);
-            int ig2 = kp.gkvec().reduced() ? kp.gkvec().index_by_gvec(src[ik]->gvec[ig] * (-1)) : -1;
+            int ig1 = lookup(src[ik]->gvec[ig]);
+            int ig2 = kp.gkvec().reduced() ? lookup(src[ik]->gvec[ig] * (-1)) : -1;
             for (int is = 0; is < ctx_->num_spins(); is++) {
                 for (int j = 0; j < ctx_->num_bands(); j++) {
                     auto z = src[ik]->wf(ig, j, is);

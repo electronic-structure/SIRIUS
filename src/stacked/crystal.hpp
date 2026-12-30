@@ -137,6 +137,10 @@ class Crystal
     bool fresh_{true};
     /* true if the optimizer has to be told that energies are not comparable */
     bool new_basis_{false};
+    /* the crystal was relaxed in some basis, since then each new cell gets its own basis */
+    bool relaxed_once_{false};
+    /* gradients before and after the last change of the basis have the same meaning */
+    bool same_gradient_{false};
     r3::matrix<double> basis_lattice_;
     /* the largest of forces and stress in units of their targets */
     double relax_residual_{0};
