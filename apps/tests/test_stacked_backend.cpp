@@ -20,11 +20,48 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <numeric>
+#if defined(STACKED_STANDALONE)
+/* only the CUDA backend and this file, no other part of SIRIUS; see src/stacked/README.md */
+#include "core/cmd_args.hpp"
+#include "stacked/backend_cuda.hpp"
+namespace sirius {
+static void
+initialize(bool)
+{
+}
+static void
+finalize(bool)
+{
+}
+const double twopi = 6.2831853071795864769;
+namespace stacked {
+std::unique_ptr<Backend>
+make_backend(std::string const&)
+{
+    return make_backend_cuda();
+}
+} // namespace stacked
+} // namespace sirius
+#else
 #include "sirius.hpp"
 #include "stacked/backend.hpp"
+#endif
 
 using namespace sirius;
 using namespace sirius::stacked;
+
+/// True if all library functions behind the backend repeat their results to the last bit.
+static bool
+is_reproducible(Backend const& b__)
+{
+#if defined(SIRIUS_STACKED_CUDA_STANDIN)
+    /* a failure is planted by position in the batch: such jobs are done by another solver */
+    return b__.name() == "cpu" || !std::getenv("CUDA_STANDIN_SYEV_FAIL");
+#else
+    return b__.name() == "cpu";
+#endif
+}
 
 static std::mt19937 rng(42);
 
@@ -104,7 +141,8 @@ struct Sphere_data
     std::array<int, 3> box;
     std::vector<std::array<int, 3>> g;
     std::vector<int> index;
-    Sphere_data(std::array<int, 3> box__)
+    /* the radius is given in units of the box */
+    Sphere_data(std::array<int, 3> box__, double radius__ = 0.25)
         : box(box__)
     {
         std::array<double, 3> k{rnd(-0.5, 0.5), rnd(-0.5, 0.5), rnd(-0.5, 0.5)};
@@ -113,7 +151,7 @@ struct Sphere_data
                 for (int l = -box[2] / 4; l <= box[2] / 4; l++) {
                     double r = std::pow((i + k[0]) / box[0], 2) + std::pow((j + k[1]) / box[1], 2) +
                                std::pow((l + k[2]) / box[2], 2);
-                    if (r < 1.0 / 16) {
+                    if (r < radius__ * radius__) {
                         g.push_back({i, j, l});
                     }
                 }
@@ -402,7 +440,7 @@ random_hpd(int n__, int ld__, double shift__)
 static void
 test_lapack(Backend& b__)
 {
-    std::vector<int> sizes({5, 0, 1, 40, 17, 8, 90, 33, 2, 64});
+    std::vector<int> sizes({5, 0, 1, 40, 17, 8, 90, 33, 2, 64, 31, 32, 97, 130, 250});
     /* jobs 3 and 5 are broken: not positive definite and NaN */
     std::vector<Potrf_job> pjobs;
     std::vector<Trsm_job> tjobs;
@@ -608,6 +646,862 @@ test_residuals(Backend& b__)
     report("copy", diff_c, 0);
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* transforms of all lengths and of realistic size, compared with a slow transform along the three directions */
+
+static void
+slow_fft(std::vector<complex_t>& f__, std::array<int, 3> const& box__, int sign__)
+{
+    int stride{1};
+    for (int d = 0; d < 3; d++) {
+        int n = box__[d];
+        std::vector<complex_t> w(n);
+        for (int i = 0; i < n; i++) {
+            w[i] = std::polar(1.0, sign__ * twopi * i / n);
+        }
+        std::vector<complex_t> line(n);
+        for (size_t i = 0; i < f__.size(); i++) {
+            if ((i / stride) % n) {
+                continue;
+            }
+            for (int k = 0; k < n; k++) {
+                complex_t z{0, 0};
+                for (int j = 0, jk = 0; j < n; j++) {
+                    z += f__[i + size_t(stride) * j] * w[jk];
+                    jk += k;
+                    jk -= jk >= n ? n : 0;
+                }
+                line[k] = z;
+            }
+            for (int k = 0; k < n; k++) {
+                f__[i + size_t(stride) * k] = line[k];
+            }
+        }
+        stride *= n;
+    }
+}
+
+/// Compare apply_local and add_density for one job with any set of plane waves.
+static double
+compare_local(Backend& b__, std::array<int, 3> box__, std::vector<int> index__, int nvec__, int nspin__)
+{
+    int nr  = box__[0] * box__[1] * box__[2];
+    int ngk = index__.size();
+    int ld  = ngk * nspin__ + 1;
+    Pair<int> index(b__, index__);
+    Pair<double> v(b__, random_vector<double>(size_t(nr) * 4));
+    Pair<double> rho(b__, random_vector<double>(size_t(nr) * 4));
+    Pair<double> ekin(b__, random_vector<double>(ngk));
+    Pair<complex_t> psi(b__, random_vector<complex_t>(size_t(ld) * nvec__));
+    Pair<complex_t> hpsi(b__, random_vector<complex_t>(size_t(ld) * nvec__));
+
+    Local_job j;
+    Density_job d;
+    j.box = d.box = box__;
+    j.ngk = d.ngk = ngk;
+    j.nvec = d.nvec = nvec__;
+    j.nspin = d.nspin = nspin__;
+    j.box_index = d.box_index = index.d.data();
+    j.psi = d.psi = psi.d.data();
+    j.ld_psi = d.ld_psi = ld;
+    j.ekin              = ekin.d.data();
+    j.hpsi              = hpsi.d.data();
+    j.ld_hpsi           = ld;
+    for (int i = 0; i < nspin__ * nspin__; i++) {
+        j.v[i]   = v.d.data() + size_t(nr) * i;
+        d.rho[i] = rho.d.data() + size_t(nr) * i;
+    }
+    d.weight = random_vector<double>(nvec__);
+    b__.apply_local({j});
+    b__.add_density({d});
+
+    auto h = hpsi.h;
+    auto r = rho.h;
+    for (int l = 0; l < nvec__; l++) {
+        std::array<std::vector<complex_t>, 2> f;
+        for (int is = 0; is < nspin__; is++) {
+            f[is].assign(nr, 0.0);
+            for (int ig = 0; ig < ngk; ig++) {
+                f[is][index__[ig]] = psi.h[ig + ngk * is + size_t(ld) * l];
+            }
+            slow_fft(f[is], box__, 1);
+        }
+        for (int ir = 0; ir < nr; ir++) {
+            auto V   = [&](int i) { return v.h[ir + size_t(nr) * i]; };
+            auto R   = [&](int i) -> double& { return r[ir + size_t(nr) * i]; };
+            double w = d.weight[l];
+            auto up  = f[0][ir];
+            R(0) += w * std::norm(up);
+            if (nspin__ == 1) {
+                f[0][ir] = V(0) * up;
+            } else {
+                auto dn = f[1][ir];
+                auto z  = up * std::conj(dn);
+                R(1) += w * std::norm(dn);
+                R(2) += 2 * w * z.real();
+                R(3) -= 2 * w * z.imag();
+                f[0][ir] = V(0) * up + complex_t(V(2), -V(3)) * dn;
+                f[1][ir] = V(1) * dn + complex_t(V(2), V(3)) * up;
+            }
+        }
+        for (int is = 0; is < nspin__; is++) {
+            slow_fft(f[is], box__, -1);
+            for (int ig = 0; ig < ngk; ig++) {
+                size_t i = ig + ngk * is + size_t(ld) * l;
+                h[i]     = f[is][index__[ig]] / double(nr) + ekin.h[ig] * psi.h[i];
+            }
+        }
+    }
+    /* density relative to its size */
+    double rmax{1};
+    for (auto e : r) {
+        rmax = std::max(rmax, std::abs(e));
+    }
+    return std::max(max_diff(hpsi.get(), h), max_diff(rho.get(), r) / rmax);
+}
+
+static void
+test_fft_sizes(Backend& b__)
+{
+    double diff{0};
+    int num{0};
+    for (int n = 1; n <= 128; n++) {
+        int m = n;
+        for (int k : {2, 3, 5}) {
+            while (m % k == 0) {
+                m /= k;
+            }
+        }
+        /* SIRIUS makes only boxes of 2, 3 and 5; the CUDA backend takes other lengths by means of the library */
+        if (m != 1 && (n > 22 || b__.name() == "cpu")) {
+            continue;
+        }
+        for (int d = 0; d < 3; d++) {
+            std::array<int, 3> box{4, 3, 5};
+            box[d] = n;
+            /* any set of points, not only a sphere */
+            std::vector<int> index(box[0] * box[1] * box[2]);
+            std::iota(index.begin(), index.end(), 0);
+            std::shuffle(index.begin(), index.end(), rng);
+            index.resize(irnd(1, index.size()));
+            diff = std::max(diff, compare_local(b__, box, index, 2, 1 + num % 2));
+            num++;
+        }
+    }
+    report("transforms of all lengths up to 128", diff, 1e-13);
+
+    diff = 0;
+    for (auto box : std::vector<std::array<int, 3>>({{24, 25, 27}, {45, 48, 40}, {80, 72, 60}})) {
+        Sphere_data s(box);
+        diff = std::max(diff, compare_local(b__, box, s.index, box[0] == 24 ? 35 : 1, box[0] == 45 ? 2 : 1));
+    }
+    report("transforms of realistic boxes", diff, 1e-13);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* a job does not depend on its neighbours: order, number, NaN in one of them */
+
+/// Results of all jobs for a given order; one job (if it is not -1) gets NaN in its input.
+using batch_function = std::function<std::vector<std::vector<double>>(std::vector<int> const& order__, int poison__)>;
+
+static void
+check_independence(std::string label__, int num_jobs__, double tol__, batch_function run__)
+{
+    std::vector<int> order(num_jobs__);
+    std::iota(order.begin(), order.end(), 0);
+    auto ref = run__(order, -1);
+    double diff{0};
+    for (int t = 0; t < 3; t++) {
+        std::shuffle(order.begin(), order.end(), rng);
+        /* jobs with even number do some work for sure */
+        int poison = 2 * irnd(0, num_jobs__ / 2 - 1);
+        auto list  = order;
+        if (t == 2) {
+            /* a small part of the jobs */
+            list.resize(3);
+            poison = -1;
+        }
+        auto r = run__(list, poison);
+        for (size_t i = 0; i < list.size(); i++) {
+            if (list[i] != poison) {
+                diff = std::max(diff, r[i].size() == ref[list[i]].size() ? max_diff(r[i], ref[list[i]]) : 1e100);
+            }
+        }
+    }
+    report("independent jobs: " + label__, diff, tol__);
+}
+
+static std::vector<double>
+flatten(std::vector<complex_t> const& v__)
+{
+    auto p = reinterpret_cast<double const*>(v__.data());
+    return std::vector<double>(p, p + 2 * v__.size());
+}
+
+static void
+test_independence(Backend& b__)
+{
+    double const nan = std::numeric_limits<double>::quiet_NaN();
+    int const num    = 24;
+    using Cvec       = std::unique_ptr<Pair<complex_t>>;
+
+    /* put NaN into the middle of a matrix */
+    auto input = [&](std::vector<complex_t> v, bool poison) {
+        if (poison) {
+            v[v.size() / 2] = nan;
+        }
+        return std::make_unique<Pair<complex_t>>(b__, std::move(v));
+    };
+
+    /* local potential and density: 4 jobs share potential and density like k-points of a crystal */
+    std::vector<std::array<int, 3>> boxes({{10, 12, 9}, {15, 16, 12}, {8, 8, 8}, {12, 10, 18}, {20, 15, 16}, {9, 9, 6}});
+    std::vector<Sphere_data> spheres;
+    std::vector<std::vector<complex_t>> psi;
+    std::vector<int> nvec;
+    std::vector<std::vector<double>> weight, pot;
+    for (int i = 0; i < num; i++) {
+        spheres.emplace_back(boxes[i / 4]);
+        nvec.push_back(i % 2 ? irnd(0, 5) : irnd(30, 40));
+        psi.push_back(random_vector<complex_t>(spheres[i].g.size() * nvec[i]));
+        weight.push_back(random_vector<double>(nvec[i]));
+    }
+    for (auto& b : boxes) {
+        pot.push_back(random_vector<double>(b[0] * b[1] * b[2]));
+    }
+    check_independence("apply_local", num, 0, [&](std::vector<int> const& order, int poison) {
+        std::vector<Local_job> jobs;
+        std::vector<Cvec> x, y;
+        std::vector<std::unique_ptr<Pair<int>>> idx;
+        std::vector<std::unique_ptr<Pair<double>>> v, e;
+        for (auto& p : pot) {
+            v.push_back(std::make_unique<Pair<double>>(b__, p));
+        }
+        for (int i : order) {
+            int ngk = spheres[i].g.size();
+            x.push_back(input(psi[i], i == poison));
+            y.push_back(std::make_unique<Pair<complex_t>>(b__, psi[i]));
+            idx.push_back(std::make_unique<Pair<int>>(b__, spheres[i].index));
+            e.push_back(std::make_unique<Pair<double>>(b__, std::vector<double>(ngk, 0.5)));
+            Local_job j;
+            j.box       = boxes[i / 4];
+            j.ngk       = ngk;
+            j.nvec      = nvec[i];
+            j.box_index = idx.back()->d.data();
+            j.ekin      = e.back()->d.data();
+            j.v[0]      = v[i / 4]->d.data();
+            j.psi       = x.back()->d.data();
+            j.hpsi      = y.back()->d.data();
+            j.ld_psi = j.ld_hpsi = ngk;
+            jobs.push_back(j);
+        }
+        b__.apply_local(jobs);
+        std::vector<std::vector<double>> r;
+        for (auto& p : y) {
+            r.push_back(flatten(p->get()));
+        }
+        return r;
+    });
+    /* here a "job" is a crystal: 4 k-points in the same order, one density */
+    check_independence("add_density", 6, 0, [&](std::vector<int> const& order, int poison) {
+        std::vector<Density_job> jobs;
+        std::vector<Cvec> x;
+        std::vector<std::unique_ptr<Pair<int>>> idx;
+        std::vector<std::unique_ptr<Pair<double>>> rho;
+        for (int c : order) {
+            rho.push_back(std::make_unique<Pair<double>>(b__, pot[c]));
+        }
+        /* k-points of different crystals are mixed */
+        for (int k = 0; k < 4; k++) {
+            for (size_t c = 0; c < order.size(); c++) {
+                int i   = 4 * order[c] + k;
+                int ngk = spheres[i].g.size();
+                x.push_back(input(psi[i], order[c] == poison && k == 0));
+                idx.push_back(std::make_unique<Pair<int>>(b__, spheres[i].index));
+                Density_job j;
+                j.box       = boxes[order[c]];
+                j.ngk       = ngk;
+                j.nvec      = nvec[i];
+                j.box_index = idx.back()->d.data();
+                j.psi       = x.back()->d.data();
+                j.ld_psi    = ngk;
+                j.weight    = weight[i];
+                j.rho[0]    = rho[c]->d.data();
+                jobs.push_back(j);
+            }
+        }
+        b__.add_density(jobs);
+        std::vector<std::vector<double>> r;
+        for (auto& p : rho) {
+            r.push_back(p->get());
+        }
+        return r;
+    });
+
+    /* dense matrices */
+    std::vector<int> size_n;
+    std::vector<int> size_m;
+    std::vector<std::vector<complex_t>> a, h, x;
+    std::vector<std::vector<double>> diag, eval;
+    for (int i = 0; i < num; i++) {
+        size_n.push_back(i % 2 ? irnd(0, 40) : irnd(10, 110));
+        size_m.push_back(irnd(1, 300));
+        a.push_back(random_hpd(size_n[i], size_n[i], 1));
+        h.push_back(random_hpd(size_n[i], size_n[i], -0.3 * size_n[i]));
+        x.push_back(random_vector<complex_t>(size_n[i] * size_m[i]));
+        diag.push_back(random_vector<double>(size_m[i]));
+        eval.push_back(random_vector<double>(size_n[i]));
+    }
+    check_independence("gemm", num, 0, [&](std::vector<int> const& order, int poison) {
+        std::vector<Gemm_job> jobs;
+        std::vector<Cvec> v;
+        for (int i : order) {
+            v.push_back(input(x[i], i == poison));
+            v.push_back(input(a[i], false));
+            v.push_back(input(x[i], false));
+            Gemm_job j;
+            j.m   = size_m[i];
+            j.n = j.k = size_n[i];
+            j.a       = v[v.size() - 3]->d.data();
+            j.b       = v[v.size() - 2]->d.data();
+            j.c       = v[v.size() - 1]->d.data();
+            j.lda = j.ldc = size_m[i];
+            j.ldb         = size_n[i];
+            j.beta        = 1;
+            if (j.n) {
+                jobs.push_back(j);
+            }
+        }
+        b__.gemm(jobs);
+        std::vector<std::vector<double>> r;
+        for (size_t i = 0; i < order.size(); i++) {
+            r.push_back(flatten(v[3 * i + 2]->get()));
+        }
+        return r;
+    });
+    check_independence("potrf and trsm", num, 0, [&](std::vector<int> const& order, int poison) {
+        std::vector<Potrf_job> jobs;
+        std::vector<Trsm_job> tjobs;
+        std::vector<Cvec> u, b;
+        for (int i : order) {
+            u.push_back(input(a[i], i == poison));
+            b.push_back(input(x[i], false));
+            Potrf_job j;
+            j.n = j.lda = size_n[i];
+            j.a         = u.back()->d.data();
+            jobs.push_back(j);
+            Trsm_job t;
+            t.m = t.ldb = size_m[i];
+            t.n = t.ldu = size_n[i];
+            t.u         = u.back()->d.data();
+            t.b         = b.back()->d.data();
+            tjobs.push_back(t);
+        }
+        b__.potrf(jobs);
+        b__.trsm(tjobs);
+        std::vector<std::vector<double>> r;
+        for (size_t i = 0; i < order.size(); i++) {
+            r.push_back(flatten(u[i]->get()));
+            auto t = flatten(b[i]->get());
+            r.back().insert(r.back().end(), t.begin(), t.end());
+            /* the poisoned job must be found and no other one */
+            r.back().push_back(jobs[i].info);
+            if (order[i] == poison && jobs[i].info == 0) {
+                num_failed++;
+                std::printf("potrf did not report NaN\n");
+            }
+        }
+        return r;
+    });
+    /* libraries may choose another algorithm for another batch: then only energies can be compared */
+    bool const same = is_reproducible(b__);
+    check_independence("heevd", num, same ? 0 : 1e-10, [&](std::vector<int> const& order, int poison) {
+        std::vector<Heevd_job> jobs;
+        std::vector<Cvec> z;
+        for (int i : order) {
+            auto t = h[i];
+            for (int c = 0; c < size_n[i]; c++) {
+                for (int l = c + 1; l < size_n[i]; l++) {
+                    /* the lower triangle is not referenced */
+                    t[l + size_n[i] * c] = nan;
+                }
+            }
+            if (i == poison) {
+                t[size_n[i]] = nan;
+            }
+            z.push_back(input(t, false));
+            Heevd_job j;
+            j.n = j.lda = size_n[i];
+            j.a         = z.back()->d.data();
+            jobs.push_back(j);
+        }
+        b__.heevd(jobs);
+        std::vector<std::vector<double>> r;
+        for (size_t i = 0; i < order.size(); i++) {
+            r.push_back(jobs[i].eval);
+            r.back().push_back(jobs[i].info);
+            if (same) {
+                auto t = flatten(z[i]->get());
+                r.back().insert(r.back().end(), t.begin(), t.end());
+            }
+            if (order[i] == poison && jobs[i].info == 0) {
+                num_failed++;
+                std::printf("heevd did not report NaN\n");
+            }
+        }
+        return r;
+    });
+    check_independence("residuals", num, 0, [&](std::vector<int> const& order, int poison) {
+        std::vector<Residual_job> jobs;
+        std::vector<Cvec> v;
+        std::vector<std::unique_ptr<Pair<double>>> d;
+        for (int i : order) {
+            v.push_back(input(x[i], i == poison));
+            v.push_back(input(x[i], false));
+            v.push_back(input(x[i], false));
+            d.push_back(std::make_unique<Pair<double>>(b__, diag[i]));
+            Residual_job j;
+            j.m       = size_m[i];
+            j.n       = size_n[i];
+            j.hpsi    = v[v.size() - 3]->d.data();
+            j.spsi    = v[v.size() - 2]->d.data();
+            j.res     = v[v.size() - 1]->d.data();
+            j.ld_hpsi = j.ld_spsi = j.ld_res = j.m;
+            j.h_diag = j.o_diag = d.back()->d.data();
+            j.eval              = eval[i];
+            jobs.push_back(j);
+        }
+        b__.residuals(jobs);
+        std::vector<std::vector<double>> r;
+        for (size_t i = 0; i < order.size(); i++) {
+            r.push_back(flatten(v[3 * i + 2]->get()));
+            r.back().insert(r.back().end(), jobs[i].norm.begin(), jobs[i].norm.end());
+        }
+        return r;
+    });
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* memory and mistakes of the caller */
+
+static void
+test_memory(Backend& b__)
+{
+    size_t const start = b__.stats().bytes_allocated;
+    size_t const avail = b__.available();
+    {
+        std::vector<Pair<double>> list;
+        for (int i = 0; i < 400; i++) {
+            if (list.size() > 20 && irnd(0, 1)) {
+                std::swap(list[irnd(0, list.size() - 1)], list.back());
+                list.pop_back();
+            } else {
+                list.emplace_back(b__, random_vector<double>(irnd(1, 3000)));
+            }
+        }
+        double diff{0};
+        for (auto& e : list) {
+            diff = std::max(diff, max_diff(e.get(), e.h));
+        }
+        report("arrays keep their contents", diff, 0);
+        bool ok = false;
+        try {
+            b__.allocate(size_t(1) << 50);
+        } catch (std::bad_alloc const&) {
+            ok = true;
+        }
+        report("too large array is refused", ok ? 0 : 1, 0);
+    }
+    report("arena is back to the start", double(b__.stats().bytes_allocated) - double(start), 0);
+    /* the CPU backend looks at the free memory of the machine */
+    if (b__.name() == "cuda") {
+        report("available memory is back", double(avail) - double(b__.available()), 0);
+    }
+
+    /* the same address with another set of plane waves */
+    std::array<int, 3> box{12, 10, 9};
+    double diff{0};
+    for (int i = 0; i < 3; i++) {
+        Sphere_data s(box);
+        s.index.resize(50);
+        diff = std::max(diff, compare_local(b__, box, s.index, 1, 1));
+    }
+    report("box_index is changed in place", diff, 1e-13);
+
+    if (b__.name() == "cuda") {
+        std::vector<complex_t> host(100);
+        Pair<complex_t> d(b__, host);
+        Gemm_job j;
+        j.m = j.n = j.k = 10;
+        j.lda = j.ldb = j.ldc = 10;
+        j.a = j.b = d.d.data();
+        j.c       = host.data();
+        int num{0};
+        try {
+            b__.gemm({j});
+        } catch (std::invalid_argument const&) {
+            num++;
+        }
+        j.c   = d.d.data();
+        j.lda = 9;
+        try {
+            b__.gemm({j});
+        } catch (std::invalid_argument const&) {
+            num++;
+        }
+        report("wrong arguments are refused", 2 - num, 0);
+    }
+}
+
+/// Many k-points with different spheres: tables which a backend keeps for them may have to be dropped and made again.
+static void
+test_many_spheres(Backend& b__)
+{
+    std::array<int, 3> box{32, 30, 36};
+    int const num = 100;
+    Pair<double> v(b__, random_vector<double>(box[0] * box[1] * box[2]));
+    std::vector<Sphere_data> s;
+    std::vector<std::unique_ptr<Pair<int>>> idx;
+    std::vector<std::unique_ptr<Pair<double>>> ekin;
+    std::vector<std::unique_ptr<Pair<complex_t>>> x, y;
+    std::vector<Local_job> jobs;
+    for (int i = 0; i < num; i++) {
+        s.emplace_back(box);
+        int ngk = s.back().g.size();
+        idx.push_back(std::make_unique<Pair<int>>(b__, s.back().index));
+        ekin.push_back(std::make_unique<Pair<double>>(b__, random_vector<double>(ngk)));
+        x.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(ngk)));
+        y.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(ngk)));
+        Local_job j;
+        j.box       = box;
+        j.ngk       = ngk;
+        j.nvec      = 1;
+        j.box_index = idx.back()->d.data();
+        j.ekin      = ekin.back()->d.data();
+        j.v[0]      = v.d.data();
+        j.psi       = x.back()->d.data();
+        j.hpsi      = y.back()->d.data();
+        j.ld_psi = j.ld_hpsi = ngk;
+        jobs.push_back(j);
+    }
+    double diff{0};
+    /* the second round finds a different state of the tables */
+    for (int r = 0; r < 2; r++) {
+        b__.apply_local(jobs);
+        for (int i = r; i < num; i += 25) {
+            std::vector<complex_t> f(v.h.size(), 0.0);
+            for (int ig = 0; ig < jobs[i].ngk; ig++) {
+                f[s[i].index[ig]] = x[i]->h[ig];
+            }
+            slow_fft(f, box, 1);
+            for (size_t ir = 0; ir < f.size(); ir++) {
+                f[ir] *= v.h[ir] / double(f.size());
+            }
+            slow_fft(f, box, -1);
+            auto h = y[i]->get();
+            for (int ig = 0; ig < jobs[i].ngk; ig++) {
+                diff = std::max(diff, std::abs(h[ig] - f[s[i].index[ig]] - ekin[i]->h[ig] * x[i]->h[ig]));
+            }
+        }
+        std::reverse(jobs.begin(), jobs.end());
+        std::reverse(s.begin(), s.end());
+        std::reverse(x.begin(), x.end());
+        std::reverse(y.begin(), y.end());
+        std::reverse(ekin.begin(), ekin.end());
+    }
+    report("many different spheres", diff, 1e-13);
+}
+
+/// Thousands of small jobs must end up in a few launches.
+static void
+test_stacking(Backend& b__)
+{
+    int const num = 3000;
+    Pair<complex_t> a(b__, random_vector<complex_t>(40 * 40));
+    Pair<complex_t> c(b__, std::vector<complex_t>(40 * 40 * num));
+    std::vector<Gemm_job> jobs;
+    for (int i = 0; i < num; i++) {
+        Gemm_job j;
+        j.m   = irnd(0, 40);
+        j.n   = irnd(0, 40);
+        j.k   = irnd(0, 40);
+        j.lda = j.ldb = j.ldc = 40;
+        j.a = j.b = a.d.data();
+        j.c       = c.d.data() + 1600 * i;
+        jobs.push_back(j);
+    }
+    auto s0 = b__.stats();
+    b__.gemm(jobs);
+    auto s1 = b__.stats();
+    double diff{0};
+    auto r = c.get();
+    for (int i = 0; i < num; i++) {
+        auto& j = jobs[i];
+        for (int n = 0; n < j.n; n++) {
+            for (int m = 0; m < j.m; m++) {
+                complex_t z = r[1600 * i + m + 40 * n];
+                for (int k = 0; k < j.k; k++) {
+                    z -= a.h[m + 40 * k] * a.h[k + 40 * n];
+                }
+                diff = std::max(diff, std::abs(z));
+            }
+        }
+    }
+    report("3000 small products", diff, 1e-13);
+    char const* method = std::getenv("SIRIUS_STACKED_GEMM");
+    if (b__.name() == "cuda" && !(method && std::string(method) == "cublas")) {
+        report("launches for them", s1.num_device_calls - s0.num_device_calls, 1);
+        report("waits for them", s1.num_waits - s0.num_waits, 0);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* timings of job lists like those of the solver */
+
+struct Bench_options
+{
+    int crystals;
+    int kpoints;
+    int bands;
+    int repeat;
+};
+
+/// Kernels for crystals of about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors.
+static void
+benchmark_stacked(Backend& b__, Bench_options o__)
+{
+    int const nb    = o__.bands;
+    int const nbeta = 3 * nb;
+    /* average size of the subspace */
+    int const nsub = 2 * nb;
+    /* boxes of different crystals around 45^3; the sphere is a bit smaller than the box allows as in SIRIUS */
+    std::vector<int> sides({45, 48, 40, 45, 50, 45, 48, 45});
+
+    struct Kpoint
+    {
+        int ngk;
+        int crystal;
+        Device_array<int> index;
+        Device_array<double> ekin;
+        Device_array<complex_t> psi, hpsi, phi;
+        Device_array<complex_t> beta;
+        Device_array<complex_t> small;
+    };
+    std::vector<Kpoint> kp;
+    std::vector<Device_array<double>> pot;
+    std::vector<std::array<int, 3>> box;
+    /* the contents does not matter for the speed: one host array for all */
+    std::vector<complex_t> noise;
+    size_t bytes{0};
+    double nr_tot{0};
+    for (int c = 0; c < o__.crystals; c++) {
+        int n = sides[c % sides.size()];
+        box.push_back({n, n, n});
+        nr_tot += double(n) * n * n / o__.crystals;
+        auto v = random_vector<double>(n * n * n);
+        pot.emplace_back(b__, v.size());
+        pot.back().upload(v.data());
+        for (int k = 0; k < o__.kpoints; k++) {
+            Sphere_data s(box.back(), 0.237);
+            Kpoint p;
+            p.ngk     = s.g.size();
+            p.crystal = c;
+            if (noise.size() < size_t(p.ngk) * nbeta) {
+                noise = random_vector<complex_t>(size_t(p.ngk) * nbeta * 1.2);
+            }
+            p.index = Device_array<int>(b__, p.ngk);
+            p.index.upload(s.index.data());
+            p.ekin = Device_array<double>(b__, p.ngk);
+            p.ekin.upload(std::vector<double>(p.ngk, 0.5).data());
+            p.psi   = Device_array<complex_t>(b__, size_t(p.ngk) * nb);
+            p.hpsi  = Device_array<complex_t>(b__, size_t(p.ngk) * nb);
+            p.phi   = Device_array<complex_t>(b__, size_t(p.ngk) * nsub);
+            p.beta  = Device_array<complex_t>(b__, size_t(p.ngk) * nbeta);
+            p.small = Device_array<complex_t>(b__, size_t(nbeta) * nbeta);
+            for (auto* e : {&p.psi, &p.hpsi, &p.phi, &p.beta, &p.small}) {
+                e->upload(noise.data());
+                bytes += e->size() * sizeof(complex_t);
+            }
+            kp.push_back(std::move(p));
+        }
+    }
+    int const num = kp.size();
+    double ngk_tot{0};
+    for (auto& e : kp) {
+        ngk_tot += double(e.ngk) / num;
+    }
+    std::printf("\n%i crystals, %i k-points, %i bands, %.0f plane waves, box of %.0f points, %.1f GB of arrays\n",
+                o__.crystals, o__.kpoints, nb, ngk_tot, nr_tot, bytes / 1e9);
+#if defined(SIRIUS_STACKED_CUDA_STANDIN)
+    if (b__.name() == "cuda") {
+        std::printf("NOT A GPU: this is the CPU stand-in for CUDA, the timings mean nothing\n");
+    }
+#endif
+    std::printf("%-34s %10s %10s %12s %10s %8s\n", "call", "time [ms]", "jobs", "us per job", "TFlop/s", "launches");
+
+    double dummy;
+    auto sync = [&]() { b__.copy_to_host(&dummy, kp[0].ekin.data(), sizeof(double)); };
+    /* returns seconds */
+    auto measure = [&](char const* label, double flops, int num_jobs, std::function<void()> f,
+                       std::function<void()> prepare = nullptr) {
+        double best{1e10};
+        int64_t calls{0};
+        for (int i = 0; i <= o__.repeat; i++) {
+            if (prepare) {
+                prepare();
+            }
+            sync();
+            auto s0 = b__.stats();
+            auto t0 = std::chrono::steady_clock::now();
+            f();
+            sync();
+            double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            calls    = b__.stats().num_device_calls - s0.num_device_calls;
+            /* the first call makes tables and plans */
+            if (i > 0) {
+                best = std::min(best, t);
+            }
+        }
+        std::printf("%-34s %10.3f %10i %12.2f %10.3f %8i\n", label, best * 1e3, num_jobs, best * 1e6 / num_jobs,
+                    flops / best / 1e12, int(calls));
+        std::fflush(stdout);
+        return best;
+    };
+    auto gemm = [&](char const* label, char op, int m, int n, int k, complex_t* (*a)(Kpoint&), complex_t* (*b)(Kpoint&),
+                    complex_t* (*c)(Kpoint&)) {
+        /* negative numbers stand for the number of plane waves */
+        std::vector<Gemm_job> jobs;
+        double flops{0};
+        for (auto& e : kp) {
+            Gemm_job j;
+            j.op_a = op;
+            j.m    = m < 0 ? e.ngk : m;
+            j.n    = n;
+            j.k    = k < 0 ? e.ngk : k;
+            j.a    = a(e);
+            j.b    = b(e);
+            j.c    = c(e);
+            j.lda  = op == 'N' ? j.m : j.k;
+            j.ldb  = j.k;
+            j.ldc  = j.m;
+            flops += 8.0 * j.m * j.n * j.k;
+            jobs.push_back(j);
+        }
+        return measure(label, flops, num, [&]() { b__.gemm(jobs); });
+    };
+
+    double const fft_flops = 5 * nr_tot * std::log2(nr_tot);
+
+    std::vector<Local_job> ljobs;
+    std::vector<Density_job> djobs;
+    std::vector<Residual_job> rjobs;
+    std::vector<Copy_job> cjobs;
+    for (auto& e : kp) {
+        Local_job j;
+        j.box       = box[e.crystal];
+        j.ngk       = e.ngk;
+        j.nvec      = nb;
+        j.box_index = e.index.data();
+        j.ekin      = e.ekin.data();
+        j.v[0]      = pot[e.crystal].data();
+        j.psi       = e.psi.data();
+        j.hpsi      = e.hpsi.data();
+        j.ld_psi = j.ld_hpsi = e.ngk;
+        ljobs.push_back(j);
+        Density_job d;
+        d.box       = j.box;
+        d.ngk       = j.ngk;
+        d.nvec      = nb;
+        d.box_index = j.box_index;
+        d.psi       = j.psi;
+        d.ld_psi    = e.ngk;
+        d.weight.assign(nb, 1e-10);
+        d.rho[0] = pot[e.crystal].data();
+        djobs.push_back(d);
+        Residual_job r;
+        r.m    = e.ngk;
+        r.n    = nb;
+        r.hpsi = e.hpsi.data();
+        r.spsi = e.psi.data();
+        r.res  = e.phi.data();
+        r.ld_hpsi = r.ld_spsi = r.ld_res = e.ngk;
+        r.h_diag = r.o_diag = e.ekin.data();
+        r.eval.assign(nb, 0.1);
+        rjobs.push_back(r);
+        Copy_job c;
+        c.m      = e.ngk;
+        c.src    = e.psi.data();
+        c.dst    = e.phi.data();
+        c.ld_src = c.ld_dst = e.ngk;
+        for (int i = 0; i < nb; i += 2) {
+            c.col.push_back(i);
+        }
+        cjobs.push_back(c);
+    }
+
+    double const t_local   = measure("apply_local", 2 * fft_flops * num * nb, num, [&]() { b__.apply_local(ljobs); });
+    double const t_density = measure("add_density", fft_flops * num * nb, num, [&]() { b__.add_density(djobs); });
+    double const t_inner = gemm("gemm <beta|psi>", 'C', nbeta, nb, -1, [](Kpoint& e) { return e.beta.data(); },
+                                [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
+    double const t_add   = gemm("gemm beta * D<beta|psi>", 'N', -1, nb, nbeta, [](Kpoint& e) { return e.beta.data(); },
+                                [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
+    double const t_over  = gemm("gemm <phi|psi>", 'C', nsub, nb, -1, [](Kpoint& e) { return e.phi.data(); },
+                                [](Kpoint& e) { return e.psi.data(); }, [](Kpoint& e) { return e.small.data(); });
+    double const t_trans = gemm("gemm phi * z", 'N', -1, nb, nsub, [](Kpoint& e) { return e.phi.data(); },
+                                [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
+    double const t_res   = measure("residuals", 0, num, [&]() { b__.residuals(rjobs); });
+    double const t_copy  = measure("copy", 0, num, [&]() { b__.copy(cjobs); });
+
+    /* matrices of the subspace: sizes differ a bit between the k-points */
+    std::vector<Potrf_job> pjobs(num);
+    std::vector<Trsm_job> tjobs(num);
+    auto hpd = random_hpd(nb, nb, nb);
+    for (int i = 0; i < num; i++) {
+        auto& e      = kp[i];
+        pjobs[i].n   = nb - i % 8;
+        pjobs[i].lda = nb;
+        pjobs[i].a   = e.small.data();
+        tjobs[i].m   = e.ngk;
+        tjobs[i].n   = nb - i % 8;
+        tjobs[i].u   = e.small.data();
+        tjobs[i].ldu = nb;
+        tjobs[i].b   = e.hpsi.data();
+        tjobs[i].ldb = e.ngk;
+    }
+    auto upload = [&](std::vector<complex_t> const& v) {
+        for (auto& e : kp) {
+            b__.copy_to_device(e.small.data(), v.data(), v.size() * sizeof(complex_t));
+        }
+    };
+    double const n3      = double(nb) * nb * nb;
+    double const t_potrf = measure("potrf", 4 * n3 / 3 * num, num, [&]() { b__.potrf(pjobs); }, [&]() { upload(hpd); });
+    double const t_trsm =
+            measure("trsm", 4.0 * nb * nb * ngk_tot * num, num, [&]() { b__.trsm(tjobs); });
+    double t_eig{0};
+    for (int n : {nb, 2 * nb, 3 * nb}) {
+        std::vector<Heevd_job> jobs(num);
+        for (int i = 0; i < num; i++) {
+            jobs[i].n   = n - i % 8;
+            jobs[i].lda = n;
+            jobs[i].a   = kp[i].small.data();
+        }
+        auto a       = random_hpd(n, n, 0);
+        std::string l = "heevd " + std::to_string(n - 7) + ".." + std::to_string(n);
+        /* reduction 16/3, solution about 4, transformation 8 n^3 */
+        double t = measure(l.c_str(), 17.0 * n * n * n * num, num, [&]() { b__.heevd(jobs); }, [&]() { upload(a); });
+        if (n == 2 * nb) {
+            t_eig = t;
+        }
+    }
+
+    /* one step of the solver: H and S for a block of bands, orthogonalization, matrix of the subspace, rotation */
+    double const step = t_local + t_inner + 2 * t_add + 2 * (t_over + t_trans) + t_potrf + 3 * t_trsm + 2 * t_over +
+                        3 * t_trans + t_eig + t_res + 2 * t_copy;
+    std::printf("one step of all bands: %.3f ms = %.1f us per k-point\n", step * 1e3, step * 1e6 / num);
+    /* 15 SCF iterations with 4.7 steps each and one density */
+    double const total = 15 * (4.7 * step + t_density) / o__.crystals;
+    std::printf("device time for 15 SCF iterations with 4.7 steps: %.3f s per crystal\n", total);
+}
+
 /// Time of one H application for a given box, all bands in one job.
 static void
 benchmark(Backend& b__, int n__, int nvec__)
@@ -642,15 +1536,49 @@ benchmark(Backend& b__, int n__, int nvec__)
 int
 main(int argn, char** argv)
 {
-    cmd_args args(argn, argv, {{"backend=", "(string) name of the backend"}, {"benchmark", "measure apply_local"}});
+    cmd_args args(argn, argv,
+                  {{"backend=", "(string) name of the backend: cpu, cuda or auto"},
+                   {"benchmark", "measure apply_local for one job"},
+                   {"bench", "measure job lists of crystals with about 10 atoms"},
+                   {"crystals=", "(int) number of crystals for --bench (default: 1, 8 and 32, as far as they fit)"},
+                   {"kpoints=", "(int) number of k-points for --bench (default: 30)"},
+                   {"bands=", "(int) number of bands for --bench (default: 60)"},
+                   {"repeat=", "(int) number of measurements for --bench (default: 5)"},
+                   {"no_tests", "skip the tests"}});
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     sirius::initialize(1);
     {
         auto backend = make_backend(args.value<std::string>("backend", "cpu"));
-        test_fft(*backend);
-        test_gemm(*backend);
-        test_lapack(*backend);
-        test_residuals(*backend);
-        report("memory is returned", backend->stats().bytes_allocated, 0);
+        std::printf("backend: %s\n", backend->name().c_str());
+        if (!args.exist("no_tests")) {
+            test_fft(*backend);
+            test_fft_sizes(*backend);
+            test_gemm(*backend);
+            test_lapack(*backend);
+            test_residuals(*backend);
+            test_independence(*backend);
+            test_memory(*backend);
+            test_many_spheres(*backend);
+            test_stacking(*backend);
+            report("memory is returned", backend->stats().bytes_allocated, 0);
+            auto s = backend->stats();
+            std::printf("jobs: %lld, transforms: %lld, launches: %lld, waits: %lld\n", (long long)s.num_jobs,
+                        (long long)s.num_fft, (long long)s.num_device_calls, (long long)s.num_waits);
+        }
+        if (args.exist("bench")) {
+            std::vector<int> crystals({1, 8, 32});
+            if (args.exist("crystals")) {
+                crystals = {args.value<int>("crystals")};
+            }
+            for (int c : crystals) {
+                try {
+                    benchmark_stacked(*backend, {c, args.value<int>("kpoints", 30), args.value<int>("bands", 60),
+                                                 args.value<int>("repeat", 5)});
+                } catch (std::bad_alloc const&) {
+                    std::printf("%i crystals do not fit into the memory\n", c);
+                }
+            }
+        }
         if (args.exist("benchmark")) {
             for (int n : {24, 32, 36, 45, 48, 60}) {
                 for (int nvec : {1, 2, 4, 32}) {
