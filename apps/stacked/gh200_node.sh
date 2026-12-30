@@ -1,0 +1,313 @@
+#!/bin/bash
+# This file is part of SIRIUS electronic structure library.
+#
+# Copyright (c), ETH Zurich.  All rights reserved.
+#
+# Please, refer to the LICENSE file in the root directory.
+# SPDX-License-Identifier: BSD-3-Clause
+
+help_text="All four modules of a node with GH200: a node hour costs the same if one or four of them work.
+
+  apps/stacked/gh200_node.sh [LOG]
+
+  LOG           name of the log file (default: gh200_node.log)
+
+First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
+  module 0      gh200_first_run.sh
+  module 1-3    the runs of gh200_compare.sh, two on each: sirius.stream and 1 process of sirius.scf, 4 and 8, 16 and 32
+The comparison is printed when all are ready. Then a long list of the same crystals:
+  one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
+  four modules  one sirius.stream on each module with its quarter of the list, at the same time
+The speed-up is the sum of the rates of the four over the rate of the one, both stopped after the same time.
+
+Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs visible.
+
+Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the two scripts, and
+  GH200_FIRST_RUN       0: without gh200_first_run.sh, module 0 is not used in the first part (default: 1)
+  GH200_PART_MINUTES    time for the first part (default: 30)
+  GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
+  GH200_NODE_CRYSTALS   length of the long list (default: 16384)
+"
+log=gh200_node.log
+for a in "$@"; do
+    case "$a" in
+        -h | --help) echo "$help_text"; exit 0 ;;
+        -*) echo "unknown option $a, try --help"; exit 2 ;;
+        *) log="$a" ;;
+    esac
+done
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
+part_minutes="${GH200_PART_MINUTES:-30}"
+seconds="${GH200_NODE_SECONDS:-240}"
+crystals="${GH200_NODE_CRYSTALS:-16384}"
+first_run="${GH200_FIRST_RUN:-1}"
+parts=("" "stream 1" "4 8" "16 32")
+
+stop() {
+    echo "gh200_node.sh can't start: $*" >&2
+    exit 1
+}
+for x in "$part_minutes" "$seconds" "$crystals" "$first_run"; do
+    case "$x" in "" | *[!0-9]*) stop "'$x' is not a number" ;; esac
+done
+for x in python3 taskset timeout nvidia-smi; do
+    command -v $x > /dev/null || stop "$x is not in PATH"
+done
+stream="${SIRIUS_STREAM:-$(command -v sirius.stream || ls -t "$root"/*/apps/stacked/sirius.stream 2> /dev/null | head -1)}"
+[ -n "$stream" ] || stop "sirius.stream is not found: set SIRIUS_STREAM"
+IFS=, read -r -a gpus <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+[ ${#gpus[@]} -ge 4 ] || stop "four GPUs are needed, CUDA_VISIBLE_DEVICES is '$CUDA_VISIBLE_DEVICES'"
+for g in "${gpus[@]:0:4}"; do
+    nvidia-smi -i "$g" -L 2> /dev/null | grep -q GPU || stop "nvidia-smi does not see GPU $g"
+done
+work="${GH200_WORK:-$(mktemp -d /dev/shm/gh200_node.XXXXXX)}"
+keep_work=${GH200_WORK:+1}
+mkdir -p "$work" && touch "$log" || stop "can't write $log or $work"
+work="$(cd "$work" && pwd)"
+: > "$log"
+
+# -------------------------------------------------------------------------------------------------------- helpers
+# names of the user, of the machine and of folders do not belong into a file which is sent around
+clean() {
+    sed -u -e "s#$work#GH200_WORK#g" -e "s#$root#SIRIUS#g" -e "s#$(dirname "$stream")#STREAM_FOLDER#g" \
+        -e "s#${HOME:-/nonexistent}#~#g" -e "s#\b$(id -un 2> /dev/null || echo nobody)\b#USER#g" \
+        -e "s#\b$(uname -n)\b[.a-zA-Z0-9-]*#HOST#g"
+}
+say() { echo "$*" | clean | tee -a "$log"; }
+title() { say ""; say "=================== $* ==================="; }
+failures=""
+problem() { failures="$failures"$'\n'"  - $1"; }
+children=()
+finish() {
+    # the scripts and programs which are started here stop their own children
+    [ ${#children[@]} = 0 ] || { kill "${children[@]}" 2> /dev/null; wait "${children[@]}" 2> /dev/null; }
+    [ -n "$keep_work" ] || rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+cat > "$work/node.py" << 'PY'
+"""Parts of gh200_node.sh: host cores of the modules, lists, table."""
+import json, os, re, subprocess, sys
+
+
+def expand(text):
+    r = []
+    for x in text.strip().split(","):
+        if x:
+            a, _, b = x.partition("-")
+            r += range(int(a), int(b or a) + 1)
+    return r
+
+
+def cores(gpus):
+    """cores of the NUMA node next to each GPU, otherwise equal parts in the order of the GPUs"""
+    allowed = sorted(os.sched_getaffinity(0))
+    found = []
+    try:
+        for g in gpus:
+            bus = subprocess.check_output(["nvidia-smi", "-i", g, "--query-gpu=pci.bus_id", "--format=csv,noheader"],
+                                          universal_newlines=True).strip().lower()
+            node = int(open("/sys/bus/pci/devices/%s/numa_node" % bus[-12:]).read())
+            found.append([c for c in expand(open("/sys/devices/system/node/node%i/cpulist" % node).read())
+                          if c in allowed])
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        found = []
+    every = sum(found, [])
+    if not found or not all(found) or len(set(every)) != len(every):
+        n = len(allowed) // len(gpus)
+        # less cores than GPUs is only possible in a test of this script
+        found = [allowed[i * n:(i + 1) * n] or [allowed[i % len(allowed)]] for i in range(len(gpus))]
+    for c in found:
+        print(",".join(map(str, c)))
+
+
+def split(name, num):
+    """every module gets the same mixture: the list repeats 6 kinds"""
+    lines = open(name).read().splitlines()
+    for m in range(num):
+        with open("%s.%i" % (name, m), "w") as f:
+            f.write("".join(x + "\n" for i, x in enumerate(lines) if i // 6 % num == m))
+
+
+def one(folder):
+    """finished crystals, their kinds, seconds, rate in the steady state, use of the GPU, crystals which have failed"""
+    done, bad = {}, []
+    name = os.path.join(folder, "out.jsonl")
+    for line in open(name) if os.path.exists(name) else []:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r["status"] == "ok":
+            done[r["id"]] = r
+        else:
+            bad.append("%s: %s %s" % (r["id"], r["status"], r.get("reason", "")))
+    text = open(os.path.join(folder, "log"), errors="replace").read()
+    m = re.search(r"^steady state: (\d+) crystals per hour", text, re.M)
+    t = re.search(r"failed in ([\d.]+) s,", text)
+    use = []
+    for line in open(os.path.join(folder, "smi")):
+        try:
+            use.append(float(line.split(",")[0]))
+        except ValueError:
+            pass
+    return done, float(t.group(1)) if t else 0, float(m.group(1)) if m else None, sum(use) / len(use) if use else 0, bad
+
+
+def table(work, num):
+    runs = [("one module, 0", one(work + "/alone"))] + [("all, module %i" % m, one(work + "/node%i" % m)) for m in range(num)]
+    print("%-15s %9s %8s %16s %16s %9s" % ("", "finished", "time/s", "per hour, all", "per hour, steady", "GPU use, %"))
+    for tag, (done, t, steady, use, bad) in runs:
+        print("%-15s %9i %8.1f %16s %16s %9.0f" % (tag, len(done), t, "%.0f" % (len(done) * 3600 / t) if t else "-",
+                                                  "%.0f" % steady if steady else "-", use))
+    result = 0
+    for title, rate in (("start included", lambda r: len(r[0]) * 3600 / r[1] if r[1] else 0),
+                        ("steady state", lambda r: r[2] or 0)):
+        a, b = rate(runs[0][1]), [rate(r) for _, r in runs[1:]]
+        if a and all(b):
+            print("%s: one module %.0f, four modules together %.0f crystals per hour, speed-up %.2f" %
+                  (title, a, sum(b), sum(b) / a))
+        else:
+            print("%s: no speed-up, a run is missing%s" %
+                  (title, " or was too short" if title == "steady state" else ""))
+            result = 1
+    # module 0 has computed the same crystals alone and next to the others
+    a, b = runs[0][1][0], runs[1][1][0]
+    both = [i for i in a if i in b]
+    if both:
+        print("the same crystal alone and next to the other modules: %i crystals, largest difference of the energy %.1e Ha" %
+              (len(both), max(abs(a[i]["energy"] - b[i]["energy"]) for i in both)))
+    for tag, r in runs:
+        for e in r[4][:3]:
+            print("%s: %s" % (tag, e))
+            result = 1
+    return result
+
+
+if __name__ == "__main__":
+    what, a = sys.argv[1], sys.argv[2:]
+    if what == "cores":
+        cores(a)
+    elif what == "split":
+        split(a[0], int(a[1]))
+    elif what == "table":
+        sys.exit(table(a[0], int(a[1])))
+PY
+mapfile -t cores < <(python3 "$work/node.py" cores "${gpus[@]:0:4}")
+[ ${#cores[@]} = 4 ] || stop "can't find the host cores of the four modules"
+
+title "modules"
+for m in 0 1 2 3; do
+    say "module $m: GPU ${gpus[m]}, host cores $(taskset -c "${cores[m]}" awk '/Cpus_allowed_list/ {print $2}' /proc/self/status)"
+done
+
+# ------------------------------------------------------------------------------------------- first part: side by side
+title "first part: gh200_first_run.sh and the runs of gh200_compare.sh side by side"
+t0=$SECONDS
+for m in 0 1 2 3; do
+    mkdir -p "$work/part$m"
+    # the scripts take the host cores which they are allowed to use
+    if [ $m = 0 ]; then
+        [ "$first_run" = 1 ] || continue
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" \
+            taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
+    else
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" GH200_PART="${parts[m]}" GH200_MINUTES="$part_minutes" \
+            taskset -c "${cores[m]}" "$root/apps/stacked/gh200_compare.sh" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
+    fi
+    children[m]=$!
+    say "module $m: ${parts[m]:-gh200_first_run.sh}"
+done
+codes=()
+for m in "${!children[@]}"; do
+    wait "${children[m]}"
+    codes[m]=$?
+done
+children=()
+say "time: $((SECONDS - t0)) s"
+for m in "${!codes[@]}"; do
+    title "module $m: ${parts[m]:-gh200_first_run.sh}, exit code ${codes[m]}"
+    clean < "$work/part$m.screen" | tee -a "$log"
+    [ "${codes[m]}" = 0 ] || problem "module $m (${parts[m]:-gh200_first_run.sh}) has problems, see its log"
+done
+
+title "sirius.stream and sirius.scf, each on one module"
+mkdir -p "$work/all"
+processes=""
+for m in 1 2 3; do
+    for f in "$work/part$m"/stream.info "$work/part$m"/stream.out.jsonl "$work/part$m"/stream.smi "$work/part$m"/scf_*; do
+        [ -f "$f" ] && cp "$f" "$work/all/"
+    done
+    processes="$processes $(echo "${parts[m]}" | sed 's/stream//')"
+done
+if [ -f "$work/part1/tool.py" ]; then
+    python3 "$work/part1/tool.py" summary "$work/all" "$work/part1/list.jsonl" "$processes" 2>&1 | clean | tee -a "$log"
+    [ "${PIPESTATUS[0]}" = 0 ] || problem "some crystals have failed or have different results, or nothing could be compared"
+else
+    say "nothing to compare"
+    problem "gh200_compare.sh did not start"
+fi
+
+# --------------------------------------------------------------------------------------------- second part: long list
+title "second part: one long list on one and on four modules"
+# start_stream MODULE FOLDER
+start_stream() {
+    local m="$1" d="$work/$2" smi pid
+    mkdir -p "$d"
+    (
+        nvidia-smi -i "${gpus[m]}" --query-gpu=utilization.gpu --format=csv,noheader,nounits -l 2 > "$d/smi" 2> /dev/null &
+        smi=$!
+        # shellcheck disable=SC2086
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" CUDA_MPS_PIPE_DIRECTORY="$d/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+            $LAUNCH timeout --foreground -s TERM -k 60 "$seconds" taskset -c "${cores[m]}" "$stream" \
+            --input="$work/long.jsonl.$m" --output="$d/out.jsonl" --table_dir="$d/tables" --backend=cuda \
+            --threads="$(echo "${cores[m]}" | tr ',' '\n' | wc -l)" --host_memory="$host_memory" --quiet --overwrite \
+            > "$d/log" 2>&1 &
+        pid=$!
+        trap 'kill $pid $smi 2> /dev/null; wait $pid; exit 130' TERM INT
+        wait $pid
+        code=$?
+        kill $smi 2> /dev/null
+        # the list is so long that it is stopped by the time
+        [ $code = 124 ] && code=0
+        exit $code
+    ) &
+    children+=($!)
+}
+wait_all() {
+    local i
+    for i in "${!children[@]}"; do
+        wait "${children[i]}" || problem "$1: sirius.stream has failed (exit code $?)"
+    done
+    children=()
+}
+# GB for each of the four processes: they do not know of each other
+host_memory="$(awk '/MemTotal/ {print int($2 / 1048576 / 4 * 0.8) + 1}' /proc/meminfo)"
+if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$work/long.jsonl" "$crystals" 0 &&
+    python3 "$work/node.py" split "$work/long.jsonl" 4; then
+    say "$crystals crystals in the list, $((crystals / 4)) for each module, at most $seconds s for each run"
+    start_stream 0 alone
+    wait_all "one module"
+    for m in 0 1 2 3; do start_stream $m node$m; done
+    wait_all "four modules"
+    for d in alone node0 node1 node2 node3; do
+        title "sirius.stream, ${d/node/all modules, module }"
+        clean < "$work/$d/log" | tee -a "$log"
+    done
+    title "speed-up of four modules"
+    python3 "$work/node.py" table "$work" 4 2>&1 | clean | tee -a "$log"
+    [ "${PIPESTATUS[0]}" = 0 ] || problem "the long list on four modules: see the table"
+else
+    say "can't write the long list"
+    problem "the long list was not computed"
+fi
+
+title "summary of the node"
+say "time: $SECONDS s"
+if [ -n "$failures" ]; then
+    say "PROBLEMS:$failures"
+    exit 1
+fi
+say "no problems"

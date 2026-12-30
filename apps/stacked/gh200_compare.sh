@@ -37,6 +37,8 @@ Environment variables:
   GH200_CORES           number of host cores (default: all, but not more than 72)
   GH200_MINUTES         time for everything (default: 57)
   GH200_WORK            folder for temporary files (default: a new one in /dev/shm, removed at the end)
+  GH200_PART            only these runs, for example \"stream 1 4\": stream and numbers of processes. There is no
+                  comparison at the end, the results stay in GH200_WORK; made for gh200_node.sh
 "
 check_only=0
 log=gh200_compare.log
@@ -51,6 +53,11 @@ done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2>/dev/null && pwd)/$(basename "$log")"
 processes="${GH200_PROCESSES:-1 4 8 16 32}"
+run_stream=1
+if [ -n "$GH200_PART" ]; then
+    processes="$(echo " $GH200_PART " | sed 's/ stream / /')"
+    [[ " $GH200_PART " == *" stream "* ]] || run_stream=0
+fi
 crystals="${GH200_CRYSTALS:-192}"
 minutes="${GH200_MINUTES:-57}"
 trial_seconds="${GH200_TRIAL_SECONDS:-40}"
@@ -649,27 +656,29 @@ copies() {
 }
 
 # --------------------------------------------------------------------------------------------------------- stream
-title "sirius.stream"
-# a fifth of the time is for the stream, the rest for sirius.scf
-limit=$(($(left) / 5))
-start_smi "$work/stream.smi"
-t0=$(date +%s.%N)
-CUDA_VISIBLE_DEVICES="$gpu" CUDA_MPS_PIPE_DIRECTORY="$work/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-    $LAUNCH timeout --foreground -s TERM -k 60 "$limit" taskset -c "$core_list" "$stream" --input="$work/list.jsonl" \
-    --output="$work/stream.out.jsonl" --backend=cuda --threads="$num_cores" --quiet --overwrite > "$work/stream.log" 2>&1 &
-child=$!
-wait $child
-code=$?
-child=""
-t1=$(date +%s.%N)
-stop_smi
-python3 -c "import sys; print(float(sys.argv[2]) - float(sys.argv[1]), sys.argv[3])" "$t0" "$t1" "$code" > "$work/stream.info"
-tail -n 25 "$work/stream.log" | clean | tee -a "$log"
-if [ $code = 124 ]; then
-    say "[stopped after $limit s, the list was not finished]"
-elif [ $code != 0 ]; then
-    say "[exit code $code]"
-    problem "sirius.stream: exit code $code"
+if [ $run_stream = 1 ]; then
+    title "sirius.stream"
+    # a fifth of the time is for the stream, the rest for sirius.scf
+    limit=$(($(left) / 5))
+    start_smi "$work/stream.smi"
+    t0=$(date +%s.%N)
+    CUDA_VISIBLE_DEVICES="$gpu" CUDA_MPS_PIPE_DIRECTORY="$work/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+        $LAUNCH timeout --foreground -s TERM -k 60 "$limit" taskset -c "$core_list" "$stream" --input="$work/list.jsonl" \
+        --output="$work/stream.out.jsonl" --backend=cuda --threads="$num_cores" --quiet --overwrite > "$work/stream.log" 2>&1 &
+    child=$!
+    wait $child
+    code=$?
+    child=""
+    t1=$(date +%s.%N)
+    stop_smi
+    python3 -c "import sys; print(float(sys.argv[2]) - float(sys.argv[1]), sys.argv[3])" "$t0" "$t1" "$code" > "$work/stream.info"
+    tail -n 25 "$work/stream.log" | clean | tee -a "$log"
+    if [ $code = 124 ]; then
+        say "[stopped after $limit s, the list was not finished]"
+    elif [ $code != 0 ]; then
+        say "[exit code $code]"
+        problem "sirius.stream: exit code $code"
+    fi
 fi
 
 # ------------------------------------------------------------------------------------------------------ sirius.scf
@@ -733,9 +742,11 @@ for n in $processes; do
 done
 
 # --------------------------------------------------------------------------------------------------------- summary
-title "results"
-python3 "$work/tool.py" summary "$work" "$work/list.jsonl" "$processes" 2>&1 | clean | tee -a "$log"
-[ "${PIPESTATUS[0]}" = 0 ] || problem "some crystals have failed or have different results, or nothing could be compared"
+if [ -z "$GH200_PART" ]; then
+    title "results"
+    python3 "$work/tool.py" summary "$work" "$work/list.jsonl" "$processes" 2>&1 | clean | tee -a "$log"
+    [ "${PIPESTATUS[0]}" = 0 ] || problem "some crystals have failed or have different results, or nothing could be compared"
+fi
 title "summary"
 say "time: $SECONDS s"
 if [ -n "$failures" ]; then

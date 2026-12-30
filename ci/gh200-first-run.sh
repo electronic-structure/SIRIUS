@@ -1,5 +1,6 @@
 #!/bin/bash
 # Job on one GH200: apps/stacked/gh200_first_run.sh and, if it has no problems, apps/stacked/gh200_compare.sh.
+# With GH200_MODULES=4 the job has all modules of a node: apps/stacked/gh200_node.sh runs both scripts side by side.
 # Runs inside the uenv of the build job, SIRIUS is unpacked in $GH200_STAGE.
 
 GH200_STAGE="${GH200_STAGE:-/dev/shm/spack-stage}"
@@ -87,8 +88,11 @@ starts() {
     return 0
 }
 alone="env $(env | grep -oE '^(PMI|PMIX|PALS|SLURM|OMPI)_[A-Za-z0-9_]*' | sed 's/^/-u /' | tr '\n' ' ')"
+ways=("as a part of this task|" "alone|$alone")
+# srun would choose the GPUs again: this does not work if each program has to take the GPU of its module
+[ "${GH200_MODULES:-1}" = 1 ] && ways+=("with srun|srun --overlap -n1 -c$(nproc) --gpus-per-task=1 --cpu-bind=none")
 found=0
-for x in "as a part of this task|" "alone|$alone" "with srun|srun --overlap -n1 -c$(nproc) --gpus-per-task=1 --cpu-bind=none"; do
+for x in "${ways[@]}"; do
     echo "start of MPI programs ${x%%|*}:"
     if starts "${x#*|}"; then
         echo "works"
@@ -102,6 +106,10 @@ done
 # ------------------------------------------------------------------------------------------------------------------
 # both scripts print everything that is in their logs
 export OMP_NUM_THREADS=1
+if [ "${GH200_MODULES:-1}" = 4 ]; then
+    GH200_WORK="$work/node" ./apps/stacked/gh200_node.sh gh200_node.log
+    exit
+fi
 GH200_WORK="$work/first_run" ./apps/stacked/gh200_first_run.sh gh200_first_run.log
 code=$?
 if [ $code != 0 ]; then

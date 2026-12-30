@@ -40,7 +40,8 @@ build sirius cuda:
         exit 1
       fi
 
-# One GH200 with its 72 cores: the first run of the stacked engine and the comparison with sirius.scf.
+# All four GH200 of a node (node hours count the whole node): the first run of the stacked engine and the comparison with
+# sirius.scf side by side, then sirius.stream on all of them at once.
 stacked engine gh200:
   extends: .uenv-runner-daint-gh200
   image: sirius-gh200/v1:$CI_PIPELINE_ID
@@ -49,20 +50,20 @@ stacked engine gh200:
   artifacts:
     when: always
     paths:
-      - gh200_first_run.log
-      - gh200_compare.log
+      - gh200_node.log
   variables:
-    # at most 28 + 57 minutes for the two scripts, the rest is for unpacking and compiling the test
-    SLURM_TIMELIMIT: '01:50:00'
+    # about 32 minutes for the first part and 10 for the second, the rest is for unpacking and compiling the test
+    SLURM_TIMELIMIT: '01:00:00'
     SLURM_NTASKS: 1
-    SLURM_GPUS: 1
-    SLURM_GPUS_PER_TASK: 1
-    SLURM_CPUS_PER_TASK: 72
-    SRUN_CPUS_PER_TASK: 72
-    SLURM_CPU_BIND: 'socket'
+    SLURM_GPUS: 4
+    SLURM_GPUS_PER_TASK: 4
+    SLURM_CPUS_PER_TASK: 288
+    SRUN_CPUS_PER_TASK: 288
+    SLURM_CPU_BIND: 'none'
     USE_MPI: 'YES'
   script:
     - |
       set -o pipefail
       tar xf ./builddir.tar -C /
+      export GH200_MODULES=4
       ./ci/gh200-first-run.sh 2>&1 | ./ci/clean-log.sh
