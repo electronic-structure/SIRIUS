@@ -301,6 +301,8 @@ SHT::SHT(device_t pu__, int lmax__, int mesh_type__)
         la::wrap(la::lib_t::lapack).geinv(lmmax_, rlm_forward_);
     }
 
+    init_unit_vector_rlm();
+
     switch (pu_) {
         case device_t::GPU: {
             ylm_forward_.allocate(memory_t::device).copy_to(memory_t::device);
@@ -311,6 +313,37 @@ SHT::SHT(device_t pu__, int lmax__, int mesh_type__)
         }
         case device_t::CPU: {
             break;
+        }
+    }
+}
+
+void
+SHT::init_unit_vector_rlm()
+{
+    if (mesh_type_ != 0) {
+        /* the uniform coverage is not a quadrature for products of harmonics */
+        unit_vector_rlm_ = SHT(device_t::CPU, lmax_).unit_vector_rlm_;
+        return;
+    }
+    for (int l = 0; l < lmax_; l++) {
+        for (int m = -l; m <= l; m++) {
+            for (int m1 = -l - 1; m1 <= l + 1; m1++) {
+                if (std::abs(std::abs(m1) - std::abs(m)) > 1) {
+                    continue;
+                }
+                int const lm  = sf::lm(l, m);
+                int const lm1 = sf::lm(l + 1, m1);
+                for (int x : {0, 1, 2}) {
+                    double c{0};
+                    for (int itp = 0; itp < num_points_; itp++) {
+                        c += rlm_forward_(itp, lm1) * coord_(x, itp) * rlm_backward_(lm, itp);
+                    }
+                    if (std::abs(c) > 1e-12) {
+                        unit_vector_rlm_[x].push_back({lm1, lm, c});
+                        unit_vector_rlm_[x].push_back({lm, lm1, c});
+                    }
+                }
+            }
         }
     }
 }

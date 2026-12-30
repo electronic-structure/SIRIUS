@@ -64,7 +64,7 @@ xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vec
 
     if (is_gga) {
         /* compute gradient in Rlm spherical harmonics */
-        auto grad_rho_lm = gradient(rho_lm__);
+        auto grad_rho_lm = gradient(sht__, rho_lm__);
         grad_rho_tp      = Spheric_vector_function<function_domain_t::spatial, double>(sht__.num_points(), rgrid__);
         /* backward transform gradient from Rlm to (theta, phi) */
         for (int x = 0; x < 3; x++) {
@@ -102,7 +102,7 @@ xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vec
                 vxc_tp -= 2.0 * vsigma_tp * lapl_rho_tp;
 
                 /* compute gradient of vsgima in spherical harmonics */
-                auto grad_vsigma_lm = gradient(transform(sht__, vsigma_tp));
+                auto grad_vsigma_lm = gradient(sht__, transform(sht__, vsigma_tp));
 
                 /* backward transform gradient from Rlm to (theta, phi) */
                 Spheric_vector_function<function_domain_t::spatial, double> grad_vsigma_tp(sht__.num_points(), rgrid__);
@@ -115,18 +115,20 @@ xc_mt_nonmagnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vec
                 /* add remaining term to Vxc */
                 vxc_tp -= 2.0 * grad_vsigma_grad_rho_tp;
             } else {
-                Spheric_vector_function<function_domain_t::spectral, double> vsigma_grad_rho_lm(sht__.lmmax(), rgrid__);
+                /* components of the divergence up to l are determined by the components of the vector up to l + 1 */
+                int lmax = std::min(sf::lmax(vxc_lm__.angular_domain_size()) + 1, sht__.lmax());
+                Spheric_vector_function<function_domain_t::spectral, double> vsigma_grad_rho_lm(sf::lmmax(lmax),
+                                                                                                rgrid__);
                 for (int x : {0, 1, 2}) {
                     auto vsigma_grad_rho_tp = vsigma_tp * grad_rho_tp[x];
                     transform(sht__, vsigma_grad_rho_tp, vsigma_grad_rho_lm[x]);
                 }
-                auto div_vsigma_grad_rho_tp = transform(sht__, divergence(vsigma_grad_rho_lm));
-                /* add remaining term to Vxc */
-                vxc_tp -= 2.0 * div_vsigma_grad_rho_tp;
+                /* add remaining term to Vxc; the divergence is already expanded in Rlm */
+                vxc_lm__ += (-2.0 * ixc.weight()) * divergence(sht__, vsigma_grad_rho_lm);
             }
         }
-        exc_lm__ += ixc.weight() * transform(sht__, exc_tp);
-        vxc_lm__ += ixc.weight() * transform(sht__, vxc_tp);
+        exc_lm__ += ixc.weight() * transform(sht__, exc_tp, exc_lm__.angular_domain_size());
+        vxc_lm__ += ixc.weight() * transform(sht__, vxc_tp, vxc_lm__.angular_domain_size());
     } // ixc
 }
 
@@ -190,8 +192,8 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
 
     if (is_gga) {
         /* compute gradient in Rlm spherical harmonics */
-        auto grad_rho_up_lm = gradient(rho_up_lm);
-        auto grad_rho_dn_lm = gradient(rho_dn_lm);
+        auto grad_rho_up_lm = gradient(sht__, rho_up_lm);
+        auto grad_rho_dn_lm = gradient(sht__, rho_dn_lm);
         grad_rho_up_tp      = Spheric_vector_function<function_domain_t::spatial, double>(sht__.num_points(), rgrid__);
         grad_rho_dn_tp      = Spheric_vector_function<function_domain_t::spatial, double>(sht__.num_points(), rgrid__);
         grad_rho_up_vsigma_tp =
@@ -245,9 +247,9 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
                 vxc_dn_tp -= 2.0 * vsigma_dd_tp * lapl_rho_dn_tp + vsigma_ud_tp * lapl_rho_up_tp;
 
                 /* compute gradients of vsgimas in spherical harmonics */
-                auto grad_vsigma_uu_lm = gradient(transform(sht__, vsigma_uu_tp));
-                auto grad_vsigma_ud_lm = gradient(transform(sht__, vsigma_ud_tp));
-                auto grad_vsigma_dd_lm = gradient(transform(sht__, vsigma_dd_tp));
+                auto grad_vsigma_uu_lm = gradient(sht__, transform(sht__, vsigma_uu_tp));
+                auto grad_vsigma_ud_lm = gradient(sht__, transform(sht__, vsigma_ud_tp));
+                auto grad_vsigma_dd_lm = gradient(sht__, transform(sht__, vsigma_dd_tp));
 
                 /* backward transform gradient from Rlm to (theta, phi) */
                 Spheric_vector_function<function_domain_t::spatial, double> grad_vsigma_uu_tp(sht__.num_points(),
@@ -290,8 +292,8 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
                     grad_rho_dn_vsigma_lm[x] = transform(sht__, grad_rho_dn_vsigma_tp[x]);
                 }
 
-                auto div_grad_rho_up_vsigma_lm = divergence(grad_rho_up_vsigma_lm);
-                auto div_grad_rho_dn_vsigma_lm = divergence(grad_rho_dn_vsigma_lm);
+                auto div_grad_rho_up_vsigma_lm = divergence(sht__, grad_rho_up_vsigma_lm);
+                auto div_grad_rho_dn_vsigma_lm = divergence(sht__, grad_rho_dn_vsigma_lm);
 
                 /* add remaining terms to Vxc */
                 vxc_up_tp -= transform(sht__, div_grad_rho_up_vsigma_lm);
@@ -326,11 +328,11 @@ xc_mt_magnetic(Radial_grid<double> const& rgrid__, SHT const& sht__, int num_mag
         }
         /* convert magnetic field back to Rlm */
         for (int j = 0; j < num_mag_dims__; j++) {
-            *vxc__[j + 1] += ixc.weight() * transform(sht__, bxc_tp[j]);
+            *vxc__[j + 1] += ixc.weight() * transform(sht__, bxc_tp[j], vxc__[j + 1]->angular_domain_size());
         }
         /* forward transform from (theta, phi) to Rlm */
-        *vxc__[0] += ixc.weight() * transform(sht__, vxc_tp);
-        exc__ += ixc.weight() * transform(sht__, exc_tp);
+        *vxc__[0] += ixc.weight() * transform(sht__, vxc_tp, vxc__[0]->angular_domain_size());
+        exc__ += ixc.weight() * transform(sht__, exc_tp, exc__.angular_domain_size());
     } // ixc
 }
 

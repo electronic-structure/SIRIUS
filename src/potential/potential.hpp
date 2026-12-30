@@ -142,6 +142,20 @@ class Potential : public Field4D
     /// Contribution to D-operator matrix from the PAW atoms.
     std::vector<mdarray<double, 3>> d_mtrx_paw_;
 
+    /// Quantities needed for the PAW contribution to the D-operator matrix; the same for all atoms of a type.
+    struct PAW_dij_data
+    {
+        /// Gaunt coefficients of three real spherical harmonics.
+        Gaunt_coefficients<double> gaunt;
+        /// Products of all-electron partial waves (pair, ir) times radial integration weights.
+        mdarray<double, 2> ae;
+        /// Products of pseudo partial waves plus augmentation charge (l, pair, ir) times radial integration weights.
+        mdarray<double, 3> ps;
+    };
+
+    /// PAW data of each atom type; empty for types without PAW.
+    std::vector<std::unique_ptr<PAW_dij_data>> paw_dij_data_;
+
     mdarray<double, 2> aux_bf_;
 
     /// Hubbard potential correction operator.
