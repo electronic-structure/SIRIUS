@@ -212,6 +212,14 @@ class Crystal
         return stage_;
     }
 
+    /// Device stage which follows the next piece of host work, stage_t::done if this work is long or the last one.
+    stage_t
+    coming_stage() const;
+
+    /// Number of eigenvalue problems in one band stage: k-points times spins.
+    int
+    num_band_problems() const;
+
     std::string const&
     id() const
     {

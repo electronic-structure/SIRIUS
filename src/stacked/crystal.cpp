@@ -280,6 +280,34 @@ Crystal::~Crystal()
     destroy_context();
 }
 
+stage_t
+Crystal::coming_stage() const
+{
+    if (stage_ != stage_t::host || failed_) {
+        return stage_t::done;
+    }
+    switch (phase_) {
+        case phase_t::setup: {
+            return stage_t::open;
+        }
+        case phase_t::occupancies: {
+            return stage_t::density;
+        }
+        case phase_t::potential: {
+            return stage_t::bands;
+        }
+        default: {
+            return stage_t::done;
+        }
+    }
+}
+
+int
+Crystal::num_band_problems() const
+{
+    return kset_ ? kset_->num_kpoints() * ctx_->num_spinors() : 0;
+}
+
 void
 Crystal::next(stage_t stage__, phase_t phase__)
 {
