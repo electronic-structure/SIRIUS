@@ -44,6 +44,11 @@ enum cudaMemcpyKind
     cudaMemcpyDeviceToDevice = 3
 };
 
+enum cudaDeviceAttr
+{
+    cudaDevAttrMaxSharedMemoryPerBlockOptin = 97
+};
+
 #define cudaStreamNonBlocking 0x01
 #define cudaEventDisableTiming 0x02
 
@@ -82,6 +87,8 @@ cudaError_t
 cudaGetDevice(int*);
 cudaError_t
 cudaSetDevice(int);
+cudaError_t
+cudaDeviceGetAttribute(int*, cudaDeviceAttr, int);
 cudaError_t
 cudaMemGetInfo(size_t* free, size_t* total);
 cudaError_t
