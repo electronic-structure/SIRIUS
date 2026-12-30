@@ -110,9 +110,10 @@ class Geometry_optimizer
     Geometry
     step(double energy__, std::vector<r3::vector<double>> const& forces__, r3::matrix<double> const& stress__);
 
-    /// The last calculation was done with another basis set: energies are not comparable, keep the Hessian.
+    /// The next energy comes from another basis set and can not be compared with the previous one.
+    /** \param [in] use_gradient__  true if the previous gradient can still be used for the update of the Hessian. */
     void
-    restart();
+    new_basis(bool use_gradient__);
 
     std::vector<double> const&
     hessian() const

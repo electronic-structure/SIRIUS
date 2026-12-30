@@ -56,6 +56,9 @@ def name_of(folder):
 def run_scf(args, folder, kind="ref"):
     """Reference of one input; returns the dictionary ground_state."""
     name = name_of(folder)
+    if not args.scf:
+        out = os.path.join(folder, "output.json")
+        return json.load(open(out))["ground_state"] if os.path.exists(out) else None
     work = os.path.join(args.work, kind, name)
     out = os.path.join(work, "output.json")
     os.makedirs(work, exist_ok=True)
@@ -117,6 +120,10 @@ def max_diff(a, b):
 
 def compare(name, a, b, tol):
     """a: reference, b: result of the stream"""
+    if a is not None and a.get("converged") is False:
+        print("%-14s FAIL no reference: SCF of sirius.scf is not converged; the result of the stream: %s" %
+              (name, None if b is None else b["status"]))
+        return False
     if a is None or b is None or b["status"] != "ok":
         print("%-14s FAIL no result: %s" % (name, None if b is None else b.get("reason")))
         return False
@@ -223,7 +230,8 @@ def broken_jobs(good):
     return [
         (change("no species file", lambda d: d["unit_cell"]["atom_files"].update({label: "/no/such/file.json"})),
          "not found"),
-        (change("wrong species file", lambda d: d["unit_cell"]["atom_files"].update({label: bad_species})), ""),
+        (change("wrong species file", lambda d: d["unit_cell"]["atom_files"].update({label: bad_species})),
+         "species file"),
         (change("overlapping atoms", add_atom), "overlap"),
         (json.dumps(nan).replace('"x"', "NaN"), "JSON"),
         (change("null position", lambda d: set_position(d, [None, 0, 0])), "not a finite number"),
@@ -232,7 +240,7 @@ def broken_jobs(good):
         (change("flat cell", lambda d: d["unit_cell"].update({"lattice_vectors": [[1, 0, 0], [0, 1, 0], [1, 1, 0]]})),
          "volume"),
         (change("no unit cell", lambda d: d.pop("unit_cell")), "unit_cell"),
-        (change("wrong functional", lambda d: d["parameters"].update({"xc_functionals": ["XC_NOT_THERE"]})), ""),
+        (change("wrong functional", lambda d: d["parameters"].update({"xc_functionals": ["XC_NOT_THERE"]})), "XC_NOT_THERE"),
         (change("no convergence", no_convergence), "not converged"),
         ('{"id": "cut line", "parameters": {"gk_cu', "JSON"),
         ({"id": "no file", "path": "no/such/folder"}, "can't open"),
@@ -362,7 +370,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("check", choices=["accuracy", "mixed", "relax", "broken", "resume", "memory", "throughput"])
     p.add_argument("folders", nargs="+")
-    p.add_argument("--scf", help="sirius.scf of the present code")
+    p.add_argument("--scf", help="sirius.scf of the present code; without it the reference is output.json in each folder")
     p.add_argument("--stream", required=True, help="sirius.stream")
     p.add_argument("--work", required=True, help="folder for inputs and results")
     p.add_argument("--task", default="relax_cell", help="for relax: relax_cell or relax_atoms")
