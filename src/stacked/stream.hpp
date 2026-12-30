@@ -55,6 +55,8 @@ struct Stream_options
     double max_wait{1.0};
     /// Threads per worker in OpenMP regions.
     int omp_threads{1};
+    /// Print the state of the run after so many seconds, 0: never.
+    double progress{0};
     /// Collect timers of the profiler from all threads and print them at the end.
     bool print_profile{false};
 };

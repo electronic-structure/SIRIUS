@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <list>
 #include <map>
 #include <mutex>
@@ -47,6 +49,23 @@ class In_work
         current_id[0] = 0;
     }
 };
+
+/// GB of host memory from /proc/self/status, 0 if it is not known.
+double
+process_memory(std::string const& key__)
+{
+    std::ifstream in("/proc/self/status");
+    std::string key;
+    double value{0};
+    while (in >> key) {
+        if (key == key__ && in >> value) {
+            /* the unit is kB */
+            return value * 1024e-9;
+        }
+        in.ignore(4096, '\n');
+    }
+    return 0;
+}
 
 class Stream
 {
@@ -107,6 +126,7 @@ class Stream
     /* part of the run, see Stream_stats */
     int phase_{Stream_stats::start};
     clock_t::time_point phase_start_;
+    clock_t::time_point run_start_;
     int num_finished_{0};
 
     /* all functions below with the name ending with "locked" need the mutex */
@@ -330,11 +350,14 @@ class Stream
 
     /// True if the host has memory for one more crystal.
     /** All crystals which were read are counted. The size of a crystal is known only after its setup: until then it is
-     *  taken as large as the largest one, and as 1/8 of the memory while only a few are known. */
+     *  taken as large as the largest one, as 1/8 of the memory while only a few are known, and as one half of it before
+     *  the first one is known: eight crystals with 50 atoms can need more than the memory of a module with GH200. */
     bool
     host_memory_left_locked() const
     {
-        size_t unknown = num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8) : host_largest_;
+        size_t unknown = num_known_ == 0   ? host_limit_ / 2
+                         : num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8)
+                                           : host_largest_;
         size_t used    = (num_reading_ + 1) * unknown;
         for (auto& e : items_) {
             used += e.host_bytes ? e.host_bytes : unknown;
@@ -523,6 +546,25 @@ class Stream
         }
     }
 
+    /// One line about the run up to now. Each band stage of a crystal is one of its SCF iterations.
+    void
+    print_progress()
+    {
+        auto const d = backend_->stats();
+        std::lock_guard<std::mutex> lock(mutex_);
+        double host{0};
+        for (auto& p : stats_.phase) {
+            host += p.host_busy;
+        }
+        std::printf("progress: %.2f s, %i crystals on the device, %i wait for it, %i finished, %lld SCF iterations, "
+                    "device thread busy %.2f s, waits for the device %.2f s, host threads busy %.2f s, device memory "
+                    "%.2f GB, largest %.2f GB, host memory %.2f GB, largest %.2f GB\n",
+                    seconds_since(run_start_), num_active_, num_waiting_locked(), num_finished_,
+                    static_cast<long long>(stats_.num_band_crystals), stats_.device_busy, d.seconds_waiting, host,
+                    d.bytes_allocated * 1e-9, d.bytes_peak * 1e-9, process_memory("VmRSS:"), process_memory("VmHWM:"));
+        std::fflush(stdout);
+    }
+
     /// The only thread which touches the device.
     void
     device()
@@ -536,6 +578,7 @@ class Stream
 
         /* do not count the start of the backend */
         backend_->reset_stats();
+        auto last_progress = clock_t::now();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
@@ -616,6 +659,13 @@ class Stream
                 stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
             }
             put_back(list);
+            if (options_.progress > 0 && stage == stage_t::bands && seconds_since(last_progress) >= options_.progress) {
+                last_progress = clock_t::now();
+                print_progress();
+            }
+        }
+        if (options_.progress > 0) {
+            print_progress();
         }
         stats_.device = backend_->stats();
         backend_.reset();
@@ -652,6 +702,7 @@ class Stream
     run()
     {
         auto t0      = clock_t::now();
+        run_start_   = t0;
         phase_start_ = t0;
         stats_.phase[phase_].begin = seconds_since_1970();
 

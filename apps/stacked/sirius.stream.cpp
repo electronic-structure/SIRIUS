@@ -88,6 +88,8 @@ Options:
   --retry_failed        compute failed crystals again
   --overwrite           forget old results
   --no_watch            compute in this process (for debuggers)
+  --progress=S          print the state every S seconds; crystals which are not finished at the end of the run are
+                        written to RESULTS.jsonl.unfinished: size, SCF steps and timings
   --profile             print timers of each host thread at the end
   --quiet               print only the summary
   --help                this text
@@ -208,6 +210,8 @@ parse_options(int argn__, char** argv__)
             o.overwrite = true;
         } else if (key == "--no_watch") {
             o.watch = false;
+        } else if (key == "--progress") {
+            o.stream.progress = number();
         } else if (key == "--profile") {
             o.stream.print_profile = true;
         } else if (key == "--quiet") {
@@ -254,12 +258,12 @@ append_line(std::string const& fname__, std::string line__)
 }
 
 void
-append_result(Options const& o__, json const& result__)
+append_result(std::string const& fname__, json const& result__)
 {
     auto s = result__.dump(-1, ' ', false, json::error_handler_t::replace);
     /* some versions of the library put nested arrays on separate lines; line breaks in strings are escaped */
     s.erase(std::remove(s.begin(), s.end(), '\n'), s.end());
-    append_line(o__.output, s);
+    append_line(fname__, s);
 }
 
 /// Names of crystals which are in the output already. The end of a line that was cut by a crash is repaired.
@@ -629,7 +633,7 @@ compute(Options const& o__, std::set<std::string> const& only__)
 
         auto done = [&](Crystal const& c__) {
             auto const& r = c__.result();
-            append_result(o__, r);
+            append_result(o__.output, r);
             auto status = r["status"].get<std::string>();
             num_ok += status == "ok";
             num_not_converged += status == "not_converged";
@@ -651,6 +655,9 @@ compute(Options const& o__, std::set<std::string> const& only__)
         };
 
         auto dropped = [&](Crystal const& c__) {
+            if (options.progress > 0) {
+                append_result(o__.output + ".unfinished", c__.result());
+            }
             auto p = c__.checkpoint();
             if (!p.is_null()) {
                 json d;
@@ -830,7 +837,7 @@ watch(Options const& o__)
             r["status"] = "failed";
             r["reason"] = std::string("the calculation was killed by signal ") + std::to_string(sig) + " (" +
                           strsignal(sig) + ")" + (sig == SIGKILL ? ", probably not enough memory" : "");
-            append_result(o__, r);
+            append_result(o__.output, r);
             suspects.erase(culprit);
             std::cout << "        " << culprit << " failed: " << r["reason"].get<std::string>() << std::endl;
         } else {
@@ -867,7 +874,7 @@ main(int argn, char** argv)
         auto folder = fs::absolute(o.output).parent_path();
         fs::create_directories(folder);
         if (o.overwrite) {
-            for (auto const& f : {o.output, journal_name(o), checkpoint_name(o)}) {
+            for (auto const& f : {o.output, journal_name(o), checkpoint_name(o), o.output + ".unfinished"}) {
                 fs::remove(f);
             }
         }

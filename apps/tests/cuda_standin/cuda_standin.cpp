@@ -553,6 +553,22 @@ matrix_bytes(int64_t m, int64_t n, int64_t ld)
     return m && n ? (ld * (n - 1) + m) * sizeof(cuDoubleComplex) : 0;
 }
 
+/// Two blocks of one large matrix may lie between each other if they have different rows.
+bool
+blocks_overlap(cuDoubleComplex const* a, int64_t ma, int64_t na, int64_t lda, cuDoubleComplex const* b, int64_t mb,
+               int64_t nb, int64_t ldb)
+{
+    if (!overlap(a, matrix_bytes(ma, na, lda), b, matrix_bytes(mb, nb, ldb))) {
+        return false;
+    }
+    if (lda == ldb) {
+        /* first row of a, counted from the first row of b */
+        int64_t const row = (((a - b) % lda) + lda) % lda;
+        return !(row >= mb && row + ma <= lda);
+    }
+    return true;
+}
+
 complex_t const*
 c(cuDoubleComplex const* p)
 {
@@ -578,9 +594,8 @@ do_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, complex
         fail(cudaErrorInvalidValue, "gemm: pointer is not on the device");
         return;
     }
-    size_t const size = matrix_bytes(m, n, ldc);
-    if (overlap(c__, size, a__, matrix_bytes(oa == CUBLAS_OP_N ? m : k, oa == CUBLAS_OP_N ? k : m, lda)) ||
-        overlap(c__, size, b__, matrix_bytes(ob == CUBLAS_OP_N ? k : n, ob == CUBLAS_OP_N ? n : k, ldb))) {
+    if (blocks_overlap(c__, m, n, ldc, a__, oa == CUBLAS_OP_N ? m : k, oa == CUBLAS_OP_N ? k : m, lda) ||
+        blocks_overlap(c__, m, n, ldc, b__, ob == CUBLAS_OP_N ? k : n, ob == CUBLAS_OP_N ? n : k, ldb)) {
         fail(cudaErrorInvalidValue, "gemm: the result overlaps with a factor");
         return;
     }

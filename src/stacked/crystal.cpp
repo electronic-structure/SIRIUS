@@ -512,6 +512,20 @@ Crystal::setup()
 
     device_memory_ = Crystal_bands::device_memory(*ctx_, *kset_);
 
+    size_t num_pw{0};
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        num_pw += kset_->get<double>(ik)->num_gkvec();
+    }
+    /* what it needs, also known if the crystal is not finished */
+    result_["size"] = {{"atoms", ctx_->unit_cell().num_atoms()},
+                       {"kpoints", kset_->num_kpoints()},
+                       {"spins", ctx_->num_spins()},
+                       {"bands", ctx_->num_bands()},
+                       {"plane_waves", num_pw / kset_->num_kpoints()},
+                       {"device_stored_GB", device_memory_.stored() * 1e-9},
+                       {"device_work_GB", device_memory_.work * 1e-9},
+                       {"host_GB", host_bytes_ * 1e-9}};
+
     dft_->density().initial_density();
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
@@ -1399,6 +1413,10 @@ Crystal::finish()
         optimizer_.reset();
         saved_.reset();
         destroy_context();
+    }
+    if (!result_.contains("relaxation") && !history_.empty()) {
+        /* not finished: the geometries up to now */
+        result_["relaxation"] = history_;
     }
     result_["num_scf_steps"] = num_scf_steps_;
     timers_["total"]         = std::chrono::duration<double>(clock_t::now() - start_).count();
