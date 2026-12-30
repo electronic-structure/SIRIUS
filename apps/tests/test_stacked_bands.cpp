@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include "sirius.hpp"
 #include "beta_projectors/beta_projectors.hpp"
 #include "density/occupation_matrix.hpp"
@@ -52,6 +54,133 @@ now()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+/// Passes everything to another backend; measures time of kernels and can pretend that the device is small.
+class Test_backend : public Backend
+{
+  private:
+    Backend& b_;
+    std::map<std::string, std::pair<double, int>> time_;
+
+    template <typename F>
+    void
+    measure(char const* label__, F&& f__)
+    {
+        double t = now();
+        f__();
+        auto& e = time_[label__];
+        e.first += now() - t;
+        e.second++;
+    }
+
+  public:
+    size_t limit{std::numeric_limits<size_t>::max()};
+
+    explicit Test_backend(Backend& b__)
+        : b_{b__}
+    {
+    }
+
+    void
+    print_time() const
+    {
+        std::printf("  time of kernels:");
+        for (auto& e : time_) {
+            std::printf(" %s %.3f (%i)", e.first.c_str(), e.second.first, e.second.second);
+        }
+        std::printf("\n");
+    }
+
+    std::string
+    name() const override
+    {
+        return b_.name();
+    }
+    void*
+    allocate(size_t bytes__) override
+    {
+        if (b_.stats().bytes_allocated + bytes__ > limit) {
+            throw std::bad_alloc();
+        }
+        return b_.allocate(bytes__);
+    }
+    void
+    deallocate(void* ptr__) noexcept override
+    {
+        b_.deallocate(ptr__);
+    }
+    size_t
+    available() const override
+    {
+        size_t used = b_.stats().bytes_allocated;
+        return std::min(b_.available(), limit > used ? limit - used : 0);
+    }
+    void
+    copy_to_device(void* dst__, void const* src__, size_t bytes__) override
+    {
+        measure("copy_to_device", [&]() { b_.copy_to_device(dst__, src__, bytes__); });
+    }
+    void
+    copy_to_host(void* dst__, void const* src__, size_t bytes__) override
+    {
+        measure("copy_to_host", [&]() { b_.copy_to_host(dst__, src__, bytes__); });
+    }
+    void
+    zero(void* ptr__, size_t bytes__) override
+    {
+        measure("zero", [&]() { b_.zero(ptr__, bytes__); });
+    }
+    void
+    apply_local(std::vector<stacked::Local_job> const& jobs__) override
+    {
+        measure("apply_local", [&]() { b_.apply_local(jobs__); });
+    }
+    void
+    add_density(std::vector<stacked::Density_job> const& jobs__) override
+    {
+        measure("add_density", [&]() { b_.add_density(jobs__); });
+    }
+    void
+    gemm(std::vector<stacked::Gemm_job> const& jobs__) override
+    {
+        measure("gemm", [&]() { b_.gemm(jobs__); });
+    }
+    void
+    potrf(std::vector<stacked::Potrf_job>& jobs__) override
+    {
+        measure("potrf", [&]() { b_.potrf(jobs__); });
+    }
+    void
+    trsm(std::vector<stacked::Trsm_job> const& jobs__) override
+    {
+        measure("trsm", [&]() { b_.trsm(jobs__); });
+    }
+    void
+    heevd(std::vector<stacked::Heevd_job>& jobs__) override
+    {
+        measure("heevd", [&]() { b_.heevd(jobs__); });
+    }
+    void
+    residuals(std::vector<stacked::Residual_job>& jobs__) override
+    {
+        measure("residuals", [&]() { b_.residuals(jobs__); });
+    }
+    void
+    copy(std::vector<stacked::Copy_job> const& jobs__) override
+    {
+        measure("copy", [&]() { b_.copy(jobs__); });
+    }
+    stacked::Backend_stats
+    stats() const override
+    {
+        return b_.stats();
+    }
+    void
+    reset_stats() override
+    {
+        b_.reset_stats();
+    }
+};
 
 /// A crystal with its normal serial objects.
 struct Crystal
@@ -140,7 +269,7 @@ test_h_s(Crystal& c__, Backend& backend__, Crystal_bands& bands__, Hamiltonian0<
         auto& kp = *c__.kset->get<double>(ik);
         auto Hk  = H0__(kp);
         int ngk  = kp.num_gkvec();
-        auto hod = Hk.get_h_o_diag_pw<double, 3>();
+        auto hod = Hk.get_h_o_diag_pw<complex_t, 3>();
         for (int s = 0; s < ctx.num_spins(); s++) {
             for (int ig = 0; ig < ngk; ig++) {
                 size_t i = impl.k[ik].gk_offset * ctx.num_spins() + static_cast<size_t>(ngk) * s + ig;
@@ -188,6 +317,49 @@ test_h_s(Crystal& c__, Backend& backend__, Crystal_bands& bands__, Hamiltonian0<
     report("H|phi>, relative to the largest element", diff_h / max_h, 1e-12);
     report("S|phi>", diff_s, 1e-12);
     report("diagonal of H and S", diff_d, 1e-10);
+
+    /* <G|H|G> and <G|S|G> of the normal code, one plane-wave at a time. The preconditioner of the normal solver uses
+       get_h_o_diag_pw<double, 3>, which drops the imaginary part of D and Q; it matters only for spin-orbit. */
+    {
+        auto& kp = *c__.kset->get<double>(c__.kset->num_kpoints() - 1);
+        auto Hk  = H0__(kp);
+        auto hor = Hk.get_h_o_diag_pw<double, 3>();
+        int ngk  = kp.num_gkvec();
+        int n    = std::min(ngk, 200);
+        double diff{0}, diff_real{0};
+        for (int s = 0; s < ctx.num_spins(); s++) {
+            auto wf = [&]() {
+                return wf::Wave_functions<double>(kp.gkvec_sptr(), wf::num_mag_dims(nsc == 2 ? 3 : 0), wf::num_bands(n),
+                                                  memory_t::host);
+            };
+            auto phi  = wf();
+            auto hphi = wf();
+            auto sphi = wf();
+            auto sp   = wf::spin_index(nsc == 2 ? s : 0);
+            for (int i = 0; i < nsc; i++) {
+                phi.zero(memory_t::host, wf::spin_index(i), wf::band_range(0, n));
+            }
+            for (int ig = 0; ig < n; ig++) {
+                phi.pw_coeffs(ig, sp, wf::band_index(ig)) = 1;
+            }
+            auto sr = (nsc == 2) ? wf::spin_range(0, 2) : wf::spin_range(s);
+            Hk.apply_h_s<complex_t>(sr, wf::band_range(0, n), phi, &hphi, &sphi);
+            size_t offs = impl.k.back().gk_offset * ctx.num_spins() + static_cast<size_t>(ngk) * s;
+            for (int ig = 0; ig < n; ig++) {
+                double h = hphi.pw_coeffs(ig, sp, wf::band_index(ig)).real();
+                double o = sphi.pw_coeffs(ig, sp, wf::band_index(ig)).real();
+                /* Hubbard correction is not a part of the preconditioner */
+                if (!ctx.hubbard_correction()) {
+                    diff      = std::max(diff, std::abs(hd[offs + ig] - h));
+                    diff_real = std::max(diff_real, std::abs(hor.first(ig, s) - h));
+                }
+                diff      = std::max(diff, std::abs(od[offs + ig] - o));
+                diff_real = std::max(diff_real, std::abs(hor.second(ig, s) - o));
+            }
+        }
+        report("diagonal of H and S against <G|H|G> and <G|S|G>", diff, 1e-10);
+        std::printf("  %-52s %10.2e\n", "same for the preconditioner of the normal solver", diff_real);
+    }
 }
 
 /// Run the solver of the stacked engine for one crystal.
@@ -271,9 +443,10 @@ test_bands(std::string const& fname__, json const& change__, Backend& backend__,
 {
     Crystal c(fname__, change__);
     auto& ctx = *c.ctx;
-    std::printf("%s: %i atoms, %i k-points, %i bands, %i spins, box %i %i %i\n", c.label.c_str(),
+    std::printf("%s: %i atoms, %i k-points, %i bands, %i spins, box %i %i %i%s\n", c.label.c_str(),
                 ctx.unit_cell().num_atoms(), c.kset->num_kpoints(), ctx.num_bands(), ctx.num_spins(),
-                ctx.fft_coarse_grid()[0], ctx.fft_coarse_grid()[1], ctx.fft_coarse_grid()[2]);
+                ctx.fft_coarse_grid()[0], ctx.fft_coarse_grid()[1], ctx.fft_coarse_grid()[2],
+                ctx.unit_cell().augment() ? ", augmentation charge" : "");
 
     c.initial_potential();
     Hamiltonian0<double> H0(c.dft->potential());
@@ -474,7 +647,7 @@ test_scf(std::vector<std::string> const& fname__, json const& change__, Backend&
             c.dft->initial_state();
             auto r = c.dft->find(p.density_tol(), p.energy_tol(), c.ctx->cfg().iterative_solver().energy_tolerance(),
                                  p.num_dft_iter(), false);
-            int n  = r.contains("num_scf_iterations") ? r["num_scf_iterations"].get<int>() : -1;
+            int n  = r.contains("num_scf_iterations") ? r["num_scf_iterations"].get<int>() + 1 : -1;
             std::printf("%s normal : energy %.10f, SCF steps %3i, H applied %7i\n", c.label.c_str(),
                         c.dft->total_energy(), n, c.ctx->num_loc_op_applied());
             report("total energy", std::abs(c.dft->total_energy() - s.etot), std::max(1e-6, 10 * p.energy_tol()));
@@ -496,6 +669,192 @@ test_scf(std::vector<std::string> const& fname__, json const& change__, Backend&
     }
 }
 
+/// Solve band problems of all crystals, each with its first potential.
+static std::vector<std::vector<double>>
+solve_all(std::vector<Crystal*> const& crystal__, std::vector<Crystal_bands>& bands__, Backend& backend__,
+          std::vector<std::string>& error__)
+{
+    std::vector<Band_request> req(crystal__.size());
+    for (size_t i = 0; i < req.size(); i++) {
+        req[i].crystal         = &bands__[i];
+        req[i].tolerance       = 1e-9;
+        req[i].empty_tolerance = 1e-6;
+        req[i].num_steps       = 40;
+    }
+    stacked::diagonalize(backend__, req);
+    std::vector<std::vector<double>> e;
+    error__.clear();
+    for (size_t i = 0; i < req.size(); i++) {
+        e.push_back(crystal__[i]->band_energies());
+        error__.push_back(req[i].error);
+    }
+    return e;
+}
+
+/// Little memory, linearly dependent functions, NaNs, a very small basis.
+static void
+test_hard_cases(std::vector<std::string> const& fname__, json const& change__, Backend& backend__)
+{
+    Test_backend backend(backend__);
+    double exact = backend.name() == "cpu" ? 0 : 1e-10;
+
+    std::vector<std::unique_ptr<Crystal>> crystals;
+    std::vector<Crystal*> ptr;
+    std::vector<std::unique_ptr<Hamiltonian0<double>>> H0;
+    std::vector<Crystal_bands> bands;
+    std::vector<Band_request> init;
+    size_t max_bytes{0};
+    for (auto& f : fname__) {
+        crystals.push_back(std::make_unique<Crystal>(f, change__));
+        auto& c = *crystals.back();
+        c.initial_potential();
+        H0.push_back(std::make_unique<Hamiltonian0<double>>(c.dft->potential()));
+        ptr.push_back(&c);
+        max_bytes = std::max(max_bytes, Crystal_bands::device_bytes(*c.ctx, *c.kset));
+    }
+    bands.reserve(crystals.size());
+    for (size_t i = 0; i < crystals.size(); i++) {
+        bands.emplace_back(backend, *crystals[i]->ctx, *crystals[i]->kset);
+        bands[i].set_potential(*H0[i]);
+        init.emplace_back();
+        init[i].crystal = &bands[i];
+    }
+    stacked::initialize_subspace(backend, init);
+    std::vector<std::vector<complex_t>> start;
+    for (auto& b : bands) {
+        start.emplace_back(b.impl().psi.size());
+        b.impl().psi.download(start.back().data());
+    }
+    auto reset = [&]() {
+        for (size_t i = 0; i < bands.size(); i++) {
+            bands[i].impl().psi.upload(start[i].data());
+        }
+    };
+    std::vector<std::string> error;
+    size_t persistent = backend.stats().bytes_allocated;
+    backend.reset_stats();
+    auto e0     = solve_all(ptr, bands, backend, error);
+    size_t peak = backend.stats().bytes_peak;
+    std::printf("device memory: %.1f MB for wave-functions, %.1f MB at most\n", persistent / 1048576.0,
+                peak / 1048576.0);
+    size_t estimate{0};
+    for (auto c : ptr) {
+        estimate += Crystal_bands::device_bytes(*c->ctx, *c->kset);
+    }
+    std::printf("device_bytes() of all crystals: %.1f MB\n", estimate / 1048576.0);
+    report("memory stays below the estimate", peak <= estimate ? 0 : 1, 0);
+
+    auto compare = [&](std::string const& label, std::vector<std::vector<double>> const& e, size_t skip, double tol) {
+        double d{0};
+        for (size_t i = 0; i < e.size(); i++) {
+            if (i != skip) {
+                d = std::max(d, max_diff(e0[i], e[i]));
+                if (!error[i].empty()) {
+                    std::printf("  error: %s\n", error[i].c_str());
+                    d = 1e100;
+                }
+            }
+        }
+        report(label, d, tol);
+    };
+    const size_t none = std::numeric_limits<size_t>::max();
+
+    for (double x : {0.5, 0.15}) {
+        reset();
+        backend.limit = persistent + static_cast<size_t>((peak - persistent) * x);
+        auto e        = solve_all(ptr, bands, backend, error);
+        bool memory   = std::any_of(error.begin(), error.end(),
+                                    [](std::string const& s) { return s.find("memory") != std::string::npos; });
+        if (memory) {
+            std::printf("  one k-point does not fit into %.0f%% of the memory\n", x * 100);
+        } else {
+            compare("energies with " + std::to_string(static_cast<int>(x * 100)) + "% of memory", e, none, exact);
+        }
+    }
+    backend.limit = std::numeric_limits<size_t>::max();
+
+    /* first crystal: zero and equal functions, nearly equal functions */
+    {
+        reset();
+        auto x   = start[0];
+        auto& c  = bands[0].impl();
+        int m    = c.problem_size(0).m;
+        size_t n = c.num_bands;
+        for (int i = 0; i < m; i++) {
+            x[i + m * 0]       = 0;
+            x[i + m * (n - 1)] = x[i + m * 1];
+            x[i + m * (n - 2)] = x[i + m * 2] + 1e-9 * x[i + m * (n - 2)];
+        }
+        c.psi.upload(x.data());
+        auto e = solve_all(ptr, bands, backend, error);
+        compare("dependent starting functions in the first crystal", e, none, 1e-6);
+        compare("the other crystals", e, 0, exact);
+    }
+    /* first crystal: NaN in wave-functions, then in the potential */
+    for (int i : {0, 1}) {
+        reset();
+        double nan = std::numeric_limits<double>::quiet_NaN();
+        auto& c    = bands[0].impl();
+        if (i == 0) {
+            auto x = start[0];
+            x[5]   = nan;
+            c.psi.upload(x.data());
+        } else {
+            std::vector<double> v(c.potential.size());
+            c.potential.download(v.data());
+            v[10] = nan;
+            c.potential.upload(v.data());
+        }
+        auto e = solve_all(ptr, bands, backend, error);
+        std::printf("  error text: %s\n", error[0].c_str());
+        report("NaN is reported", error[0].empty(), 0);
+        compare("the other crystals", e, 0, exact);
+    }
+    /* recovers when the numbers are good again */
+    reset();
+    bands[0].set_potential(*H0[0]);
+    compare("after the errors", solve_all(ptr, bands, backend, error), none, exact);
+}
+
+/// The number of plane-waves is only slightly larger than the number of bands: compare with full diagonalization.
+static void
+test_small_basis(std::string const& fname__, Backend& backend__)
+{
+    for (double cutoff : {1.6, 2.2, 2.8, 3.4}) {
+        Crystal c(fname__, json{{"parameters", {{"gk_cutoff", cutoff}, {"num_bands", 8}, {"ngridk", {1, 1, 1}}}}});
+        c.initial_potential();
+        Hamiltonian0<double> H0(c.dft->potential());
+        Crystal_bands bands(backend__, *c.ctx, *c.kset);
+        bands.set_potential(H0);
+        std::vector<Band_request> req(1);
+        req[0].crystal   = &bands;
+        req[0].tolerance = 1e-12;
+        req[0].num_steps = 100;
+        stacked::initialize_subspace(backend__, req);
+        stacked::diagonalize(backend__, req);
+        int ngk = c.kset->get<double>(0)->num_gkvec();
+        std::printf("  %i plane-waves, %i bands: converged %i, H applied %li %s\n", ngk, c.ctx->num_bands(),
+                    static_cast<int>(req[0].converged), static_cast<long>(req[0].num_h_applied), req[0].error.c_str());
+        if (ngk < c.ctx->num_bands()) {
+            report("too small basis is reported", req[0].error.empty(), 0);
+            continue;
+        }
+        std::vector<complex_t> one(ngk * ngk), h(ngk * ngk), o(ngk * ngk);
+        for (int i = 0; i < ngk; i++) {
+            one[i + ngk * i] = 1;
+        }
+        stacked::apply_h_s(bands, 0, 0, ngk, one.data(), h.data(), o.data());
+        la::dmatrix<complex_t> hm(ngk, ngk), om(ngk, ngk), z(ngk, ngk);
+        std::copy(h.begin(), h.end(), &hm(0, 0));
+        std::copy(o.begin(), o.end(), &om(0, 0));
+        std::vector<double> e(ngk);
+        la::Eigensolver_lapack solver;
+        solver.solve(ngk, ngk, hm, om, e.data(), z);
+        e.resize(c.ctx->num_bands());
+        report("band energies, exact and iterative", max_diff(e, c.band_energies()), 1e-8);
+    }
+}
+
 int
 main(int argn, char** argv)
 {
@@ -505,20 +864,26 @@ main(int argn, char** argv)
                    {"backend=", "{string} name of the backend"},
                    {"tol=", "{double} tight tolerance of band energies"},
                    {"scf", "run self-consistent loops"},
+                   {"hard_cases", "little memory, dependent functions, NaNs, very small basis"},
                    {"skip_normal", "do not run the normal code in self-consistent loops"}});
     auto input  = split(args.value<std::string>("input"), ',');
     auto change = json::parse(args.value<std::string>("change", "{}"));
 
     sirius::initialize(1);
     {
-        auto backend = stacked::make_backend(args.value<std::string>("backend", "cpu"));
-        if (args.exist("scf")) {
+        auto backend_ptr = stacked::make_backend(args.value<std::string>("backend", "cpu"));
+        auto backend     = std::make_unique<Test_backend>(*backend_ptr);
+        if (args.exist("hard_cases")) {
+            test_hard_cases(input, change, *backend);
+            test_small_basis(input[0], *backend);
+        } else if (args.exist("scf")) {
             test_scf(input, change, *backend, args.exist("skip_normal"));
         } else {
             for (auto& f : input) {
                 test_bands(f, change, *backend, args.value<double>("tol", 1e-12));
             }
         }
+        backend->print_time();
         report("device memory is returned", backend->stats().bytes_allocated, 0);
     }
     sirius::finalize(1);
