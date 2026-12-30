@@ -125,6 +125,10 @@ class Crystal
 
     /* relaxation */
     std::unique_ptr<Geometry_optimizer> optimizer_;
+    /// Hessian of a model (entry "relax_hint" of the input) for the relaxation.
+    /** It is not used for a metal with a larger distance between k-points (1/bohr), and it is dropped if the first step
+     *  shows that it is wrong. The entry "always" = true switches both checks off. */
+    static constexpr double max_hint_k_spacing{0.2};
     nlohmann::json relax_hint_;
     int num_relax_steps_{0};
     int num_moves_{0};
@@ -197,6 +201,9 @@ class Crystal
     geometry() const;
     bool
     same_basis() const;
+    /// Largest distance between neighbouring k-points along the reciprocal vectors, 1/bohr.
+    double
+    k_spacing() const;
     /// Write a geometry into the input dictionary.
     void
     set_geometry(Geometry const& g__);

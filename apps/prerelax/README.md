@@ -90,6 +90,27 @@ relaxation. A restart with a fresh basis brings the energies to 0.003 mHa but co
 lowers the saving (1.70 for the 9 accepted crystals). The cutoffs must be good enough: in a poor basis DFT relaxes to
 another cell than the one the model aims at, and the saving is lost.
 
+### In `sirius.stream`
+
+27 crystals of 1-7 atoms (14 from cells stretched by 2 % or by the 2 % / 1.5 % of the test set, 13 from experimental cells),
+relaxed to 1e-4 Ha/bohr and 1e-5 Ha/bohr^3 on a CPU, same cutoffs and k-points with and without the model. One (NiF2) ran
+into the limit of SCF steps in all runs and is left out of the sums. "Hint" follows the rules of `src/stacked/README.md`.
+In brackets: geometric mean over crystals and its 95 % interval from resampling the crystals.
+
+| 26 crystals | SCF steps | applications of H | shorter / same / longer (SCF steps) |
+|---|---|---|---|
+| without the model | 1759 | 1.62 M | |
+| hint | 1669, -5 % (0.94, 0.89 to 0.98) | 1.53 M | 10 / 13 / 3 |
+| new geometry and hint | 1474, -16 % (0.78, 0.70 to 0.87) | 1.31 M | 20 / 3 / 3 |
+
+The model refused 7 of 27 geometries. On one CPU core it took 138 s for all crystals (60 s for Hessians only), about what it
+saved (162 s and 57 s): without a GPU for the model the gain is small and the hint alone brings nothing.
+
+The rule about k-points comes from Mg. With 4x4x2 k-points the hint made it slower (62 SCF steps instead of 53): at this mesh
+the energy falls from c/a = 1.62 of the start to a false minimum at 1.85, with hardly any curvature on the way. The Hessian
+of the model belongs to the real minimum (1.64 with 8x8x4 points). With 8x8x4 points springs and hint need the same
+number of relaxation steps.
+
 ## Tests
 
 `pytest test_prerelax.py` needs numpy, spglib and pytest. Tests with real models run when `PRERELAX_ORB_WEIGHTS` etc. are

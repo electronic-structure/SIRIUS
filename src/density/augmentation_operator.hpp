@@ -16,6 +16,7 @@
 
 #include "radial/radial_integrals.hpp"
 #include "core/fft/gvec.hpp"
+#include "augmentation_sum.hpp"
 
 #if defined(SIRIUS_GPU)
 extern "C" {
@@ -108,6 +109,9 @@ class Augmentation_operator
 
     mdarray<int, 1> l_by_lm_;
 
+    /// Host version: sums with Q(G) are computed without the matrix q_pw_, which is not stored then.
+    std::unique_ptr<Augmentation_sum> sum_;
+
   public:
     /// Constructor.
     /**\param [in] atom_type        Atom type instance.
@@ -164,16 +168,22 @@ class Augmentation_operator
             }
         }
 
-        ri_values_    = mdarray<double, 3>({nbrf * (nbrf + 1) / 2, lmax + 1, gvec_.num_gvec_shells_local()});
-        ri_dq_values_ = mdarray<double, 3>({nbrf * (nbrf + 1) / 2, lmax + 1, gvec_.num_gvec_shells_local()});
-        #pragma omp parallel for
-        for (int j = 0; j < gvec_.num_gvec_shells_local(); j++) {
-            auto ri    = ri__.values(atom_type_.id(), gvec_.gvec_shell_len_local(j));
-            auto ri_dq = ri_dq__.values(atom_type__.id(), gvec_.gvec_shell_len_local(j));
-            for (int l = 0; l <= lmax; l++) {
-                for (int i = 0; i < nbrf * (nbrf + 1) / 2; i++) {
-                    ri_values_(i, l, j)    = ri(i, l);
-                    ri_dq_values_(i, l, j) = ri_dq(i, l);
+        bool const on_host = atom_type_.parameters().processing_unit() == device_t::CPU;
+
+        if (on_host) {
+            sum_ = std::make_unique<Augmentation_sum>(atom_type_, gvec_, ri__);
+        } else {
+            ri_values_    = mdarray<double, 3>({nbrf * (nbrf + 1) / 2, lmax + 1, gvec_.num_gvec_shells_local()});
+            ri_dq_values_ = mdarray<double, 3>({nbrf * (nbrf + 1) / 2, lmax + 1, gvec_.num_gvec_shells_local()});
+            #pragma omp parallel for
+            for (int j = 0; j < gvec_.num_gvec_shells_local(); j++) {
+                auto ri    = ri__.values(atom_type_.id(), gvec_.gvec_shell_len_local(j));
+                auto ri_dq = ri_dq__.values(atom_type__.id(), gvec_.gvec_shell_len_local(j));
+                for (int l = 0; l <= lmax; l++) {
+                    for (int i = 0; i < nbrf * (nbrf + 1) / 2; i++) {
+                        ri_values_(i, l, j)    = ri(i, l);
+                        ri_dq_values_(i, l, j) = ri_dq(i, l);
+                    }
                 }
             }
         }
@@ -193,8 +203,10 @@ class Augmentation_operator
         }
 
         /* allocate array of plane-wave coefficients */
-        auto mt = (atom_type_.parameters().processing_unit() == device_t::CPU) ? memory_t::host : memory_t::host_pinned;
-        q_pw_   = mdarray<double, 2>({nqlm, 2 * gvec_.count()}, get_memory_pool(mt), mdarray_label("q_pw_"));
+        if (!on_host) {
+            q_pw_ = mdarray<double, 2>({nqlm, 2 * gvec_.count()}, get_memory_pool(memory_t::host_pinned),
+                                       mdarray_label("q_pw_"));
+        }
     }
 
     // TODO: not used at the moment, evaluate the possibility to remove in the future
@@ -231,6 +243,15 @@ class Augmentation_operator
     void
     generate_pw_coeffs_gvec_deriv(int nu__);
 
+    /// Sums with Q(G); only if the work is done on the host.
+    auto const&
+    sum() const
+    {
+        RTE_ASSERT(sum_ != nullptr);
+        return *sum_;
+    }
+
+    /// Plane-wave coefficients; only if the work is done on a device.
     auto const&
     q_pw() const
     {

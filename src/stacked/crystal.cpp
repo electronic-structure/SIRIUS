@@ -900,10 +900,16 @@ Crystal::end_of_scf()
                 zn[ia] = atomic_number(uc.atom(ia).type().symbol());
             }
             optimizer_ = std::make_unique<Geometry_optimizer>(geometry(), zn, relax_cell);
-            if (!relax_hint_.is_null()) {
+            /* The energy of a metal with few k-points is not smooth: occupancies jump when the cell changes and the
+               curvature of a model, which stands for converged k-points, tells nothing about the next step. */
+            double dk  = k_spacing();
+            bool check = !relax_hint_.is_null() && !relax_hint_.value("always", false);
+            if (check && kset_->band_gap() <= 0 && dk > max_hint_k_spacing) {
+                result_["relax_hint"] = "not used: metal with few k-points";
+            } else if (!relax_hint_.is_null()) {
                 /* it only makes the relaxation shorter: a wrong one is not a reason to fail */
                 try {
-                    optimizer_->set_hint(relax_hint_);
+                    optimizer_->set_hint(relax_hint_, check);
                     result_["relax_hint"] = "used";
                 } catch (std::exception const& e) {
                     result_["relax_hint"] = std::string("not used: ") + e.what();
@@ -923,6 +929,12 @@ Crystal::end_of_scf()
         }
         /* forces and stress are derivatives of the free energy */
         g = optimizer_->step(efree, forces, stress);
+        if (optimizer_->hint_ratio() != 0) {
+            result_["relax_hint_ratio"] = optimizer_->hint_ratio();
+            if (optimizer_->hint_dropped()) {
+                result_["relax_hint"] = "dropped after the first step";
+            }
+        }
         int ia{0}, ja{0};
         double d = shortest_distance(g, ia, ja);
         if (d < 0.7) {
@@ -930,6 +942,18 @@ Crystal::end_of_scf()
         }
     }
     move(g);
+}
+
+double
+Crystal::k_spacing() const
+{
+    auto grid = ctx_->cfg().parameters().ngridk();
+    auto b    = ctx_->unit_cell().reciprocal_lattice_vectors();
+    double result{0};
+    for (int x : {0, 1, 2}) {
+        result = std::max(result, r3::vector<double>(b(0, x), b(1, x), b(2, x)).length() / std::max(1, grid[x]));
+    }
+    return result;
 }
 
 /// Largest element of the strain which transforms one cell into another.
@@ -1228,6 +1252,10 @@ Crystal::restore_wave_functions()
 {
     wf_from_saved_ = false;
     std::vector<Saved_state::K const*> src;
+    /* a look-up in the input is too slow for the loop over G-vectors */
+    int const num_bands   = ctx_->num_bands();
+    int const num_spins   = ctx_->num_spins();
+    int const num_spinors = ctx_->num_spinors();
     for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
         auto vk = kset_->get<double>(ik)->vk();
         Saved_state::K const* found{nullptr};
@@ -1236,7 +1264,7 @@ Crystal::restore_wave_functions()
                 found = &k;
             }
         }
-        if (!found || static_cast<int>(found->wf.size(1)) != ctx_->num_bands()) {
+        if (!found || static_cast<int>(found->wf.size(1)) != num_bands) {
             return;
         }
         src.push_back(found);
@@ -1244,15 +1272,15 @@ Crystal::restore_wave_functions()
     for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
         auto& kp = *kset_->get<double>(ik);
         auto& wf = kp.spinor_wave_functions();
-        for (int is = 0; is < ctx_->num_spins(); is++) {
-            wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, ctx_->num_bands()));
+        for (int is = 0; is < num_spins; is++) {
+            wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, num_bands));
         }
         Gvec_lookup lookup(kp.gkvec());
         for (size_t ig = 0; ig < src[ik]->gvec.size(); ig++) {
             int ig1 = lookup(src[ik]->gvec[ig]);
             int ig2 = kp.gkvec().reduced() ? lookup(src[ik]->gvec[ig] * (-1)) : -1;
-            for (int is = 0; is < ctx_->num_spins(); is++) {
-                for (int j = 0; j < ctx_->num_bands(); j++) {
+            for (int is = 0; is < num_spins; is++) {
+                for (int j = 0; j < num_bands; j++) {
                     auto z = src[ik]->wf(ig, j, is);
                     if (ig1 >= 0) {
                         wf.pw_coeffs(ig1, wf::spin_index(is), wf::band_index(j)) = z;
@@ -1264,8 +1292,8 @@ Crystal::restore_wave_functions()
             }
         }
         int i{0};
-        for (int is = 0; is < ctx_->num_spinors(); is++) {
-            for (int j = 0; j < ctx_->num_bands(); j++) {
+        for (int is = 0; is < num_spinors; is++) {
+            for (int j = 0; j < num_bands; j++) {
                 kp.band_energy(j, is, src[ik]->energy[i++]);
             }
         }

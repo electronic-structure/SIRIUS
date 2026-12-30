@@ -66,6 +66,11 @@ class Geometry_optimizer
     bool same_energy_{true};
     /* point for which forces are expected */
     std::vector<double> x_trial_;
+    /* Hessian of springs, as long as a hint is in use */
+    std::vector<double> h_springs_;
+    double hint_ratio_{0};
+    bool hint_dropped_{false};
+    bool check_hint_{true};
     double trust_{1};
     int num_steps_{0};
     int num_rejected_{0};
@@ -106,9 +111,27 @@ class Geometry_optimizer
     }
 
     /// Take the first Hessian from the entry "relax_hint" of the input, see relax_hint.hpp.
-    /** Throws if the hint doesn't fit; then the Hessian stays as it was. */
+    /** Throws if the hint doesn't fit; then the Hessian stays as it was.
+     *  \param [in] check__  drop the hint if the first step shows that it is wrong. */
     void
-    set_hint(nlohmann::json const& hint__);
+    set_hint(nlohmann::json const& hint__, bool check__ = true);
+
+    /// Curvature along the first step divided by the one of the hint; 0 as long as there was no second point.
+    double
+    hint_ratio() const
+    {
+        return hint_ratio_;
+    }
+
+    /// True if the first step showed that the hint is wrong and springs have replaced it.
+    bool
+    hint_dropped() const
+    {
+        return hint_dropped_;
+    }
+
+    /// A hint is dropped if its curvature along the first step is wrong by more than this factor.
+    static constexpr double max_hint_error{2.5};
 
     /// Take energy, forces (Cartesian, Ha/bohr) and stress ((1/omega) dE/dstrain) and return the next geometry.
     Geometry

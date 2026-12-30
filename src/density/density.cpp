@@ -617,7 +617,7 @@ Density::generate_paw_density(paw_atom_index_t::local ialoc__)
     auto l_by_lm = sf::l_by_lm(2 * lmax);
 
     /* get gaunt coefficients */
-    Gaunt_coefficients<double> GC(lmax, 2 * lmax, lmax, SHT::gaunt_rrr);
+    auto& GC = gaunt_coefficients_rrr(lmax);
 
     paw_density_->zero(ia);
 
@@ -1703,101 +1703,60 @@ Density::generate_rho_aug() const
             print_checksum("density_matrix_aux", cs, ctx_.out());
         }
 
-        int ndm_pw = (ctx_.processing_unit() == device_t::CPU) ? 1 : ctx_.num_mag_dims() + 1;
+        if (ctx_.processing_unit() == device_t::CPU) {
+            int na = atom_type.num_atoms();
+            int nv = ctx_.num_mag_dims() + 1;
+            ctx_.augmentation_op(iat).sum().sum_projectors(dm, [&](int igloc, std::complex<double> const* s) {
+                int ig = ctx_.gvec().offset() + igloc;
+                for (int i = 0; i < na; i++) {
+                    auto z = std::conj(ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)));
+                    for (int iv = 0; iv < nv; iv++) {
+                        rho_aug(igloc, iv) += z * s[i + na * iv];
+                    }
+                }
+            });
+            continue;
+        }
+
+        int ndm_pw = ctx_.num_mag_dims() + 1;
         /* treat auxiliary array as real with x2 size */
         mdarray<double, 3> dm_pw({nqlm, spl_ngv_loc[0] * 2, ndm_pw}, mph);
         mdarray<double, 2> phase_factors({atom_type.num_atoms(), spl_ngv_loc[0] * 2}, mph);
 
         print_memory_usage(ctx_.out(), FILE_LINE);
 
-        switch (ctx_.processing_unit()) {
-            case device_t::CPU: {
-                break;
-            }
-            case device_t::GPU: {
-                phase_factors.allocate(*mpd);
-                dm_pw.allocate(*mpd);
-                dm.allocate(*mpd).copy_to(memory_t::device);
-                break;
-            }
-        }
+        phase_factors.allocate(*mpd);
+        dm_pw.allocate(*mpd);
+        dm.allocate(*mpd).copy_to(memory_t::device);
 
         print_memory_usage(ctx_.out(), FILE_LINE);
 
-        auto qpw = (ctx_.processing_unit() == device_t::CPU)
-                           ? mdarray<double, 2>()
-                           : mdarray<double, 2>({nqlm, 2 * spl_ngv_loc[0]}, *mpd, mdarray_label("qpw"));
+        mdarray<double, 2> qpw({nqlm, 2 * spl_ngv_loc[0]}, *mpd, mdarray_label("qpw"));
 
         int g_begin{0};
         /* loop over blocks of G-vectors */
         for (auto ng : spl_ngv_loc) {
 
             /* work on the block of the local G-vectors */
-            switch (ctx_.processing_unit()) {
-                case device_t::CPU: {
-                    /* generate phase factors */
-                    #pragma omp parallel for
-                    for (int g = 0; g < ng; g++) {
-                        int ig = ctx_.gvec().offset() + g_begin + g;
-                        for (int i = 0; i < atom_type.num_atoms(); i++) {
-                            int ia                      = atom_type.atom_id(i);
-                            auto z                      = std::conj(ctx_.gvec_phase_factor(ig, ia));
-                            phase_factors(i, 2 * g)     = z.real();
-                            phase_factors(i, 2 * g + 1) = z.imag();
-                        }
-                    }
-                    for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
-                        PROFILE_START("sirius::Density::generate_rho_aug|gemm");
-                        la::wrap(la::lib_t::blas)
-                                .gemm('N', 'N', nqlm, 2 * ng, atom_type.num_atoms(), &la::constant<double>::one(),
-                                      dm.at(memory_t::host, 0, 0, iv), dm.ld(), phase_factors.at(memory_t::host),
-                                      phase_factors.ld(), &la::constant<double>::zero(),
-                                      dm_pw.at(memory_t::host, 0, 0, 0), dm_pw.ld());
-                        PROFILE_STOP("sirius::Density::generate_rho_aug|gemm");
-                        PROFILE_START("sirius::Density::generate_rho_aug|sum");
-                        #pragma omp parallel for
-                        for (int g = 0; g < ng; g++) {
-                            int igloc = g_begin + g;
-                            std::complex<double> zsum(0, 0);
-                            /* get contribution from non-diagonal terms */
-                            for (int i = 0; i < nqlm; i++) {
-                                std::complex<double> z1(ctx_.augmentation_op(iat).q_pw(i, 2 * igloc),
-                                                        ctx_.augmentation_op(iat).q_pw(i, 2 * igloc + 1));
-                                std::complex<double> z2(dm_pw(i, 2 * g, 0), dm_pw(i, 2 * g + 1, 0));
-
-                                zsum += z1 * z2 * ctx_.augmentation_op(iat).sym_weight(i);
-                            }
-                            /* add contribution from atoms of a given type */
-                            rho_aug(igloc, iv) += zsum;
-                        }
-                        PROFILE_STOP("sirius::Density::generate_rho_aug|sum");
-                    }
-                    break;
-                }
-                case device_t::GPU: {
 #if defined(SIRIUS_GPU)
-                    acc::copyin(qpw.at(memory_t::device),
-                                ctx_.augmentation_op(iat).q_pw().at(memory_t::host, 0, 2 * g_begin), 2 * ng * nqlm);
+            acc::copyin(qpw.at(memory_t::device), ctx_.augmentation_op(iat).q_pw().at(memory_t::host, 0, 2 * g_begin),
+                        2 * ng * nqlm);
 
-                    for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
-                        generate_dm_pw_gpu(
-                                atom_type.num_atoms(), ng, nbf, ctx_.unit_cell().atom_coord(iat).at(memory_t::device),
-                                ctx_.gvec_coord().at(memory_t::device, g_begin, 0),
-                                ctx_.gvec_coord().at(memory_t::device, g_begin, 1),
-                                ctx_.gvec_coord().at(memory_t::device, g_begin, 2), phase_factors.at(memory_t::device),
-                                dm.at(memory_t::device, 0, 0, iv), dm_pw.at(memory_t::device, 0, 0, iv), 1 + iv);
-                        sum_q_pw_dm_pw_gpu(ng, nbf, qpw.at(memory_t::device), qpw.ld(),
-                                           dm_pw.at(memory_t::device, 0, 0, iv), dm_pw.ld(),
-                                           ctx_.augmentation_op(iat).sym_weight().at(memory_t::device),
-                                           rho_aug.at(memory_t::device, g_begin, iv), 1 + iv);
-                    }
-                    for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
-                        acc::sync_stream(acc::stream_id(1 + iv));
-                    }
+            for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
+                generate_dm_pw_gpu(
+                        atom_type.num_atoms(), ng, nbf, ctx_.unit_cell().atom_coord(iat).at(memory_t::device),
+                        ctx_.gvec_coord().at(memory_t::device, g_begin, 0),
+                        ctx_.gvec_coord().at(memory_t::device, g_begin, 1),
+                        ctx_.gvec_coord().at(memory_t::device, g_begin, 2), phase_factors.at(memory_t::device),
+                        dm.at(memory_t::device, 0, 0, iv), dm_pw.at(memory_t::device, 0, 0, iv), 1 + iv);
+                sum_q_pw_dm_pw_gpu(ng, nbf, qpw.at(memory_t::device), qpw.ld(), dm_pw.at(memory_t::device, 0, 0, iv),
+                                   dm_pw.ld(), ctx_.augmentation_op(iat).sym_weight().at(memory_t::device),
+                                   rho_aug.at(memory_t::device, g_begin, iv), 1 + iv);
+            }
+            for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
+                acc::sync_stream(acc::stream_id(1 + iv));
+            }
 #endif
-                    break;
-                }
-            } // switch (pu)
 
             g_begin += ng;
         }
@@ -2081,11 +2040,12 @@ mdarray<double, 2>
 Density::density_matrix_aux(typename atom_index_t::global ia__) const
 {
     auto nbf = ctx_.unit_cell().atom(ia__).type().mt_basis_size();
-    mdarray<double, 2> dm({nbf * (nbf + 1) / 2, ctx_.num_mag_dims() + 1});
+    int const num_mag_dims = ctx_.num_mag_dims();
+    mdarray<double, 2> dm({nbf * (nbf + 1) / 2, num_mag_dims + 1});
     for (int xi2 = 0; xi2 < nbf; xi2++) {
         for (int xi1 = 0; xi1 <= xi2; xi1++) {
             auto idx12 = packed_index(xi1, xi2);
-            switch (ctx_.num_mag_dims()) {
+            switch (num_mag_dims) {
                 case 3: {
                     dm(idx12, 2) = 2 * std::real(this->density_matrix(ia__)(xi2, xi1, 2));
                     dm(idx12, 3) = -2 * std::imag(this->density_matrix(ia__)(xi2, xi1, 2));

@@ -29,6 +29,7 @@
 #include <iostream>
 #include "core/rte/rte.hpp"
 #include "core/ostream_tools.hpp"
+#include "xc_pbe.hpp"
 
 namespace sirius {
 
@@ -329,7 +330,10 @@ class XC_functional_base
         }
 
         if (handler_) {
-            xc_gga_exc_vxc(handler_.get(), size, rho, sigma, e, vrho, vsigma);
+            /* the most used functionals have a faster implementation */
+            if (!pbe::evaluate(*handler_, size, rho, sigma, e, vrho, vsigma)) {
+                xc_gga_exc_vxc(handler_.get(), size, rho, sigma, e, vrho, vsigma);
+            }
         } else {
             for (int i = 0; i < size; i++) {
                 e[i]      = -0.001 * (rho[i] * sigma[i]);
@@ -347,6 +351,20 @@ class XC_functional_base
     {
         if (family() != XC_FAMILY_GGA) {
             RTE_THROW("wrong XC");
+        }
+
+        if (handler_ && size) {
+            double rhomin{0};
+            #pragma omp simd reduction(min : rhomin)
+            for (int i = 0; i < size; i++) {
+                rhomin = std::min(rhomin, std::min(rho_up[i], rho_dn[i]));
+            }
+            /* negative densities are reported below */
+            if (rhomin >= 0 && pbe::evaluate(*handler_, size,
+                                             {rho_up, rho_dn, sigma_uu, sigma_ud, sigma_dd, vrho_up, vrho_dn, vsigma_uu,
+                                              vsigma_ud, vsigma_dd, e})) {
+                return;
+            }
         }
 
         std::vector<double> rho(2 * size);

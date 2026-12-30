@@ -485,6 +485,43 @@ Force::calc_forces_us()
         /* get auxiliary density matrix */
         auto dm = density_.density_matrix_aux(atom_type);
 
+        if (ctx_.processing_unit() == device_t::CPU) {
+            int na = atom_type.num_atoms();
+            int nv = ctx_.num_mag_dims() + 1;
+            /* contributions of all G-vectors; kept for each thread and added in a fixed order */
+            mdarray<double, 3> f({3, na, omp_get_max_threads()});
+            f.zero();
+            aug_op.sum().sum_projectors(dm, [&](int igloc, std::complex<double> const* s) {
+                int ig   = ctx_.gvec().offset() + igloc;
+                auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
+                for (int iv = 0; iv < nv; iv++) {
+                    auto v = potential_.component(iv).rg().f_pw_local(igloc);
+                    if (ctx_.cb().external_xc_) {
+                        // Reconstructed XC excludes the Fourier Q augmentation,
+                        // just as in the corresponding PAW nonlocal operator.
+                        v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
+                                     : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(igloc);
+                    }
+                    for (int i = 0; i < na; i++) {
+                        /* i * G * exp[-iGRn] Veff*(G) Q(G) */
+                        auto z = std::imag(std::conj(s[i + na * iv]) *
+                                           ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)) * v);
+                        for (int x : {0, 1, 2}) {
+                            f(x, i, omp_get_thread_num()) += gvc[x] * z;
+                        }
+                    }
+                }
+            });
+            for (int it = 0; it < static_cast<int>(f.size(2)); it++) {
+                for (int i = 0; i < na; i++) {
+                    for (int x : {0, 1, 2}) {
+                        forces_us_(x, atom_type.atom_id(i)) += ctx_.unit_cell().omega() * reduce_g_fact * f(x, i, it);
+                    }
+                }
+            }
+            continue;
+        }
+
         mdarray<double, 2> v_tmp({atom_type.num_atoms(), ctx_.gvec().count() * 2}, *mp);
         mdarray<double, 2> tmp({nbf * (nbf + 1) / 2, atom_type.num_atoms()}, *mp);
 

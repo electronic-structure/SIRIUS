@@ -209,12 +209,22 @@ paw_density_function_property()
         }
     };
 
-    auto axpy_function = [](double alpha, PAW_density<double> const& x, PAW_density<double>& y) -> void {
+    /* y = y + alpha * x without temporary functions */
+    auto axpy_spheric = [](double alpha, auto const& x, auto& y) {
+        double const* px = x.at(memory_t::host);
+        double* py       = y.at(memory_t::host);
+        #pragma omp simd
+        for (size_t i = 0; i < y.size(); i++) {
+            py[i] += alpha * px[i];
+        }
+    };
+
+    auto axpy_function = [axpy_spheric](double alpha, PAW_density<double> const& x, PAW_density<double>& y) -> void {
         for (auto it : x.unit_cell().spl_num_paw_atoms()) {
             int ia = x.unit_cell().paw_atom_index(it.i);
             for (int j = 0; j < x.unit_cell().parameters().num_mag_dims() + 1; j++) {
-                y.ae_density(j, ia) = x.ae_density(j, ia) * alpha + y.ae_density(j, ia);
-                y.ps_density(j, ia) = x.ps_density(j, ia) * alpha + y.ps_density(j, ia);
+                axpy_spheric(alpha, x.ae_density(j, ia), y.ae_density(j, ia));
+                axpy_spheric(alpha, x.ps_density(j, ia), y.ps_density(j, ia));
             }
         }
     };

@@ -862,6 +862,12 @@ Potential::poisson_vmt(Atom const& atom__, Spheric_function<function_domain_t::s
           << "  l_by_lm.size: " << l_by_lm_.size();
         RTE_THROW(s);
     }
+    if constexpr (free_atom && std::is_same_v<T, double>) {
+        auto qmt = hartree_potential_free_atom(l_by_lm_, rho_mt__, vha_mt__);
+        qmt[0] -= atom__.zn() * y00;
+        return qmt;
+    }
+
     std::vector<T> qmt(lmmax_rho, 0);
 
     double R = atom__.mt_radius();

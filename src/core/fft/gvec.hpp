@@ -995,7 +995,11 @@ class Gvec_sym
     mpi::Communicator const& comm_;
 
     /// A mapping between G-vector and its local index in the new distribution.
-    std::unordered_map<r3::vector<int>, int, r3_int_hash> idx_gvec_;
+    /** Table over the smallest box which contains all local G-vectors; -1 for a G-vector outside of the set. */
+    mdarray<int, 3> idx_gvec_;
+
+    /// Limits of this box.
+    std::array<std::array<int, 2>, 3> idx_gvec_limits_{};
 
     /// Grouping of G-vectors by shells.
     /** Local index of shell on current MPI rank is used. */
@@ -1027,8 +1031,9 @@ class Gvec_sym
             pout << "igloc=" << igloc << " igsh=" << igsh << " G=" << G[0] << " " << G[1] << " " << G[2] << std::endl;
         }
         pout << "-- reverse list --" << std::endl;
-        for (auto const& e : idx_gvec_) {
-            pout << "G=" << e.first[0] << " " << e.first[1] << " " << e.first[2] << ", igloc=" << e.second << std::endl;
+        for (int igloc = 0; igloc < this->count(); igloc++) {
+            auto G = gvec_remapped(igloc);
+            pout << "G=" << G[0] << " " << G[1] << " " << G[2] << ", igloc=" << index_by_gvec(G) << std::endl;
         }
         out__ << pout.flush(0);
     }
@@ -1044,11 +1049,12 @@ class Gvec_sym
     inline int
     index_by_gvec(r3::vector<int> const& G__) const
     {
-        auto it = idx_gvec_.find(G__);
-        if (it == idx_gvec_.end()) {
-            return -1;
+        for (int x : {0, 1, 2}) {
+            if (G__[x] < idx_gvec_limits_[x][0] || G__[x] > idx_gvec_limits_[x][1]) {
+                return -1;
+            }
         }
-        return it->second;
+        return idx_gvec_(G__[0], G__[1], G__[2]);
     }
 
     /// Index of the G-vector shell by the local G-vector index (in the remapped set).

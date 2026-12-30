@@ -147,16 +147,30 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
         int const max_ng = spl_ngv_loc[0];
 
         mdarray<double, 3> d_tmp({nqlm, atom_type.num_atoms(), ctx_.num_mag_dims() + 1}, mph);
-        mdarray<double, 3> veff_a({max_ng * 2, atom_type.num_atoms(), n_mag_comp}, mph);
+        mdarray<double, 3> veff_a;
         mdarray<double, 2> qpw;
 
         switch (ctx_.processing_unit()) {
             case device_t::CPU: {
-                d_tmp.zero();
+                int na = atom_type.num_atoms();
+                int nv = ctx_.num_mag_dims() + 1;
+                ctx_.augmentation_op(iat).sum().sum_gvec(
+                        [&](int igloc, std::complex<double>* v) {
+                            int ig = ctx_.gvec().offset() + igloc;
+                            for (int i = 0; i < na; i++) {
+                                /* V(G) * exp(i * G * r_{alpha}) */
+                                auto z = ctx_.gvec_phase_factor(ig, atom_type.atom_id(i));
+                                for (int iv = 0; iv < nv; iv++) {
+                                    v[i + na * iv] = fields__[iv]->rg().f_pw_local(igloc) * z;
+                                }
+                            }
+                        },
+                        d_tmp);
                 break;
             }
             case device_t::GPU: {
                 d_tmp.allocate(*mpd).zero(memory_t::device);
+                veff_a = mdarray<double, 3>({max_ng * 2, atom_type.num_atoms(), n_mag_comp}, mph);
                 veff_a.allocate(*mpd);
                 qpw = mdarray<double, 2>({nqlm, 2 * max_ng}, *mpd, mdarray_label("qpw"));
                 break;
@@ -171,26 +185,7 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
             /* work on the block of the local G-vectors */
             switch (ctx_.processing_unit()) {
                 case device_t::CPU: {
-                    for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
-                        /* multiply Veff(G) with the phase factors */
-                        #pragma omp parallel for
-                        for (int i = 0; i < atom_type.num_atoms(); i++) {
-                            int ia = atom_type.atom_id(i);
-
-                            for (int g = 0; g < ng; g++) {
-                                int ig = ctx_.gvec().offset() + g_begin + g;
-                                /* V(G) * exp(i * G * r_{alpha}) */
-                                auto z = fields__[iv]->rg().f_pw_local(g_begin + g) * ctx_.gvec_phase_factor(ig, ia);
-                                veff_a(2 * g, i, 0)     = z.real();
-                                veff_a(2 * g + 1, i, 0) = z.imag();
-                            }
-                        }
-                        la::wrap(la::lib_t::blas)
-                                .gemm('N', 'N', nqlm, atom_type.num_atoms(), 2 * ng, &la::constant<double>::one(),
-                                      ctx_.augmentation_op(iat).q_pw().at(memory_t::host, 0, 2 * g_begin),
-                                      ctx_.augmentation_op(iat).q_pw().ld(), veff_a.at(memory_t::host), veff_a.ld(),
-                                      &la::constant<double>::one(), d_tmp.at(memory_t::host, 0, 0, iv), d_tmp.ld());
-                    } // iv
+                    /* done above */
                     break;
                 }
                 case device_t::GPU: {
@@ -232,10 +227,17 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
                     }
                 }
                 if (comm_.rank() == 0) {
+                    /* Q(G=0) */
+                    std::vector<double> q0(nqlm);
+                    for (int xi2 = 0; xi2 < nbf; xi2++) {
+                        for (int xi1 = 0; xi1 <= xi2; xi1++) {
+                            q0[packed_index(xi1, xi2)] =
+                                    ctx_.augmentation_op(iat).q_mtrx(xi1, xi2) / unit_cell_.omega();
+                        }
+                    }
                     for (int i = 0; i < atom_type.num_atoms(); i++) {
                         for (int j = 0; j < nqlm; j++) {
-                            d_tmp(j, i, iv) -=
-                                    fields__[iv]->rg().f_pw_local(0).real() * ctx_.augmentation_op(iat).q_pw(j, 0);
+                            d_tmp(j, i, iv) -= fields__[iv]->rg().f_pw_local(0).real() * q0[j];
                         }
                     }
                 }

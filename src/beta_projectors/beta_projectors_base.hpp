@@ -344,6 +344,19 @@ class Beta_projectors_base
         return pw_coeffs_t_(ig__, n__, j__);
     }
 
+    auto const&
+    pw_coeffs_t(int ig__, int n__, int j__) const
+    {
+        return pw_coeffs_t_(ig__, n__, j__);
+    }
+
+    /// Descriptor of a chunk of beta-projectors.
+    auto const&
+    chunk(int ichunk__) const
+    {
+        return beta_chunks_[ichunk__];
+    }
+
     auto
     pw_coeffs_t(int j__)
     {

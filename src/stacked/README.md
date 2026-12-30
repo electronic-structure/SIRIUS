@@ -56,6 +56,10 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 - Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
   The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
   always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
+- A `relax_hint` is not used for metals with more than 0.2 1/bohr between k-points (their energy is not smooth, the
+  curvature of a model tells nothing), and it is replaced by springs if the curvature along the first step differs by
+  more than a factor of 2.5. `"always": true` inside the hint switches these checks off. The result has `relax_hint`
+  ("used", "not used: ...", "dropped ...") and `relax_hint_ratio`, the measured curvature divided by the one of the hint.
 - LAPW, meta-GGA and other cases which the band solver refuses are computed by the normal code in a worker
   (`"engine": "single"` and `"engine_reason"` in the result).
 - `iterative_solver.residual_tolerance` (default 1e-6) limits the accuracy of forces, here and in `sirius.scf`: errors up

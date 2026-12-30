@@ -363,15 +363,11 @@ symmetrize_pw_function_impl_v2(Crystal_symmetry const& sym__, fft::Gvec_sym cons
 
     auto const& gvec_shells = gvec_sym__.gvec_shells();
     int n_gvec_shells       = static_cast<int>(gvec_shells.size());
+    /* a shell of G-vectors is treated by one thread */
+    std::vector<char> is_done(ngv, 0);
     #pragma omp parallel for schedule(static, 1)
     for (int ishell = 0; ishell < n_gvec_shells; ishell++) {
         auto const& e = gvec_shells[ishell];
-
-        std::unordered_map<r3::vector<int>, char, fft::r3_int_hash> is_done;
-        for (auto igloc : e) {
-            auto G     = gvec_sym__.gvec_remapped(igloc);
-            is_done[G] = 0;
-        }
 
         for (auto igloc : e) {
             // loop over shells of G-vectors
@@ -381,7 +377,7 @@ symmetrize_pw_function_impl_v2(Crystal_symmetry const& sym__, fft::Gvec_sym cons
             std::complex<double> symz(0, 0);
 
             auto G = gvec_sym__.gvec_remapped(igloc);
-            if (is_done[G]) {
+            if (is_done[igloc]) {
                 continue;
             }
 
@@ -450,7 +446,7 @@ symmetrize_pw_function_impl_v2(Crystal_symmetry const& sym__, fft::Gvec_sym cons
 
                 if (ig1 != -1) {
                     RTE_ASSERT(ig1 >= 0 && ig1 < ngv);
-                    if (!is_done[G1]) {
+                    if (!is_done[ig1]) {
                         auto phase = std::conj(phase_factor(isym, G1));
 
                         if (frg__[0]) {
@@ -465,7 +461,7 @@ symmetrize_pw_function_impl_v2(Crystal_symmetry const& sym__, fft::Gvec_sym cons
                             fpw_sym[2][ig1] = v[1] * phase;
                             fpw_sym[3][ig1] = v[2] * phase;
                         }
-                        is_done[G1] = 1;
+                        is_done[ig1] = 1;
                     }
                 }
             } /* loop over symmetries */
