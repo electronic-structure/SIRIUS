@@ -814,12 +814,16 @@ class Stacked_solver
             auto p     = todo[i];
             auto& itso = p->g->c->ctx.cfg().iterative_solver();
             int ns     = static_cast<int>(p->sel.size());
+            double tol = p->g->req->residual_tolerance;
+            if (tol <= 0) {
+                tol = itso.residual_tolerance();
+            }
             p->keep.clear();
             for (int j = 0; j < ns; j++) {
                 if (!std::isfinite(res[i].norm[j])) {
                     p->fail("residuals of bands contain infinite numbers or NaNs");
                 }
-                if (res[i].norm[j] > itso.residual_tolerance()) {
+                if (res[i].norm[j] > tol) {
                     p->keep.push_back(j);
                 }
             }

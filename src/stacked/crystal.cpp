@@ -344,6 +344,8 @@ Crystal::run_host()
         }
     } catch (std::bad_alloc const&) {
         fail("not enough host memory");
+    } catch (nlohmann::json::exception const& e) {
+        fail(std::string("wrong content of the input or of a species file: ") + e.what());
     } catch (std::exception const& e) {
         fail(e.what());
     }
@@ -731,7 +733,7 @@ Crystal::end_of_scf()
     double ftol     = cfg.forces_tol();
     double stol     = cfg.stress_tol();
     bool relaxed    = fsum < ftol && (!relax_cell || ssum < stol);
-    int const max_rebuilds{8};
+    int const max_rebuilds{30};
     relax_residual_ = std::max(fsum / ftol, relax_cell ? ssum / stol : 0.0);
 
     /* the last point must be the same as a new calculation at this geometry */
@@ -816,7 +818,8 @@ Crystal::end_of_scf()
                 }
             }
         } else if (new_basis_) {
-            optimizer_->restart();
+            /* from the second new basis on all gradients have the same meaning */
+            optimizer_->new_basis(num_rebuilds_ > 1);
         }
         new_basis_ = false;
         if (fresh_) {
@@ -941,8 +944,10 @@ Crystal::move(Geometry const& g__)
     density.rho().rg().f_pw_local(0) = uc.num_electrons() / uc.omega();
     density.fft_transform(1);
 
-    if (uc.symmetry().size() < num_sym_start_) {
-        /* the set of k-points is not complete any more */
+    /* Lost symmetry: the set of k-points is not complete any more. Second reason: after the first change of the basis the
+     * crystal is close to the minimum, but the minimum of a fixed basis is not the final one if the cutoff is low. From
+     * now on each cell gets its own basis and the optimizer learns from gradients which all have the final meaning. */
+    if (uc.symmetry().size() < num_sym_start_ || (num_rebuilds_ > 0 && !same_basis())) {
         save_state();
         next(stage_t::close, phase_t::rebuild);
         return;
@@ -1276,6 +1281,11 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         r.empty_tolerance = c.solver_tol_;
         if (itso.type() == "davidson") {
             r.empty_tolerance = std::max(c.solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
+        }
+        if (c.job_.task != job_task_t::energy && !c.loose_) {
+            /* Wave-functions from the previous point can have residuals below the default limit (1e-6) from the first
+             * step on; then they are never improved and forces have an error of this size. */
+            r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, c.density_tol_));
         }
         r.num_steps = itso.num_steps();
         return r;

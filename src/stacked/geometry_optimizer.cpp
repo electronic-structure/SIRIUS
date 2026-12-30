@@ -511,12 +511,13 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
 }
 
 void
-Geometry_optimizer::restart()
+Geometry_optimizer::new_basis(bool use_gradient__)
 {
-    /* the next call of step() must not compare energies; the scale of the Hessian is known already */
-    x_ = x_trial_;
     e_ = std::numeric_limits<double>::max();
-    /* no information about the gradient at x_ in the new basis: dx = 0 leaves the Hessian as it is */
+    if (!use_gradient__) {
+        /* zero displacement leaves the Hessian as it is */
+        x_ = x_trial_;
+    }
 }
 
 } // namespace sirius::stacked
