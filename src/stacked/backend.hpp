@@ -122,8 +122,10 @@ struct Heevd_job
     int lda{0};
     /* out, host [n] */
     std::vector<double> eval;
-    /* out: 0 - success */
+    /* out: 0 - success, -1 - the matrix contains infinite numbers or NaNs, otherwise the solver has failed */
     int info{0};
+    /* out: what is known about a failure; empty after success */
+    std::string message;
 };
 
 /// Preconditioned, normalized residuals.
@@ -187,6 +189,13 @@ struct Backend_stats
     int64_t num_copies{0};
     size_t bytes_to_device{0};
     size_t bytes_to_host{0};
+    /* eigen-value problems: matrices with NaN; solutions of the batched solver which were rejected and computed again
+     * one by one; those which failed again */
+    int64_t num_eig_bad_input{0};
+    int64_t num_eig_repeated{0};
+    int64_t num_eig_failed{0};
+    /* why the first solution was rejected */
+    std::string first_eig_repeated;
     /* seconds which the host has spent in all calls of the backend and the part of it in which it only waited for the
      * device; what is left is the preparation of launches */
     double seconds{0};
@@ -215,6 +224,11 @@ class Backend
     copy_to_host(void* dst__, void const* src__, size_t bytes__) = 0;
     virtual void
     zero(void* ptr__, size_t bytes__) = 0;
+    /// The contents are not needed any more. A backend which looks for mistakes fills the memory with NaN.
+    virtual void
+    discard(void*, size_t)
+    {
+    }
 
     /* batched kernels */
     virtual void

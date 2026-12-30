@@ -27,6 +27,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <set>
 #include "context/simulation_context.hpp"
 #include "stacked/crystal_bands_impl.hpp"
 
@@ -429,7 +430,7 @@ class Stacked_solver
             auto p     = list__[i];
             auto& eval = jobs[i].eval;
             if (jobs[i].info || !std::all_of(eval.begin(), eval.end(), [](double e) { return std::isfinite(e); })) {
-                p->fail("failed to diagonalize the overlap matrix of basis functions");
+                p->fail("failed to diagonalize the overlap matrix of basis functions: " + jobs[i].message);
                 continue;
             }
             double max_norm{0};
@@ -593,6 +594,50 @@ class Stacked_solver
         b_.copy_to_device(p__.phi_col(p__.N), x.data(), x.size() * sizeof(complex_t));
     }
 
+    /// State of a problem after a failure of the Hamiltonian matrix: where are the numbers which are not finite?
+    std::string
+    describe(Problem const& p__, size_t stack__)
+    {
+        std::stringstream s;
+        s << "step " << p__.step << ", subspace " << p__.N << ", locked " << p__.L << ", plane-waves " << p__.m
+          << ", problems in the stack " << stack__;
+        auto count = [&](char const* name, complex_t const* ptr, int ld, int rows, int first, int last, bool upper) {
+            if (rows == 0 || last <= first) {
+                return;
+            }
+            std::vector<complex_t> x(static_cast<size_t>(ld) * (last - first - 1) + rows);
+            b_.copy_to_host(x.data(), ptr + static_cast<size_t>(ld) * first, x.size() * sizeof(complex_t));
+            size_t n{0};
+            std::set<int> r, c;
+            for (int j = first; j < last; j++) {
+                for (int i = 0; i < (upper ? j + 1 : rows); i++) {
+                    auto z = x[i + static_cast<size_t>(ld) * (j - first)];
+                    if (!std::isfinite(z.real()) || !std::isfinite(z.imag())) {
+                        n++;
+                        r.insert(i);
+                        c.insert(j);
+                    }
+                }
+            }
+            if (n) {
+                s << "; " << name << ": " << n << " bad numbers in " << r.size() << " rows from " << *r.begin() << " to "
+                  << *r.rbegin() << " and " << c.size() << " columns from " << *c.begin() << " to " << *c.rbegin();
+            } else {
+                s << "; " << name << " is finite";
+            }
+        };
+        try {
+            auto H = p__.hmlt + p__.L + static_cast<size_t>(p__.cap) * p__.L;
+            count("H", H, p__.cap, p__.N - p__.L, 0, p__.N - p__.L, true);
+            count("phi", p__.phi, p__.m, p__.m, 0, p__.N, false);
+            count("H_loc|phi>", p__.hloc, p__.m, p__.m, 0, p__.N, false);
+            count("<beta|phi>", p__.bphi, p__.np, p__.np, 0, p__.N, false);
+        } catch (std::exception const& e) {
+            s << "; " << e.what();
+        }
+        return s.str();
+    }
+
     /// Add new functions, stored behind the subspace, to the subspace and diagonalize the Hamiltonian in it.
     void
     expand(Problems list__)
@@ -684,11 +729,17 @@ class Stacked_solver
         }
         b_.copy(copy);
         b_.heevd(heevd);
+        /* the description takes time, one is enough */
+        bool described{false};
         for (size_t i = 0; i < heevd.size(); i++) {
             auto p  = list__[i];
             auto& e = heevd[i].eval;
             if (heevd[i].info || !std::all_of(e.begin(), e.end(), [](double x) { return std::isfinite(x); })) {
                 p->fail("failed to diagonalize the Hamiltonian matrix");
+                if (!described) {
+                    described = true;
+                    p->g->req->error += ": " + heevd[i].message + "; " + this->describe(*p, list__.size());
+                }
                 continue;
             }
             std::copy(e.begin(), e.begin() + p->nb - p->L, p->eval.begin() + p->L);
@@ -1197,6 +1248,7 @@ class Stacked_solver
                 for (auto p : all) {
                     if (p->failed() || p->done) {
                         if (--p->g->num_active == 0) {
+                            b_.discard(p->g->memory, p->g->num_elements * sizeof(complex_t));
                             p->g->arena->deallocate(p->g->memory, p->g->num_elements);
                         }
                     } else {

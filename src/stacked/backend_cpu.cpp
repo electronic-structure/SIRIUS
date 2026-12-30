@@ -1001,6 +1001,7 @@ class Backend_cpu : public Backend
         run_tasks(cost, [&](int i) {
             auto& j = jobs__[i];
             j.info  = 0;
+            j.message.clear();
             j.eval.assign(std::max(j.n, 0), 0.0);
             if (j.n <= 0) {
                 return;
@@ -1014,7 +1015,8 @@ class Backend_cpu : public Backend
                 }
             }
             if (!std::isfinite(sum)) {
-                j.info = j.n + 1;
+                j.info    = -1;
+                j.message = "the matrix contains infinite numbers or NaNs, n = " + std::to_string(j.n);
                 return;
             }
             ftn_int n   = j.n;
@@ -1039,6 +1041,9 @@ class Backend_cpu : public Backend
             ("V", "U", &n, j.a, &lda, j.eval.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
              &info, (ftn_len)1, (ftn_len)1);
             j.info = info;
+            if (info) {
+                j.message = "zheevd, n = " + std::to_string(j.n) + ": info " + std::to_string(info);
+            }
         });
         count(jobs__.size(), jobs__.size());
     }
