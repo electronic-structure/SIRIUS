@@ -168,9 +168,12 @@ run "test, default" 200 env SIRIUS_STACKED_CHECK=1 "$test_bin"
 kernels_ok=$?
 run "test, libraries" 200 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas \
     SIRIUS_STACKED_EIG=batched "$test_bin"
+# a benchmark which is stopped has printed its first numbers, this is not a problem
+stop_is_good=1
 run "benchmark, default" 120 "$test_bin" --no_tests --bench
 run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas SIRIUS_STACKED_EIG=batched \
     "$test_bin" --no_tests --bench
+stop_is_good=0
 
 # ---------------------------------------------------------------------------------------------------------- stream
 if [ $run_stream = 1 ] && [ $kernels_ok != 0 ]; then
