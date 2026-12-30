@@ -117,6 +117,7 @@ if(SIRIUS_USE_ROCM)
 endif()
 
 if(SIRIUS_USE_CUDA)
+  target_sources(sirius_cxx PRIVATE core/gpu_kernels/local_operator_cufft.cu)
   set_target_properties(sirius_cxx PROPERTIES CUDA_ARCHITECTURES ${CMAKE_CUDA_ARCHITECTURES})
   target_link_libraries(sirius_cxx PUBLIC CUDA::cudart CUDA::cublas
                                           CUDA::cufft CUDA::cusolver)
