@@ -4,7 +4,8 @@ The recipes in `sirius_repo` take precedence over those of the builtin repositor
 ([spack-packages](https://github.com/spack/spack-packages)). They are used by
 
 - the uenv builds of the CSCS CI, through the symlinks `ci/sirius-uenv-recipe-*/repo/packages`,
-- the gcc job of `.github/workflows/build.yml`, through `spack repo add`.
+- the gcc job of `.github/workflows/build.yml` and its image `ci/github-ci/Dockerfile`: only the recipe `sirius`, through
+  `spack repo add`. All other packages come from spack-packages and are installed in the image.
 
 Each of them pins its own spack-packages commit, in `ci/sirius-uenv-recipe-*/config.yaml` and
 `ci/github-ci/Dockerfile`. A local recipe can be removed when *all* pinned commits have what it provides.

@@ -39,8 +39,14 @@ RUN spack external find --all --scope system --not-buildable bash perl sed gcc l
     tar xz bzip2 cpio gmake make autoconf automake \
     binutils findutils diffutils coreutils git openssh openssl ncurses
 
+# Local recipe of SIRIUS, without the other local recipes. build.yml does the same, so that it finds all dependencies in
+# the image.
+COPY spack_repo/sirius_repo/repo.yaml /sirius-recipes/spack_repo/sirius_repo/
+COPY spack_repo/sirius_repo/packages/sirius /sirius-recipes/spack_repo/sirius_repo/packages/sirius
+
 # create an environment and install only dependencies
 RUN spack env create -d /sirius-env
+RUN spack -e /sirius-env repo add /sirius-recipes/spack_repo/sirius_repo
 RUN spack -e /sirius-env add sirius@develop build_type=Release +python +scalapack +vdwxc +fortran +tests +elpa +dftd3 +dftd4 %gcc
 RUN spack -e /sirius-env config add packages:all:providers:blas:[openblas]
 #RUN spack -e /sirius-env config add "packages:all:require:%gcc"
@@ -53,6 +59,8 @@ RUN spack -e /sirius-env config add packages:umpire:require:[~device_alloc]
 RUN spack -e /sirius-env config add packages:libxc:require:[libxc@7.0.0]
 RUN spack -e /sirius-env concretize -f
 RUN spack -e /sirius-env install --only=dependencies
+# build.yml adds the recipe of its own checkout
+RUN spack -e /sirius-env repo remove sirius_repo
 
 
 RUN spack env create -d /sirius-env-clang
