@@ -563,7 +563,9 @@ Stress::calc_stress_us()
         return stress_us_;
     }
 
-    potential_.fft_transform(-1);
+    if (!potential_.pw_only()) {
+        potential_.fft_transform(-1);
+    }
     if (ctx_.cb().external_xc_) {
         potential_.xc_potential().rg().fft_transform(-1);
     }

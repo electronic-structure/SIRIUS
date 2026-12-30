@@ -31,6 +31,7 @@ set(_SOURCES
   "hamiltonian/diagonalize.cpp"
   "hamiltonian/local_operator.cpp"
   "hamiltonian/non_local_operator.cpp"
+  "density/compact_mixer.cpp"
   "density/density.cpp"
   "density/kinetic_density.cpp"
   "density/augmentation_operator.cpp"

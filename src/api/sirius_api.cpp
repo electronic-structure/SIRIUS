@@ -1584,6 +1584,10 @@ sirius_get_periodic_function(void* const* gs_handler__, char const* label__, dou
                     copy(func_map[label]->mt(), mt_ptr);
                 }
                 if (f_rg__) {
+                    if (label == "vha" && !gs.ctx().full_potential()) {
+                        /* only plane-wave coefficients are updated in each SCF step */
+                        func_map[label]->rg().fft_transform(1);
+                    }
                     smooth_periodic_function_ptr_t<double> rg_ptr(f_rg__, size_x, size_y, size_z, offset_z);
                     copy(func_map[label]->rg(), rg_ptr);
                 }

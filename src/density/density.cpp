@@ -605,6 +605,111 @@ Density::initial_density_full_pot()
 }
 
 void
+Density::paw_coefficients(int ia__, double* c__) const
+{
+    auto& type      = ctx_.unit_cell().atom(ia__).type();
+    int const lmax  = type.indexr().lmax();
+    int const lmmax = sf::lmmax(2 * lmax);
+    int const nrf   = type.num_beta_radial_functions();
+    int const np    = nrf * (nrf + 1) / 2;
+    auto& GC        = gaunt_coefficients_rrr(lmax);
+
+    auto dm = this->density_matrix_aux(atom_index_t::global(ia__));
+
+    std::fill(c__, c__ + static_cast<size_t>(np) * lmmax * (ctx_.num_mag_dims() + 1), 0);
+    for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
+        double* c = c__ + static_cast<size_t>(np) * lmmax * j;
+        /* iterate over local basis functions (or over lm1 and lm2) */
+        for (int xi2 = 0; xi2 < type.indexb().size(); xi2++) {
+            int lm2  = type.indexb(xi2).lm;
+            int irb2 = type.indexb(xi2).idxrf;
+            for (int xi1 = 0; xi1 <= xi2; xi1++) {
+                int lm1  = type.indexb(xi1).lm;
+                int irb1 = type.indexb(xi1).idxrf;
+
+                double d = dm(packed_index(xi1, xi2), j) * ((xi1 == xi2) ? 1.0 : 2.0);
+                int p    = packed_index(irb1, irb2);
+                for (int inz = 0; inz < GC.num_gaunt(lm1, lm2); inz++) {
+                    auto& lm3coef = GC.gaunt(lm1, lm2, inz);
+                    c[p + np * lm3coef.lm3] += d * lm3coef.coef;
+                }
+            }
+        }
+    }
+}
+
+/// Products of PAW radial functions, divided by r^2, for a block of radial points.
+/** Functions are stored multiplied by r. Leading index is the radial point; the pseudo density has an augmentation charge
+ *  which depends on l. */
+static void
+paw_radial_products(Atom_type const& type__, int ir0__, int nr__, int ld__, double* ae__, double* ps__)
+{
+    auto& grid      = type__.radial_grid();
+    auto& ae_wfs    = type__.ae_paw_wfs_array();
+    auto& ps_wfs    = type__.ps_paw_wfs_array();
+    int const nrf   = type__.num_beta_radial_functions();
+    int const np    = nrf * (nrf + 1) / 2;
+    int const lmax3 = 2 * type__.indexr().lmax();
+    std::vector<double> inv_r2(nr__);
+    for (int i = 0; i < nr__; i++) {
+        inv_r2[i] = 1 / (grid[ir0__ + i] * grid[ir0__ + i]);
+    }
+    for (int irb2 = 0; irb2 < nrf; irb2++) {
+        for (int irb1 = 0; irb1 <= irb2; irb1++) {
+            int p     = packed_index(irb1, irb2);
+            double* f = ae__ + ld__ * p;
+            for (int i = 0; i < nr__; i++) {
+                f[i] = inv_r2[i] * ae_wfs(ir0__ + i, irb1) * ae_wfs(ir0__ + i, irb2);
+            }
+            for (int l = 0; l <= lmax3; l++) {
+                auto& q   = type__.q_radial_function(irb1, irb2, l);
+                double* f = ps__ + ld__ * (p + np * l);
+                for (int i = 0; i < nr__; i++) {
+                    f[i] = inv_r2[i] * (ps_wfs(ir0__ + i, irb1) * ps_wfs(ir0__ + i, irb2) + q(ir0__ + i));
+                }
+            }
+        }
+    }
+}
+
+std::vector<double> const&
+Density::paw_metric(Atom_type const& type__)
+{
+    auto& m = paw_metric_[type__.id()];
+    if (m.empty()) {
+        int const nr    = type__.num_mt_points();
+        int const nrf   = type__.num_beta_radial_functions();
+        int const np    = nrf * (nrf + 1) / 2;
+        int const lmax3 = 2 * type__.indexr().lmax();
+        std::vector<double> ae(nr * np);
+        std::vector<double> ps(nr * np * (lmax3 + 1));
+        paw_radial_products(type__, 0, nr, nr, ae.data(), ps.data());
+        /* weights of the integral of a spline with r^2 */
+        Spline<double> one(type__.radial_grid(), [](double) { return 1.0; });
+        auto const w = inner_weights(one, 2, nr);
+        m.resize(np * np * (lmax3 + 1));
+        for (int l = 0; l <= lmax3; l++) {
+            for (int p2 = 0; p2 < np; p2++) {
+                for (int p1 = 0; p1 <= p2; p1++) {
+                    double const* a1 = &ae[nr * p1];
+                    double const* a2 = &ae[nr * p2];
+                    double const* b1 = &ps[nr * (p1 + np * l)];
+                    double const* b2 = &ps[nr * (p2 + np * l)];
+                    double s{0};
+                    #pragma omp simd reduction(+ : s)
+                    for (int ir = 0; ir < nr; ir++) {
+                        s += w[ir] * (a1[ir] * a2[ir] + b1[ir] * b2[ir]);
+                    }
+                    m[p1 + np * (p2 + np * l)] = s;
+                    m[p2 + np * (p1 + np * l)] = s;
+                }
+            }
+        }
+    }
+    return m;
+}
+
+void
 Density::generate_paw_density(paw_atom_index_t::local ialoc__)
 {
     auto ia_paw = ctx_.unit_cell().spl_num_paw_atoms(ialoc__);
@@ -612,62 +717,37 @@ Density::generate_paw_density(paw_atom_index_t::local ialoc__)
 
     auto& atom_type = ctx_.unit_cell().atom(ia).type();
 
-    auto lmax = atom_type.indexr().lmax();
+    int const lmax3 = 2 * atom_type.indexr().lmax();
+    int const lmmax = sf::lmmax(lmax3);
+    int const nr    = atom_type.num_mt_points();
+    int const nrf   = atom_type.num_beta_radial_functions();
+    int const np    = nrf * (nrf + 1) / 2;
+    int const nc    = ctx_.num_mag_dims() + 1;
 
-    auto l_by_lm = sf::l_by_lm(2 * lmax);
+    /* density = sum of products of two radial functions with coefficients which do not depend on the radius */
+    std::vector<double> c(static_cast<size_t>(np) * lmmax * nc);
+    this->paw_coefficients(ia, c.data());
 
-    /* get gaunt coefficients */
-    auto& GC = gaunt_coefficients_rrr(lmax);
+    /* products of radial functions for a few radial points at a time stay in the cache */
+    int const nb = 32;
+    std::vector<double> ae(nb * np);
+    std::vector<double> ps(nb * np * (lmax3 + 1));
 
-    paw_density_->zero(ia);
-
-    /* get radial grid to divide density over r^2 */
-    auto& grid = atom_type.radial_grid();
-
-    auto& paw_ae_wfs = atom_type.ae_paw_wfs_array();
-    auto& paw_ps_wfs = atom_type.ps_paw_wfs_array();
-
-    auto dm = this->density_matrix_aux(atom_index_t::global(ia));
-
-    for (int imagn = 0; imagn < ctx_.num_mag_dims() + 1; imagn++) {
-        auto& ae_dens = paw_density_->ae_density(imagn, ia);
-        auto& ps_dens = paw_density_->ps_density(imagn, ia);
-
-        /* iterate over local basis functions (or over lm1 and lm2) */
-        for (int xi2 = 0; xi2 < atom_type.indexb().size(); xi2++) {
-            int lm2  = atom_type.indexb(xi2).lm;
-            int irb2 = atom_type.indexb(xi2).idxrf;
-
-            for (int xi1 = 0; xi1 <= xi2; xi1++) {
-                int lm1  = atom_type.indexb(xi1).lm;
-                int irb1 = atom_type.indexb(xi1).idxrf;
-
-                /* get num of non-zero GC */
-                int num_non_zero_gc = GC.num_gaunt(lm1, lm2);
-
-                double diag_coef = (xi1 == xi2) ? 1.0 : 2.0;
-
-                auto idx = packed_index(xi1, xi2);
-
-                /* add nonzero coefficients */
-                for (int inz = 0; inz < num_non_zero_gc; inz++) {
-                    auto& lm3coef = GC.gaunt(lm1, lm2, inz);
-
-                    /* iterate over radial points */
-                    for (int ir = 0; ir < grid.num_points(); ir++) {
-
-                        /* we need to divide density over r^2 since wave functions are stored multiplied by r */
-                        double inv_r2 = diag_coef / (grid[ir] * grid[ir]);
-
-                        /* calculate unified density/magnetization
-                         * dm_ij * GauntCoef * ( phi_i phi_j  +  Q_ij) */
-                        ae_dens(lm3coef.lm3, ir) +=
-                                dm(idx, imagn) * inv_r2 * lm3coef.coef * paw_ae_wfs(ir, irb1) * paw_ae_wfs(ir, irb2);
-                        ps_dens(lm3coef.lm3, ir) += dm(idx, imagn) * inv_r2 * lm3coef.coef *
-                                                    (paw_ps_wfs(ir, irb1) * paw_ps_wfs(ir, irb2) +
-                                                     atom_type.q_radial_function(irb1, irb2, l_by_lm[lm3coef.lm3])(ir));
-                    }
-                }
+    for (int ir0 = 0; ir0 < nr; ir0 += nb) {
+        int n = std::min(nb, nr - ir0);
+        paw_radial_products(atom_type, ir0, n, nb, ae.data(), ps.data());
+        for (int j = 0; j < nc; j++) {
+            auto& ae_dens   = paw_density_->ae_density(j, ia);
+            auto& ps_dens   = paw_density_->ps_density(j, ia);
+            double const* a = &c[static_cast<size_t>(np) * lmmax * j];
+            la::wrap(la::lib_t::blas)
+                    .gemm('T', 'T', lmmax, n, np, &la::constant<double>::one(), a, np, ae.data(), nb,
+                          &la::constant<double>::zero(), ae_dens.at(memory_t::host, 0, ir0), ae_dens.ld());
+            for (int l = 0; l <= lmax3; l++) {
+                la::wrap(la::lib_t::blas)
+                        .gemm('T', 'T', 2 * l + 1, n, np, &la::constant<double>::one(), a + np * l * l, np,
+                              &ps[nb * np * l], nb, &la::constant<double>::zero(),
+                              ps_dens.at(memory_t::host, l * l, ir0), ps_dens.ld());
             }
         }
     }
@@ -1217,13 +1297,13 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
 
     generate_valence<T>(ks__, lapw_basis__);
 
-    complete<T>(ks__, lapw_basis__, symmetrize__, add_core__, transform_to_rg__);
+    complete<T>(ks__, lapw_basis__, symmetrize__, add_core__, transform_to_rg__, true);
 }
 
 template <typename T>
 void
 Density::complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
-                  bool transform_to_rg__)
+                  bool transform_to_rg__, bool paw__)
 {
     if (kinetic_density_) {
         auto tau = generate_smooth_kinetic_density<T>(ks__);
@@ -1358,7 +1438,9 @@ Density::complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
         }
     }
 
-    generate_paw_density();
+    if (paw__) {
+        generate_paw_density();
+    }
 
     if (transform_to_rg__) {
         this->fft_transform(1);
@@ -1572,7 +1654,7 @@ Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw
 }
 
 void
-Density::generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__)
+Density::generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__, bool only_pw__)
 {
     PROFILE("sirius::Density::generate_from_smooth_valence");
 
@@ -1580,11 +1662,11 @@ Density::generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__
         RTE_THROW("smooth valence density is defined only for pseudopotentials");
     }
     complete_valence();
-    complete<double>(ks__, nullptr, symmetrize__, true, true);
+    complete<double>(ks__, nullptr, symmetrize__, true, !only_pw__, !only_pw__);
 }
 
 void
-Density::zero_valence()
+Density::zero_valence(bool only_pw__)
 {
     density_matrix_->zero();
 
@@ -1593,7 +1675,13 @@ Density::zero_valence()
     }
 
     /* zero density and magnetization */
-    zero();
+    if (only_pw__ && !ctx_.full_potential() && !kinetic_density_) {
+        for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
+            component(j).rg().f_pw_local().zero();
+        }
+    } else {
+        zero();
+    }
     for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
         rho_mag_coarse_[i]->zero();
     }
@@ -2087,9 +2175,16 @@ Density::density_matrix_aux(Atom_type const& atom_type__) const
     return dm;
 }
 
-void
-Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
+bool
+Density::mixer_init(config_t::mixer_t const& mixer_cfg__, bool compact__)
 {
+    this->compact_mixer_.reset();
+    this->mixer_.reset();
+    if (compact__ && !ctx_.full_potential() && !kinetic_density_ && ctx_.comm().size() == 1) {
+        this->compact_mixer_ = std::make_unique<Compact_mixer>(*this, mixer_cfg__);
+        return true;
+    }
+
     auto func_prop    = mixer::periodic_function_property();
     auto func_prop1   = mixer::periodic_function_property_rho_pw(true);
     auto func_prop2   = mixer::periodic_function_property_mag_pw(true);
@@ -2158,6 +2253,7 @@ Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
     if (occupation_matrix_) {
         this->mixer_->initialize_function<6>(hubbard_prop, *occupation_matrix_, ctx_);
     }
+    return false;
 }
 
 void
@@ -2238,6 +2334,10 @@ double
 Density::mix()
 {
     PROFILE("sirius::Density::mix");
+
+    if (compact_mixer_) {
+        return compact_mixer_->mix(*this, ctx_.cfg().mixer().rms_min());
+    }
 
     mixer_input();
     double rms = mixer_->mix(ctx_.cfg().mixer().rms_min());

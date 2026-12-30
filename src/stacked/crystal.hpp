@@ -101,6 +101,8 @@ class Crystal
     std::unique_ptr<K_point_set> kset_;
     std::unique_ptr<DFT_ground_state> dft_;
     std::unique_ptr<Density> rho1_;
+    /// True if the output density of an SCF step is not generated on the real-space grid.
+    bool pw_only_{false};
     std::unique_ptr<Crystal_bands> bands_;
     std::unique_ptr<Saved_state> saved_;
 

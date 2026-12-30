@@ -310,7 +310,7 @@ Potential::is_gradient_correction() const
 }
 
 void
-Potential::generate(Density const& density__, bool use_symmetry__, bool transform_to_rg__)
+Potential::generate(Density const& density__, bool use_symmetry__, bool transform_to_rg__, bool only_pw__)
 {
     PROFILE("sirius::Potential::generate");
     power::Profile p1("generate_pot");
@@ -322,11 +322,32 @@ Potential::generate(Density const& density__, bool use_symmetry__, bool transfor
         }
     }
 
-    /* zero effective potential and magnetic field */
-    zero();
-
     auto veff_callback = ctx_.veff_callback();
-    if (veff_callback) {
+    bool const xc_only = !ctx_.full_potential() && !veff_callback && !xc_func_.empty() && xc_in_blocks() &&
+                         (only_pw__ || (use_symmetry__ && transform_to_rg__));
+
+    pw_only_ = xc_only && only_pw__;
+
+    if (xc_only) {
+        /* Only the XC potential is generated in real space, the rest is added to its plane-wave coefficients. Real-space
+         * values of the sum are computed after the symmetrization or they are not needed. */
+        poisson(density__.rho(), false);
+        xc<true>(density__);
+
+        auto& veff = effective_potential().rg();
+        auto& fft  = ctx_.spfft<double>();
+        fft::spfft_input(fft, xc_potential().rg().data_rg());
+        fft.forward(SPFFT_PU_HOST, reinterpret_cast<double*>(&veff.f_pw_local(0)), SPFFT_FULL_SCALING);
+        #pragma omp parallel for simd schedule(static)
+        for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
+            veff.f_pw_local(ig) += hartree_potential().rg().f_pw_local(ig) + local_potential().f_pw_local(ig);
+        }
+        for (int j = 0; j < ctx_.num_mag_dims(); j++) {
+            effective_magnetic_field(j).rg().fft_transform(-1);
+        }
+    } else if (veff_callback) {
+        /* zero effective potential and magnetic field */
+        zero();
         veff_callback();
         // if (!ctx_.full_potential()) {
         //     /* add local ionic potential to the effective potential */
@@ -335,6 +356,9 @@ Potential::generate(Density const& density__, bool use_symmetry__, bool transfor
         /* transform to real space */
         // fft_transform(1);
     } else {
+        /* zero effective potential and magnetic field */
+        zero();
+
         /* solve Poisson equation */
         poisson(density__.rho());
 
@@ -384,7 +408,7 @@ Potential::generate(Density const& density__, bool use_symmetry__, bool transfor
             symmetrize_field4d(*kinetic_potential_);
             kinetic_potential_->fft_transform(1);
         }
-        if (transform_to_rg__) {
+        if (transform_to_rg__ && !pw_only_) {
             /* transform potential to real space after symmetrization */
             this->fft_transform(1);
         }

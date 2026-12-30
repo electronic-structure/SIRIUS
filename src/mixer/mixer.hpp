@@ -330,6 +330,22 @@ class Mixer
         std::get<FUNC_INDEX>(functions_).copy(*std::get<FUNC_INDEX>(output_history_[idx]), output);
     }
 
+    /// Direct access to the input of the next mixing step.
+    template <std::size_t FUNC_INDEX>
+    auto&
+    input()
+    {
+        return *std::get<FUNC_INDEX>(input_);
+    }
+
+    /// Direct access to the last generated output.
+    template <std::size_t FUNC_INDEX>
+    auto const&
+    output() const
+    {
+        return *std::get<FUNC_INDEX>(output_history_[idx_hist(step_)]);
+    }
+
     /// Mix input and stored history.
     /** Returns the root mean square error computed by inner products of residuals.
      *  \param [in]  rms_min  Minimum root mean square error. Mixing is only performed, if current RMS is above this

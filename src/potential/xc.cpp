@@ -627,6 +627,285 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
     } // for loop over XC functionals
 }
 
+/// True if the energy and the potential can be computed block by block.
+/** Van der Waals functionals and the version with the Laplacian need intermediate results on the whole grid, and the
+ *  debug output prints them. */
+bool
+Potential::xc_in_blocks() const
+{
+    return ctx_.comm().size() == 1 && !is_vdw_correction(xc_func_) && !ctx_.cfg().settings().xc_use_lapl() &&
+           !kinetic_potential_ && !external_xc_registered_ && ctx_.cfg().parameters().veff_pw_cutoff() <= 0 &&
+           !env::print_hash() && !env::print_checksum();
+}
+
+/** The same as xc_rg_nonmagnetic() and xc_rg_magnetic() with less memory traffic: functionals are evaluated for a few
+ *  hundred points at a time, their sum goes directly to the output fields and there are no temporary fields for LDA.
+ *  Real-space output fields are overwritten and need not be set to zero. */
+template <bool add_pseudo_core__>
+void
+Potential::xc_rg_blocks(Density const& density__)
+{
+    PROFILE("sirius::Potential::xc_rg_blocks");
+
+    /* all arrays of a block fit into the L1 or L2 cache */
+    int const nb = 512;
+
+    bool const gga   = is_gradient_correction();
+    int const ns     = ctx_.num_spins();
+    int const nm     = ctx_.num_mag_dims();
+    int const ng     = ctx_.gvec().count();
+    int const np     = ctx_.spfft<double>().local_slice_size();
+    int const nsigma = (ns == 1) ? 1 : 3;
+
+    double const* rho = density__.rho().rg().data_rg();
+    double const* rho_core{nullptr};
+    if (add_pseudo_core__) {
+        rho_core = density__.rho_pseudo_core().data_rg();
+    }
+    double const srho = 1 + add_delta_rho_xc_;
+    double const smag = 1 + add_delta_mag_xc_;
+    std::array<double const*, 3> mag{};
+    std::array<double*, 3> beff{};
+    for (int j = 0; j < nm; j++) {
+        mag[j]  = density__.mag(j).rg().data_rg();
+        beff[j] = effective_magnetic_field(j).rg().data_rg();
+    }
+    double* vxc = xc_potential_->rg().data_rg();
+    double* exc = xc_energy_density_->rg().data_rg();
+
+    auto blocks = [&](auto&& f__) {
+        #pragma omp parallel for schedule(static)
+        for (int i0 = 0; i0 < np; i0 += nb) {
+            f__(i0, std::min(nb, np - i0));
+        }
+    };
+
+    /* get density or its up- and dn- components for a block of points; returns the smallest value */
+    auto get_rho = [&](int i0__, int n__, double* up__, double* dn__) {
+        double rhomin{0};
+        for (int i = 0; i < n__; i++) {
+            double d = rho[i0__ + i];
+            if (add_pseudo_core__) {
+                d += rho_core[i0__ + i];
+            }
+            d *= srho;
+            rhomin  = std::min(rhomin, d);
+            up__[i] = d;
+        }
+        if (ns == 1) {
+            for (int i = 0; i < n__; i++) {
+                up__[i] = std::max(up__[i], 0.0);
+            }
+        } else {
+            for (int i = 0; i < n__; i++) {
+                r3::vector<double> m;
+                for (int j = 0; j < nm; j++) {
+                    m[j] = mag[j][i0__ + i] * smag;
+                }
+                auto rud = get_rho_up_dn(nm, up__[i], m);
+                up__[i]  = rud[0];
+                dn__[i]  = rud[1];
+            }
+        }
+        return rhomin;
+    };
+
+    /* store potential and magnetic field; v__ is the potential for up- and dn- spins */
+    auto put_potential = [&](int i0__, int n__, double const* up__, double const* dn__, double const* vup__,
+                             double const* vdn__) {
+        if (ns == 1) {
+            std::copy(vup__, vup__ + n__, vxc + i0__);
+            return;
+        }
+        for (int i = 0; i < n__; i++) {
+            vxc[i0__ + i] = 0.5 * (vup__[i] + vdn__[i]);
+            double bxc    = 0.5 * (vup__[i] - vdn__[i]);
+            /* get the sign between mag and B */
+            auto s = sign((up__[i] - dn__[i]) * bxc);
+            r3::vector<double> m;
+            for (int j = 0; j < nm; j++) {
+                m[j] = mag[j][i0__ + i];
+            }
+            auto m_len = m.length();
+            for (int j = 0; j < nm; j++) {
+                beff[j][i0__ + i] = (m_len > 1e-8) ? std::abs(bxc) * s * m[j] / m_len : 0.0;
+            }
+        }
+    };
+
+    auto& spfft = ctx_.spfft<double>();
+    /* density, its gradient and potential of each spin on the whole grid: only for GGA */
+    mdarray<double, 2> rho_s;
+    mdarray<double, 2> v_s;
+    mdarray<double, 3> grad;
+    mdarray<std::complex<double>, 1> fpw;
+    mdarray<std::complex<double>, 1> gpw;
+
+    double rhomin{0};
+    std::vector<double> rhomin_block((np + nb - 1) / nb, 0);
+
+    if (gga) {
+        rho_s = mdarray<double, 2>({np, ns});
+        v_s   = mdarray<double, 2>({np, ns});
+        grad  = mdarray<double, 3>({np, 3, ns});
+        fpw   = mdarray<std::complex<double>, 1>({ng});
+        gpw   = mdarray<std::complex<double>, 1>({ng});
+        blocks([&](int i0, int n) { rhomin_block[i0 / nb] = get_rho(i0, n, &rho_s(i0, 0), &rho_s(i0, ns - 1)); });
+        for (int is = 0; is < ns; is++) {
+            fft::spfft_input(spfft, &rho_s(0, is));
+            spfft.forward(SPFFT_PU_HOST, reinterpret_cast<double*>(&fpw[0]), SPFFT_FULL_SCALING);
+            for (int x : {0, 1, 2}) {
+                #pragma omp parallel for schedule(static)
+                for (int ig = 0; ig < ng; ig++) {
+                    double g = ctx_.gvec().gvec_cart(gvec_index_t::local(ig))[x];
+                    gpw[ig]  = std::complex<double>(-g * fpw[ig].imag(), g * fpw[ig].real());
+                }
+                spfft.backward(reinterpret_cast<double const*>(&gpw[0]), SPFFT_PU_HOST);
+                fft::spfft_output(spfft, &grad(0, x, is));
+            }
+        }
+    }
+
+    blocks([&](int i0, int n) {
+        using block_t = std::array<double, nb>;
+        std::array<block_t, 2> rho_b;
+        std::array<block_t, 2> v;
+        std::array<block_t, 2> vsum;
+        std::array<block_t, 3> sigma;
+        std::array<block_t, 3> vs;
+        std::array<block_t, 3> vssum;
+        block_t e;
+        block_t esum;
+
+        double const* up = rho_b[0].data();
+        double const* dn = rho_b[1].data();
+        if (gga) {
+            up = &rho_s(i0, 0);
+            dn = &rho_s(i0, ns - 1);
+            for (int k = 0; k < nsigma; k++) {
+                /* up-up, up-dn and dn-dn products */
+                int is1 = (k == 2) ? 1 : 0;
+                int is2 = (k == 0) ? 0 : 1;
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    sigma[k][i] = grad(i0 + i, 0, is1) * grad(i0 + i, 0, is2) +
+                                  grad(i0 + i, 1, is1) * grad(i0 + i, 1, is2) +
+                                  grad(i0 + i, 2, is1) * grad(i0 + i, 2, is2);
+                }
+                std::fill(vssum[k].begin(), vssum[k].begin() + n, 0);
+                /* sum of functionals without weights for the XC stress */
+                std::fill(&vsigma_[k]->value(i0), &vsigma_[k]->value(i0) + n, 0);
+            }
+        } else {
+            rhomin_block[i0 / nb] = get_rho(i0, n, rho_b[0].data(), rho_b[1].data());
+        }
+        std::fill(esum.begin(), esum.begin() + n, 0);
+        for (int is = 0; is < ns; is++) {
+            std::fill(vsum[is].begin(), vsum[is].begin() + n, 0);
+        }
+
+        for (auto& ixc : xc_func_) {
+            double const w = ixc.weight();
+            if (ixc.is_lda()) {
+                if (ns == 1) {
+                    ixc.get_lda(n, up, v[0].data(), e.data());
+                } else {
+                    ixc.get_lda(n, up, dn, v[0].data(), v[1].data(), e.data());
+                }
+            } else if (ixc.is_gga()) {
+                if (ns == 1) {
+                    ixc.get_gga(n, up, sigma[0].data(), v[0].data(), vs[0].data(), e.data());
+                } else {
+                    ixc.get_gga(n, up, dn, sigma[0].data(), sigma[1].data(), sigma[2].data(), v[0].data(), v[1].data(),
+                                vs[0].data(), vs[1].data(), vs[2].data(), e.data());
+                }
+                for (int k = 0; k < nsigma; k++) {
+                    double* s = &vsigma_[k]->value(i0);
+                    #pragma omp simd
+                    for (int i = 0; i < n; i++) {
+                        s[i] += vs[k][i];
+                        vssum[k][i] += w * vs[k][i];
+                    }
+                }
+            }
+            #pragma omp simd
+            for (int i = 0; i < n; i++) {
+                esum[i] += w * e[i];
+            }
+            for (int is = 0; is < ns; is++) {
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    vsum[is][i] += w * v[is][i];
+                }
+            }
+        }
+        std::copy(esum.begin(), esum.begin() + n, exc + i0);
+        if (!gga) {
+            put_potential(i0, n, up, dn, vsum[0].data(), vsum[1].data());
+            return;
+        }
+        for (int is = 0; is < ns; is++) {
+            std::copy(vsum[is].begin(), vsum[is].begin() + n, &v_s(i0, is));
+        }
+        /* replace gradients by the vector fields, divergence of which is a part of the potential */
+        for (int x : {0, 1, 2}) {
+            double* gu = &grad(i0, x, 0);
+            if (ns == 1) {
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    gu[i] *= 2 * vssum[0][i];
+                }
+            } else {
+                double* gd = &grad(i0, x, 1);
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    double u = 2 * gu[i] * vssum[0][i] + gd[i] * vssum[1][i];
+                    double d = 2 * gd[i] * vssum[2][i] + gu[i] * vssum[1][i];
+                    gu[i]    = u;
+                    gd[i]    = d;
+                }
+            }
+        }
+    });
+
+    for (auto e : rhomin_block) {
+        rhomin = std::min(rhomin, e);
+    }
+    /* even a small negative density is a sign of something bing wrong; don't remove this check */
+    if (rhomin < 0.0) {
+        std::stringstream s;
+        s << "Interstitial charge density has negative values" << std::endl << "most negatve value : " << rhomin;
+        RTE_WARNING(s);
+    }
+
+    if (gga) {
+        for (int is = 0; is < ns; is++) {
+            fpw.zero();
+            for (int x : {0, 1, 2}) {
+                fft::spfft_input(spfft, &grad(0, x, is));
+                spfft.forward(SPFFT_PU_HOST, reinterpret_cast<double*>(&gpw[0]), SPFFT_FULL_SCALING);
+                #pragma omp parallel for schedule(static)
+                for (int ig = 0; ig < ng; ig++) {
+                    double g = ctx_.gvec().gvec_cart(gvec_index_t::local(ig))[x];
+                    fpw[ig] += std::complex<double>(-g * gpw[ig].imag(), g * gpw[ig].real());
+                }
+            }
+            spfft.backward(reinterpret_cast<double const*>(&fpw[0]), SPFFT_PU_HOST);
+            /* the gradient is not needed any more */
+            fft::spfft_output(spfft, &grad(0, 0, is));
+        }
+        blocks([&](int i0, int n) {
+            for (int is = 0; is < ns; is++) {
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    v_s(i0 + i, is) -= grad(i0 + i, 0, is);
+                }
+            }
+            put_potential(i0, n, &rho_s(i0, 0), &rho_s(i0, ns - 1), &v_s(i0, 0), &v_s(i0, ns - 1));
+        });
+    }
+}
+
 template <typename T>
 inline void
 remove_high_pw(Simulation_context const& ctx__, Smooth_periodic_function<T>& f__)
@@ -646,6 +925,12 @@ void
 Potential::xc(Density const& density__)
 {
     PROFILE("sirius::Potential::xc");
+
+    if (!ctx_.full_potential() && !xc_func_.empty() && xc_in_blocks() &&
+        bool(ctx_.cb().external_xc_) == external_xc_registered_) {
+        xc_rg_blocks<add_pseudo_core__>(density__);
+        return;
+    }
 
     /* zero all fields */
     xc_potential_->zero();

@@ -513,7 +513,7 @@ Crystal::setup()
     device_memory_ = Crystal_bands::device_memory(*ctx_, *kset_);
 
     dft_->density().initial_density();
-    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true, true);
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     bands_->prepare_starting_functions();
     prepare_hamiltonian();
@@ -548,7 +548,8 @@ void
 Crystal::begin_scf(double solver_tol__)
 {
     auto& density = dft_->density();
-    density.mixer_init(ctx_->cfg().mixer());
+    /* then SCF steps use only plane-wave coefficients of the output density and of the potential */
+    pw_only_ = density.mixer_init(ctx_->cfg().mixer(), dft_->potential().pw_only());
     if (!rho1_) {
         rho1_ = std::make_unique<Density>(*ctx_);
     }
@@ -602,7 +603,6 @@ Crystal::occupancies()
         }
     }
     ne_diff_ = kset_->find_band_occupancies<double>();
-    dft_->density().zero_valence();
     next(stage_t::density, phase_t::potential);
 }
 
@@ -616,12 +616,12 @@ Crystal::potential()
     {
         Timer t(*this, "density_host");
         bands_->finish_valence(density);
-        density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry());
+        density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry(), pw_only_);
     }
     {
         Timer t(*this, "mixer");
-        e1_ = energy_potential(density, potential);
-        copy(density, *rho1_);
+        e1_ = energy_potential(density, potential, pw_only_);
+        copy(density, *rho1_, pw_only_);
         rms_ = density.mix();
     }
 
@@ -634,11 +634,11 @@ Crystal::potential()
 
     {
         Timer t(*this, "potential");
-        potential.generate(density, ctx_->use_symmetry(), true);
+        potential.generate(density, ctx_->use_symmetry(), true, true);
     }
     Timer t(*this, "hamiltonian");
     if (ctx_->cfg().parameters().use_scf_correction()) {
-        double e2 = energy_potential(*rho1_, potential);
+        double e2 = energy_potential(*rho1_, potential, pw_only_);
         dft_->scf_correction_energy(e2 - e1_);
     }
     double etot = dft_->total_energy();
@@ -1088,7 +1088,7 @@ Crystal::move(Geometry const& g__)
         return;
     }
 
-    dft_->potential().generate(density, ctx_->use_symmetry(), true);
+    dft_->potential().generate(density, ctx_->use_symmetry(), true, true);
     bands_->prepare_geometry();
     prepare_hamiltonian();
     begin_scf(restart_tolerance());
@@ -1325,7 +1325,7 @@ Crystal::rebuild()
     restore_wave_functions();
     saved_.reset();
 
-    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true, true);
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     if (wf_from_saved_) {
         bands_->prepare_wave_functions();
