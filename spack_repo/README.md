@@ -4,7 +4,8 @@ The recipes in `sirius_repo` take precedence over those of the builtin repositor
 ([spack-packages](https://github.com/spack/spack-packages)). They are used by
 
 - the uenv builds of the CSCS CI, through the symlinks `ci/sirius-uenv-recipe-*/repo/packages`,
-- the gcc job of `.github/workflows/build.yml`, through `spack repo add`.
+- the gcc job of `.github/workflows/build.yml` and its image `ci/github-ci/Dockerfile`: only the recipe `sirius`, through
+  `spack repo add`. All other packages come from spack-packages and are installed in the image.
 
 Each of them pins its own spack-packages commit, in `ci/sirius-uenv-recipe-*/config.yaml` and
 `ci/github-ci/Dockerfile`. A local recipe can be removed when *all* pinned commits have what it provides.
@@ -18,9 +19,9 @@ Last compared with spack-packages `9bf2c8fb37` (2026-12-29).
 | Package        | Difference from upstream                                            | Why                                                                              | Remove when                                                    |
 |----------------|---------------------------------------------------------------------|----------------------------------------------------------------------------------|----------------------------------------------------------------|
 | `sirius`       | see below                                                           | The recipe has to match the source tree, e.g. new CMake options and dependencies | never, but upstream the differences with each release          |
-| `dftd4`        | none, only lacks newer versions                                     | `sirius+dftd4` needs dftd4 4.3 for the smooth cutoff and work partition (#1180)  | all pins include spack-packages#6990 (2026-10-12)              |
-| `simple_dftd3` | none, only lacks newer versions and `+mpi`                          | `sirius+dftd3` needs s-dftd3 1.6, for the same reason (#1180)                    | all pins include spack-packages#6990 (2026-10-12)              |
-| `mctc_lib`     | none, only lacks newer versions and the refactored `shared` variant | dftd4 4.3 needs mctc-lib 0.6                                                     | all pins include spack-packages#6990 (2026-10-12)              |
+| `dftd4`        | identical                                                           | `sirius+dftd4` needs dftd4 4.3 for the smooth cutoff and work partition (#1180)  | all pins include spack-packages#6990 (2026-10-12)              |
+| `simple_dftd3` | identical                                                           | `sirius+dftd3` needs s-dftd3 1.6, for the same reason (#1180)                    | all pins include spack-packages#6990 (2026-10-12)              |
+| `mctc_lib`     | identical                                                           | dftd4 4.3 needs mctc-lib 0.6, and multicharge 0.6 needs mctc-lib 0.7             | all pins include spack-packages#6990 (2026-10-12)              |
 | `multicharge`  | see below                                                           | The CMake config installed by 0.5.0 is broken (#1179)                            | the fixes are upstream, or 0.6.0 is shown to work without them |
 | `toml_f`       | identical                                                           | Shared libraries for dftd4 (#1142)                                               | all pins include spack-packages#5349 (2026-06-29)              |
 | `jonquil`      | identical                                                           | Shared libraries for dftd4 (#1142)                                               | all pins include spack-packages#5349 (2026-06-29)              |
@@ -50,7 +51,8 @@ Upstream changes that are missing here:
   of Spack, e.g. MKL in `/opt`.
 
 The broken config is fixed in multicharge 0.6.0 (grimme-lab/multicharge#70), which looks for the standard
-`LAPACK` package instead. It hasn't been tested without these changes. spack-packages#6126 (open) proposes the
+`LAPACK` package instead. The gcc job of the GitHub CI uses 0.6.0 without these changes, with OpenBLAS. They haven't been
+removed for the uenv builds yet. spack-packages#6126 (open) proposes the
 same `BLAS_LIBRARIES` and `LAPACK_LIBRARIES` settings.
 
 ### `elpa`
