@@ -813,6 +813,7 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
         }
     };
     std::vector<std::string> error;
+    reset();
     size_t persistent = backend.stats().bytes_allocated;
     backend.reset_stats();
     auto e0     = solve_all(ptr, bands, backend, error);
