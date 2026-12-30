@@ -119,12 +119,14 @@ class Symmetry_pw_table
     {
         auto const* tc = term_c_[j__].data();
         auto const* mc = member_c_[j__].data();
+        /* If the set of G-vectors is reduced and there is no inversion, G and -G belong to different stars, but the terms
+         * of both stars are the same coefficients. No coefficient can be changed until all the sums are done. */
+        std::vector<std::complex<double>> sum(stars_.size());
         int it{0};
-        int im{0};
-        for (auto const& s : stars_) {
+        for (size_t k = 0; k < stars_.size(); k++) {
             double re{0};
             double ti{0};
-            for (; it < s.end_terms; it++) {
+            for (; it < stars_[k].end_terms; it++) {
                 /* mask is -1 for a conjugate coefficient, otherwise 0 */
                 int const mask  = term_ig_[it] >> 31;
                 auto const& f   = f__[term_ig_[it] ^ mask];
@@ -133,7 +135,13 @@ class Symmetry_pw_table
                 re += tc[it].real() * fr - tc[it].imag() * fi;
                 ti += tc[it].real() * fi + tc[it].imag() * fr;
             }
-            for (; im < s.end_members; im++) {
+            sum[k] = std::complex<double>(re, ti);
+        }
+        int im{0};
+        for (size_t k = 0; k < stars_.size(); k++) {
+            double re = sum[k].real();
+            double ti = sum[k].imag();
+            for (; im < stars_[k].end_members; im++) {
                 f__[member_ig_[im]] = std::complex<double>(mc[im].real() * re - mc[im].imag() * ti,
                                                            mc[im].real() * ti + mc[im].imag() * re);
             }
