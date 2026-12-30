@@ -47,9 +47,9 @@
             "Ti"
         ], 
         "atom_files": {
-            "Sr": "Sr.json", 
-            "O": "O.json", 
-            "Ti": "Ti.json"
+            "Sr": "../../pseudos/Sr_pbe_v1.uspp.F.UPF.json", 
+            "O": "../../pseudos/O.pbe-n-kjpaw_psl.0.1.UPF.json", 
+            "Ti": "../../pseudos/ti_pbe_v1.4.uspp.F.UPF.json"
         }, 
         "atoms": {
             "Sr": [

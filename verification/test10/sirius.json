@@ -48,7 +48,7 @@
             [-3.85500000000000000000, 3.85500000000000000000, 0.0]],
             "atom_types" : [ "Au" ],
             "atom_files" : {
-                "Au" : "Au-sp_r.upf.json"
+                "Au" : "../pseudos/Au-sp_r.upf.json"
             },
             "atoms" : {
                 "Au" : [

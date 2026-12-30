@@ -30,8 +30,8 @@
             "O"
         ],
         "atom_files" : {
-            "Si" : "Si.json",
-            "O" : "O.json"
+            "Si" : "../pseudos/Si.pbe-n-rrkjus_psl.1.0.0.UPF.json",
+            "O" : "../pseudos/O.pbe-n-kjpaw_psl.0.1.UPF.json"
         },
         "atoms" : {
             "Si" : [
