@@ -248,8 +248,11 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
         size_t ngk = kset__.get<double>(ik)->num_gkvec();
         size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        /* wave-functions and projectors exist twice: in SIRIUS and packed for the device */
-        bytes += ngk * 16 * (2 * nwf + 2 * nproj + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
+        /* wave-functions exist twice: in SIRIUS and packed for the device */
+        bytes +=
+                ngk * 16 *
+                        (2 * nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
+                ngk * 100;
     }
     /* temporary arrays of the augmentation, forces and stress */
     bytes += largest * nmag;
@@ -507,7 +510,7 @@ Crystal::setup()
     }
     result_["engine"] = "stacked";
 
-    device_bytes_ = Crystal_bands::device_bytes(*ctx_, *kset_);
+    device_memory_ = Crystal_bands::device_memory(*ctx_, *kset_);
 
     dft_->density().initial_density();
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
@@ -1287,8 +1290,8 @@ Crystal::rebuild()
         single_scf();
         return;
     }
-    device_bytes_ = Crystal_bands::device_bytes(*ctx_, *kset_);
-    host_bytes_   = estimate_host_bytes(*ctx_, *kset_);
+    device_memory_ = Crystal_bands::device_memory(*ctx_, *kset_);
+    host_bytes_    = estimate_host_bytes(*ctx_, *kset_);
 
     restore_density();
     restore_wave_functions();
@@ -1374,7 +1377,7 @@ Crystal::finish()
 /* ------------------------------------------------- device stages ------------------------------------------------- */
 
 void
-Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__)
+Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__, size_t max_work__)
 {
     auto t0 = clock_t::now();
     for (auto c : crystals__) {
@@ -1468,7 +1471,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                 }
                 std::string error;
                 try {
-                    initialize_subspace(backend__, r);
+                    initialize_subspace(backend__, r, max_work__);
                 } catch (std::exception const& e) {
                     error = e.what();
                 }
@@ -1476,7 +1479,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                     guarded(*list[i], [&](Crystal&) {
                         if (!error.empty()) {
                             std::vector<Band_request> r1{band_request(*list[i])};
-                            initialize_subspace(backend__, r1);
+                            initialize_subspace(backend__, r1, max_work__);
                             r[i].error = r1[0].error;
                         }
                         if (!r[i].error.empty()) {
@@ -1507,7 +1510,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                 guarded(*c, [&](Crystal& c) { c.bands_->upload(); });
             }
             together(
-                    band_request, [&](std::vector<Band_request>& r) { diagonalize(backend__, r); },
+                    band_request, [&](std::vector<Band_request>& r) { diagonalize(backend__, r, max_work__); },
                     [](Crystal& c, Band_request const& r) {
                         c.counters_["h_applied"] += r.num_h_applied;
                         c.next(stage_t::host, phase_t::occupancies);

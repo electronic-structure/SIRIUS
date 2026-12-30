@@ -1113,6 +1113,27 @@ class Backend_cpu : public Backend
         count(jobs__.size(), jobs__.size());
     }
 
+    void
+    make_projectors(std::vector<Projector_job> const& jobs__) override
+    {
+        std::vector<double> cost;
+        for (auto& j : jobs__) {
+            cost.push_back(static_cast<double>(j.m) * j.col.size());
+        }
+        run_tasks(cost, [&](int i) {
+            auto& j = jobs__[i];
+            for (size_t c = 0; c < j.col.size(); c++) {
+                auto src   = j.src + static_cast<size_t>(j.m) * j.col[c];
+                auto phase = j.phase + static_cast<size_t>(j.m) * j.phase_col[c];
+                auto dst   = j.dst + static_cast<size_t>(j.m) * c;
+                for (int l = 0; l < j.m; l++) {
+                    dst[l] = src[l] * phase[l];
+                }
+            }
+        });
+        count(jobs__.size(), jobs__.size());
+    }
+
     Backend_stats
     stats() const override
     {

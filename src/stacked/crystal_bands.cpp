@@ -43,6 +43,16 @@ num_hubbard_projectors(Simulation_context const& ctx__)
     return ctx__.hubbard_correction() ? ctx__.unit_cell().num_hubbard_wf().first : 0;
 }
 
+int
+num_type_projectors(Simulation_context const& ctx__)
+{
+    int n{0};
+    for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
+        n += ctx__.unit_cell().atom_type(iat).mt_basis_size();
+    }
+    return n;
+}
+
 } // namespace
 
 std::string
@@ -73,32 +83,48 @@ Crystal_bands::unsupported(Simulation_context const& ctx__)
     return "";
 }
 
+Device_memory
+Crystal_bands::device_memory(Simulation_context const& ctx__, K_point_set const& kset__)
+{
+    auto& uc  = ctx__.unit_cell();
+    size_t nr = ctx__.fft_coarse_grid().num_points();
+    size_t nh = num_hubbard_projectors(ctx__);
+    size_t np = num_beta_projectors(ctx__) + nh;
+    size_t ns = ctx__.num_spins();
+    size_t nt = num_type_projectors(ctx__);
+    size_t na{0};
+    for (int ia = 0; ia < uc.num_atoms(); ia++) {
+        na += (uc.atom(ia).mt_basis_size() > 0);
+    }
+    int nsc = (ctx__.num_mag_dims() == 3) ? 2 : 1;
+
+    Device_memory r;
+    /* potential and density */
+    r.other = 2 * nr * (ctx__.num_mag_dims() + 1) * sizeof(double);
+    /* D and Q; at most dense */
+    r.other += 2 * np * (min_block_size + 32) * ns * ns * sizeof(complex_t);
+    /* rounding of sizes by the backend */
+    r.other += size_t(1) << 14;
+    /* small exchange buffers of the solver */
+    r.work = (size_t(1) << 22) + 5 * kset__.num_kpoints() * ctx__.num_bands() * ns * sizeof(complex_t);
+    for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
+        size_t ngk = kset__.get<double>(ik)->num_gkvec();
+        r.other += ngk * (sizeof(int) + sizeof(double) * (1 + 2 * ns)) + nh * nh * ns * sizeof(complex_t);
+        r.wave_functions += (ngk + np) * ctx__.num_bands() * ns * sizeof(complex_t);
+        r.projectors += ngk * (nt + na + nh) * sizeof(complex_t);
+        size_t work =
+                solver_work_bytes(ctx__, {static_cast<int>(ngk) * nsc, static_cast<int>(np) * nsc, ctx__.num_bands()});
+        r.work += work;
+        r.largest_work = std::max(r.largest_work, work);
+    }
+    return r;
+}
+
 size_t
 Crystal_bands::device_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
 {
-    size_t nr = ctx__.fft_coarse_grid().num_points();
-    size_t np = num_beta_projectors(ctx__) + num_hubbard_projectors(ctx__);
-    size_t ns = ctx__.num_spins();
-    int nsc   = (ctx__.num_mag_dims() == 3) ? 2 : 1;
-
-    /* potential and density */
-    size_t result = 2 * nr * (ctx__.num_mag_dims() + 1) * sizeof(double);
-    /* small exchange buffers and rounding of sizes by the backend */
-    result += (size_t(1) << 22) + 5 * kset__.num_kpoints() * ctx__.num_bands() * ns * sizeof(complex_t);
-    /* D and Q; at most dense */
-    result += 2 * np * (min_block_size + 32) * ns * ns * sizeof(complex_t);
-    for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
-        size_t ngk = kset__.get<double>(ik)->num_gkvec();
-        result += ngk * (sizeof(int) + sizeof(double) * (1 + 2 * ns));
-        result += (ngk + np) * ctx__.num_bands() * ns * sizeof(complex_t);
-        if (ctx__.hubbard_correction()) {
-            size_t nh = num_hubbard_projectors(ctx__);
-            result += nh * nh * ns * sizeof(complex_t);
-        }
-        result +=
-                solver_work_bytes(ctx__, {static_cast<int>(ngk) * nsc, static_cast<int>(np) * nsc, ctx__.num_bands()});
-    }
-    return result;
+    auto r = device_memory(ctx__, kset__);
+    return r.stored() + r.work;
 }
 
 Crystal_bands::Impl::Impl(Simulation_context& ctx__, K_point_set& kset__)
@@ -114,6 +140,7 @@ Crystal_bands::Impl::Impl(Simulation_context& ctx__, K_point_set& kset__)
     num_spin_steps = ctx.num_spinors();
     num_beta       = num_beta_projectors(ctx);
     num_hub        = num_hubbard_projectors(ctx);
+    num_beta_type  = num_type_projectors(ctx);
     has_q          = ctx.unit_cell().augment();
     for (int x : {0, 1, 2}) {
         box[x] = ctx.fft_coarse_grid()[x];
@@ -151,6 +178,9 @@ Crystal_bands::Impl::allocate(Backend& backend__)
         num_psi  = psi_offset(ik, num_spin_steps);
         num_becp = becp_offset(ik, num_spin_steps);
     }
+    beta_type = Device_array<complex_t>(backend__, num_gk * num_beta_type);
+    phase     = Device_array<complex_t>(backend__, num_gk * atom_beta.size());
+    hubbard   = Device_array<complex_t>(backend__, num_gk * num_hub);
     box_index = Device_array<int>(backend__, num_gk);
     ekin      = Device_array<double>(backend__, num_gk);
     h_diag    = Device_array<double>(backend__, num_gk * ctx.num_spins());
@@ -163,9 +193,9 @@ Crystal_bands::Impl::allocate(Backend& backend__)
 void
 Crystal_bands::Impl::release_device()
 {
-    for (auto& e : k) {
-        e.projectors_device.reset();
-    }
+    beta_type.reset();
+    phase.reset();
+    hubbard.reset();
     box_index.reset();
     ekin.reset();
     h_diag.reset();
@@ -188,6 +218,15 @@ Crystal_bands::Impl::upload()
     if (new_geometry) {
         box_index.upload(box_index_host.data());
         ekin.upload(ekin_host.data());
+        for (auto& kd : k) {
+            if (num_beta_type) {
+                auto beta = kd.kp->beta_projectors().pw_coeffs_t(0);
+                backend->copy_to_device(beta_type.data() + kd.gk_offset * num_beta_type, &beta(0, 0),
+                                        static_cast<size_t>(kd.ngk) * num_beta_type * sizeof(complex_t));
+            }
+        }
+        phase.upload(phase_host.data());
+        hubbard.upload(hubbard_host.data());
         new_geometry = false;
     }
     if (new_potential) {
@@ -211,6 +250,47 @@ Crystal_bands::Impl::upload()
         has_wave_functions = true;
         new_wave_functions = false;
     }
+}
+
+void
+Crystal_bands::Impl::projector_jobs(int ik__, complex_t* dst__, std::vector<Projector_job>& beta__,
+                                    std::vector<Copy_job>& hubbard__) const
+{
+    auto& kd = k[ik__];
+    if (num_beta) {
+        Projector_job j;
+        j.m         = kd.ngk;
+        j.src       = beta_type.data() + kd.gk_offset * num_beta_type;
+        j.phase     = phase.data() + kd.gk_offset * atom_beta.size();
+        j.col       = beta_col;
+        j.phase_col = phase_col;
+        j.dst       = dst__;
+        beta__.push_back(j);
+    }
+    if (num_hub) {
+        Copy_job j;
+        j.m      = kd.ngk;
+        j.src    = hubbard.data() + kd.gk_offset * num_hub;
+        j.ld_src = kd.ngk;
+        j.col.resize(num_hub);
+        std::iota(j.col.begin(), j.col.end(), 0);
+        j.dst    = dst__ + static_cast<size_t>(kd.ngk) * num_beta;
+        j.ld_dst = kd.ngk;
+        hubbard__.push_back(j);
+    }
+}
+
+Device_array<complex_t>
+make_projectors(Crystal_bands::Impl const& crystal__, int ik__)
+{
+    auto& b = *crystal__.backend;
+    Device_array<complex_t> p(b, crystal__.projectors_size(ik__));
+    std::vector<Projector_job> beta;
+    std::vector<Copy_job> hubbard;
+    crystal__.projector_jobs(ik__, p.data(), beta, hubbard);
+    b.make_projectors(beta);
+    b.copy(hubbard);
+    return p;
 }
 
 Local_job
@@ -240,6 +320,27 @@ Crystal_bands::Impl::prepare_geometry()
     idx.clear();
     e.clear();
 
+    atom_beta.clear();
+    beta_col.clear();
+    phase_col.clear();
+    auto& uc = ctx.unit_cell();
+    std::vector<int> type_offset(uc.num_atom_types() + 1, 0);
+    for (int iat = 0; iat < uc.num_atom_types(); iat++) {
+        type_offset[iat + 1] = type_offset[iat] + uc.atom_type(iat).mt_basis_size();
+    }
+    for (int ia = 0; ia < uc.num_atoms(); ia++) {
+        int nbf = uc.atom(ia).mt_basis_size();
+        if (nbf) {
+            atom_beta.push_back({ia, static_cast<int>(beta_col.size()), nbf});
+        }
+        for (int xi = 0; xi < nbf; xi++) {
+            beta_col.push_back(type_offset[uc.atom(ia).type().id()] + xi);
+            phase_col.push_back(static_cast<int>(atom_beta.size()) - 1);
+        }
+    }
+    phase_host.clear();
+    hubbard_host.clear();
+
     for (auto& kd : k) {
         auto& gk = kd.kp->gkvec();
         if (gk.count() != kd.ngk) {
@@ -251,34 +352,17 @@ Crystal_bands::Impl::prepare_geometry()
             idx.push_back(ctx.fft_coarse_grid().index_by_freq(G[0], G[1], G[2]));
             e.push_back(0.5 * gk.gkvec_cart(igloc).length2());
         }
-
-        /* projectors stay in the host memory; the solver copies them to the device */
-        kd.projectors.resize(static_cast<size_t>(kd.ngk) * num_projectors());
-        kd.projectors_uploaded = false;
-        atom_beta.clear();
-        if (num_beta) {
-            auto gen    = kd.kp->beta_projectors().make_generator();
-            auto coeffs = gen.prepare();
-            for (int ichunk = 0; ichunk < gen.num_chunks(); ichunk++) {
-                gen.generate(coeffs, ichunk);
-                auto& chunk = *coeffs.beta_chunk_;
-                for (int i = 0; i < chunk.num_beta_; i++) {
-                    auto src = coeffs.at(memory_t::host, 0, wf::spin_index(0), wf::band_index(i));
-                    std::copy(src, src + kd.ngk,
-                              kd.projectors.data() + static_cast<size_t>(kd.ngk) * (chunk.offset_ + i));
-                }
-                for (int i = 0; i < chunk.num_atoms_; i++) {
-                    int nbf = chunk.desc_(beta_desc_idx::nbf, i);
-                    if (nbf) {
-                        atom_beta.push_back({chunk.desc_(beta_desc_idx::ia, i),
-                                             chunk.offset_ + chunk.desc_(beta_desc_idx::offset, i), nbf});
-                    }
-                }
+        /* the same numbers as in beta_projectors_generate_cpu() */
+        for (auto& a : atom_beta) {
+            complex_t phase_k = std::exp(complex_t(0.0, twopi * dot(gk.vk(), uc.atom(a[0]).position())));
+            for (int ig = 0; ig < kd.ngk; ig++) {
+                phase_host.push_back(
+                        std::conj(ctx.gvec_phase_factor(gk.gvec(gvec_index_t::local(ig)), a[0]) * phase_k));
             }
         }
         for (int i = 0; i < num_hub; i++) {
             auto src = kd.kp->hubbard_wave_functions_S().at(memory_t::host, 0, wf::spin_index(0), wf::band_index(i));
-            std::copy(src, src + kd.ngk, kd.projectors.data() + static_cast<size_t>(kd.ngk) * (num_beta + i));
+            hubbard_host.insert(hubbard_host.end(), src, src + kd.ngk);
         }
     }
     new_geometry = true;
@@ -540,10 +624,9 @@ apply_h_s(Crystal_bands& crystal__, int ik__, int ispn__, int n__, complex_t con
     auto sz  = c.problem_size(ik__);
     size_t n = static_cast<size_t>(sz.m) * n__;
 
-    Device_array<complex_t> p(b, c.k[ik__].projectors.size());
+    auto p = make_projectors(c, ik__);
     Device_array<complex_t> phi(b, n), hphi(b, n), sphi(b, n);
     Device_array<complex_t> bphi(b, static_cast<size_t>(sz.np) * n__), dphi(b, bphi.size()), qphi(b, bphi.size());
-    p.upload(c.k[ik__].projectors.data());
     phi.upload(phi__);
     sphi.upload(phi__);
 

@@ -194,6 +194,7 @@ struct Group
     /* size of the memory in complex numbers */
     size_t num_elements{0};
     complex_t* memory{nullptr};
+    Arena* arena{nullptr};
     complex_t* projectors{nullptr};
     int num_active{0};
 };
@@ -318,6 +319,8 @@ class Stacked_solver
     Backend& b_;
     /* starting functions only: the subspace is diagonalized once */
     bool init_{false};
+    /* limit for the work arrays in bytes or 0 */
+    size_t max_work_{0};
     /* small numbers of all problems, exchanged with the device in one call */
     Device_array<complex_t> exchange_;
     std::vector<complex_t> exchange_host_;
@@ -953,66 +956,18 @@ class Stacked_solver
         }
     }
 
-    /// Reserve memory for projectors which stay on the device until the crystal leaves it.
-    /** The limit for admission of crystals counts projectors of all k-points, so normally all of them stay. If memory is
-     *  short, the rest is uploaded in each call; the result is the same. */
+    /// Divide memory of a k-point and set its starting functions.
     void
-    keep_projectors(std::deque<Group> const& groups__)
-    {
-        /* work arrays of diagonalize(), also if now only the starting functions are made */
-        size_t work{0};
-        size_t largest{0};
-        for (auto const& g : groups__) {
-            Work_layout l(g.size, subspace_capacity(g.c->ctx, g.size), g.size.nb, true);
-            size_t bytes = l.total * g.c->num_spin_steps * sizeof(complex_t);
-            work += bytes;
-            largest = std::max(largest, bytes + g.c->k[g.ik].projectors.size() * sizeof(complex_t));
-        }
-        /* the solver takes 85% of the available memory for them */
-        work += work / 5 + (size_t(16) << 20);
-        largest += largest / 5 + 1024;
-        if (b_.available() < largest) {
-            for (auto const& g : groups__) {
-                g.c->k[g.ik].projectors_device.reset();
-            }
-            return;
-        }
-        for (auto const& g : groups__) {
-            auto& kd     = g.c->k[g.ik];
-            size_t bytes = kd.projectors.size() * sizeof(complex_t);
-            if (!bytes || kd.projectors_device.size() == kd.projectors.size()) {
-                continue;
-            }
-            if (b_.available() < work + bytes) {
-                break;
-            }
-            try {
-                kd.projectors_device   = Device_array<complex_t>(b_, kd.projectors.size());
-                kd.projectors_uploaded = false;
-            } catch (std::bad_alloc const&) {
-                break;
-            }
-        }
-    }
-
-    /// Give memory to a k-point and set its starting functions.
-    void
-    enter(Group& g__, std::vector<Problem>& problems__, Problems& active__)
+    enter(Group& g__, std::vector<Problem>& problems__, Problems& active__, std::vector<Projector_job>& beta__,
+          std::vector<Copy_job>& hubbard__)
     {
         auto& c        = *g__.c;
         auto& l        = g__.layout;
         auto& kd       = c.k[g__.ik];
         auto ptr       = g__.memory;
-        if (kd.projectors_device.size()) {
-            g__.projectors = kd.projectors_device.data();
-        } else {
-            g__.projectors = ptr;
-            ptr += align(kd.projectors.size());
-        }
-        if (!kd.projectors_device.size() || !kd.projectors_uploaded) {
-            b_.copy_to_device(g__.projectors, kd.projectors.data(), kd.projectors.size() * sizeof(complex_t));
-            kd.projectors_uploaded = kd.projectors_device.size() > 0;
-        }
+        g__.projectors = ptr;
+        ptr += align(c.projectors_size(g__.ik));
+        c.projector_jobs(g__.ik, g__.projectors, beta__, hubbard__);
         std::vector<complex_t> start;
         if (init_) {
             start = kd.start.empty() ? starting_functions(c, g__.ik) : std::move(kd.start);
@@ -1053,9 +1008,10 @@ class Stacked_solver
     }
 
   public:
-    Stacked_solver(Backend& backend__, bool init__)
+    Stacked_solver(Backend& backend__, bool init__, size_t max_work__)
         : b_{backend__}
         , init_{init__}
+        , max_work_{max_work__}
     {
     }
 
@@ -1098,18 +1054,15 @@ class Stacked_solver
                     g.layout = Work_layout(g.size, subspace_capacity(c.ctx, g.size), g.size.nb, true);
                 }
                 g.num_active   = c.num_spin_steps;
-                g.num_elements = g.layout.total * c.num_spin_steps;
+                g.num_elements = g.layout.total * c.num_spin_steps + align(c.projectors_size(ik));
                 groups.push_back(g);
             }
         }
-        this->keep_projectors(groups);
         size_t total{0};
+        size_t largest{0};
         for (auto& g : groups) {
-            auto& kd = g.c->k[g.ik];
-            if (!kd.projectors_device.size()) {
-                g.num_elements += align(kd.projectors.size());
-            }
             total += g.num_elements;
+            largest = std::max(largest, g.num_elements);
             for (int ispn = 0; ispn < g.c->num_spin_steps; ispn++) {
                 Problem p;
                 p.g    = &g;
@@ -1128,12 +1081,25 @@ class Stacked_solver
 
         if (total) {
             /* a part of the memory is left for buffers of the backend */
-            size_t limit = static_cast<size_t>(0.85 * b_.available()) / sizeof(complex_t);
-            size_t size  = std::min(total, limit);
-            std::unique_ptr<Arena> arena;
-            while (!arena) {
+            size_t limit = b_.available();
+            if (max_work_) {
+                limit = std::min(limit, max_work_);
+            }
+            size_t rest = std::min(total, static_cast<size_t>(0.85 * limit) / sizeof(complex_t));
+            size_t size = rest;
+            /* the free memory can be in pieces between arrays of crystals */
+            std::vector<std::unique_ptr<Arena>> arena;
+            size_t largest_piece{0};
+            while (rest && arena.size() < 32) {
+                size = std::min(size, rest);
+                /* pieces in which not a single problem fits are useless */
+                if (!arena.empty() && size < largest) {
+                    break;
+                }
                 try {
-                    arena = std::make_unique<Arena>(b_, size);
+                    arena.push_back(std::make_unique<Arena>(b_, size));
+                    largest_piece = std::max(largest_piece, size);
+                    rest -= size;
                 } catch (std::bad_alloc const&) {
                     size = size / 4 * 3;
                     if (size < 1024) {
@@ -1144,10 +1110,10 @@ class Stacked_solver
 
             std::deque<Group*> waiting;
             for (auto& g : groups) {
-                if (g.req->error.empty() && g.num_elements > arena->size()) {
+                if (g.req->error.empty() && g.num_elements > largest_piece) {
                     std::stringstream s;
                     s << "not enough device memory: one k-point needs " << (g.num_elements * sizeof(complex_t) >> 20)
-                      << " MB, " << (arena->size() * sizeof(complex_t) >> 20) << " MB are available";
+                      << " MB, " << (largest_piece * sizeof(complex_t) >> 20) << " MB are available";
                     g.req->error = s.str();
                 }
                 waiting.push_back(&g);
@@ -1157,19 +1123,30 @@ class Stacked_solver
             Problems active;
             while (!waiting.empty() || !active.empty()) {
                 Problems entered;
+                std::vector<Projector_job> beta;
+                std::vector<Copy_job> hubbard;
                 for (auto it = waiting.begin(); it != waiting.end();) {
                     auto& g = **it;
                     if (!g.req->error.empty()) {
                         it = waiting.erase(it);
                         continue;
                     }
-                    g.memory = arena->allocate(g.num_elements);
+                    for (size_t i = 0; i < arena.size() && !g.memory; i++) {
+                        g.memory = arena[i]->allocate(g.num_elements);
+                        g.arena  = arena[i].get();
+                    }
                     if (g.memory) {
-                        this->enter(g, problems, entered);
+                        this->enter(g, problems, entered, beta, hubbard);
                         it = waiting.erase(it);
                     } else {
                         it++;
                     }
+                }
+                if (!beta.empty()) {
+                    b_.make_projectors(beta);
+                }
+                if (!hubbard.empty()) {
+                    b_.copy(hubbard);
                 }
                 if (!init_ && !entered.empty()) {
                     std::vector<Copy_job> copy;
@@ -1220,7 +1197,7 @@ class Stacked_solver
                 for (auto p : all) {
                     if (p->failed() || p->done) {
                         if (--p->g->num_active == 0) {
-                            arena->deallocate(p->g->memory, p->g->num_elements);
+                            p->g->arena->deallocate(p->g->memory, p->g->num_elements);
                         }
                     } else {
                         active.push_back(p);
@@ -1323,15 +1300,15 @@ solver_work_bytes(Simulation_context const& ctx__, Problem_size size__)
 }
 
 void
-initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__)
+initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__)
 {
-    Stacked_solver(backend__, true).solve(requests__);
+    Stacked_solver(backend__, true, max_work__).solve(requests__);
 }
 
 void
-diagonalize(Backend& backend__, std::vector<Band_request>& requests__)
+diagonalize(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__)
 {
-    Stacked_solver(backend__, false).solve(requests__);
+    Stacked_solver(backend__, false, max_work__).solve(requests__);
 }
 
 } // namespace sirius::stacked

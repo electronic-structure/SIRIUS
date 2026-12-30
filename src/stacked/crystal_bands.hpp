@@ -29,6 +29,40 @@ class Hamiltonian0;
 
 namespace sirius::stacked {
 
+/// Bytes on the device for one crystal.
+struct Device_memory
+{
+    /* wave-functions and their projections */
+    size_t wave_functions{0};
+    /* functions of atom types, phase factors and Hubbard orbitals from which projectors are made */
+    size_t projectors{0};
+    /* potential, density, D, Q, G+k vectors, preconditioner */
+    size_t other{0};
+    /* work space of the solver if all k-points are treated at the same time, and for the largest k-point */
+    size_t work{0};
+    size_t largest_work{0};
+
+    /// What stays on the device from one call to the next.
+    size_t
+    stored() const
+    {
+        return wave_functions + projectors + other;
+    }
+};
+
+/// Memory which has to be free for the solver.
+/** Arrays of the solver live only during one call and problems can wait for them, so crystals share this space. A quarter
+ *  of the device holds hundreds of problems at the same time, which is enough for full stacks.
+ *  \param [in] limit    Memory of the device.
+ *  \param [in] work     Sum of Device_memory::work of all crystals.
+ *  \param [in] largest  Maximum of Device_memory::largest_work. */
+inline size_t
+shared_work_bytes(size_t limit__, size_t work__, size_t largest__)
+{
+    /* the solver leaves 15% of it to other buffers */
+    return std::min(work__ + work__ / 5, std::max(limit__ / 4, largest__ + largest__ / 4 + (size_t(4) << 20)));
+}
+
 /// All k-points of one crystal: wave-functions, projectors, potential. Wave-functions stay on the device.
 /** The simulation context is a plain serial CPU context; the device is only touched through the backend.
  *
@@ -53,6 +87,9 @@ class Crystal_bands
     /// Empty string if the engine can treat this crystal, otherwise a readable reason why it can not.
     static std::string
     unsupported(Simulation_context const& ctx__);
+
+    static Device_memory
+    device_memory(Simulation_context const& ctx__, K_point_set const& kset__);
 
     /// Bytes of device memory which a crystal will need, including the work space of the solver.
     static size_t
@@ -133,12 +170,14 @@ struct Band_request
 };
 
 /// Start the wave-functions from atomic orbitals.
+/** The work space of all crystals together is limited by the free memory of the device and by max_work bytes, if this is
+ *  not zero. Problems which do not fit wait until others are finished; the results do not depend on it. */
 void
-initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__);
+initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__ = 0);
 
 /// Find the lowest bands of all k-points of all crystals together.
 void
-diagonalize(Backend& backend__, std::vector<Band_request>& requests__);
+diagonalize(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__ = 0);
 
 /// A request to add up the valence density of one crystal from its wave-functions and occupancies.
 struct Density_request

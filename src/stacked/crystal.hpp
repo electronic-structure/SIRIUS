@@ -146,7 +146,7 @@ class Crystal
     bool last_point_{false};
     nlohmann::json history_;
 
-    size_t device_bytes_{0};
+    Device_memory device_memory_;
     size_t host_bytes_{0};
 
     std::map<std::string, double> timers_;
@@ -238,7 +238,7 @@ class Crystal
 
     /// Do one device stage for all crystals of the list; all of them must be waiting for this stage.
     static void
-    run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__);
+    run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__, size_t max_work__ = 0);
 
     /// Give up (the reason goes to the result); the caller must continue until the stage is done.
     void
@@ -257,10 +257,10 @@ class Crystal
     }
 
     /// Memory on the device, known when the crystal waits for stage_t::open.
-    size_t
-    device_bytes() const
+    Device_memory const&
+    device_memory() const
     {
-        return device_bytes_;
+        return device_memory_;
     }
 
     /// Estimate of host memory.

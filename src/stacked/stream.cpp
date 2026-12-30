@@ -59,7 +59,7 @@ class Stream
         std::unique_ptr<Crystal> crystal;
         /* occupies memory of the device */
         bool active{false};
-        size_t device_bytes{0};
+        Device_memory memory;
         /* known after the setup */
         size_t host_bytes{0};
         /* the item belongs to a worker or to the device thread at the moment */
@@ -91,7 +91,9 @@ class Stream
     int num_active_{0};
     int num_idle_{0};
     size_t device_limit_{0};
+    /* what active crystals store on the device, and work space which they could use */
     size_t device_used_{0};
+    size_t device_work_{0};
     size_t host_limit_{0};
     /* largest crystal so far */
     size_t host_largest_{0};
@@ -128,6 +130,22 @@ class Stream
         return n;
     }
 
+    /// True if one more crystal fits into the device.
+    bool
+    device_memory_left_locked(Device_memory const& m__) const
+    {
+        size_t stored  = device_used_ + m__.stored();
+        size_t work    = device_work_ + m__.work;
+        size_t largest = m__.largest_work;
+        for (auto& e : items_) {
+            if (e.active) {
+                largest = std::max(largest, e.memory.largest_work);
+            }
+        }
+        /* without the device thread several workers call the solver, each for its own crystal */
+        return stored + (stack_ ? shared_work_bytes(device_limit_, work, largest) : work) <= device_limit_;
+    }
+
     /// Allow crystals to enter the device: first in the queue first, a large one does not block smaller ones behind.
     void
     admit_locked()
@@ -140,7 +158,8 @@ class Stream
         }
         std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
         for (auto e : list) {
-            size_t d = e->crystal->device_bytes();
+            auto m   = e->crystal->device_memory();
+            size_t d = m.stored() + shared_work_bytes(0, m.work, m.largest_work);
             if (d > device_limit_) {
                 std::stringstream s;
                 s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (device_limit_ >> 20)
@@ -148,12 +167,12 @@ class Stream
                 e->crystal->cancel(s.str());
                 continue;
             }
-            bool fits =
-                    num_active_ == 0 || (num_active_ < options_.max_active && device_used_ + d <= device_limit_);
+            bool fits = num_active_ == 0 || (num_active_ < options_.max_active && device_memory_left_locked(m));
             if (fits) {
-                e->active       = true;
-                e->device_bytes = d;
-                device_used_ += d;
+                e->active = true;
+                e->memory = m;
+                device_used_ += m.stored();
+                device_work_ += m.work;
                 num_active_++;
                 stats_.max_active = std::max(stats_.max_active, num_active_);
             }
@@ -176,7 +195,8 @@ class Stream
     {
         if (e__.active) {
             e__.active = false;
-            device_used_ -= e__.device_bytes;
+            device_used_ -= e__.memory.stored();
+            device_work_ -= e__.memory.work;
             num_active_--;
         }
     }
@@ -475,6 +495,11 @@ class Stream
             std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
             std::vector<Crystal*> crystals;
             int num_problems{0};
+            size_t max_work{0};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                max_work = device_limit_ - std::min(device_limit_ - 1, device_used_);
+            }
             for (auto e : list) {
                 crystals.push_back(e->crystal.get());
                 num_problems += e->crystal->num_band_problems();
@@ -491,7 +516,7 @@ class Stream
                         }
                     }
                 } else {
-                    Crystal::run_device(*backend_, stage, crystals);
+                    Crystal::run_device(*backend_, stage, crystals, max_work);
                 }
             }
             warnings.str("");

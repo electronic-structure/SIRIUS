@@ -36,16 +36,13 @@ update_projections(Backend& backend__, Impl& c__)
     for (int ik = 0; ik < static_cast<int>(c__.k.size()); ik++) {
         auto& kd = c__.k[ik];
         std::vector<Gemm_job> jobs;
-        /* the solver has left the projectors on the device if there was enough memory */
-        bool const cached = kd.projectors_device.size() && kd.projectors_uploaded;
         Device_array<complex_t> p;
         for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
             if (!kd.becp_valid[ispn]) {
-                if (!cached && !p.size()) {
-                    p = Device_array<complex_t>(backend__, kd.projectors.size());
-                    p.upload(kd.projectors.data());
+                if (!p.size()) {
+                    p = make_projectors(c__, ik);
                 }
-                projection_jobs(c__, ik, cached ? kd.projectors_device.data() : p.data(), c__.num_bands, c__.psi_ptr(ik, ispn), c__.becp_ptr(ik, ispn),
+                projection_jobs(c__, ik, p.data(), c__.num_bands, c__.psi_ptr(ik, ispn), c__.becp_ptr(ik, ispn),
                                 c__.problem_size(ik).np, jobs);
                 kd.becp_valid[ispn] = true;
             }
