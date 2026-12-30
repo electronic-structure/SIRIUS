@@ -110,8 +110,9 @@ start_recorder() {
     export GH200_MARKS="$gssr_out/marks.txt"
     : > "$GH200_MARKS"
     rm -f "$work/gssr.stop"
-    "$GH200_GSSR" -o "$gssr_out" bash -c 'while [ ! -e "$1" ] && kill -0 "$2" 2> /dev/null; do sleep 0.5; done' \
-        gssr "$work/gssr.stop" $$ > "$work/gssr.log" 2>&1 < /dev/null &
+    # a file and not bash -c: quotes in the command line would give a wrong description of the job
+    echo 'while [ ! -e "$1" ] && kill -0 "$2" 2> /dev/null; do sleep 0.5; done' > "$work/gssr.wait"
+    "$GH200_GSSR" -o "$gssr_out" bash "$work/gssr.wait" "$work/gssr.stop" $$ > "$work/gssr.log" 2>&1 < /dev/null &
     recorder=$!
     say "GSSR: the use of the GPUs is recorded"
 }
@@ -387,7 +388,7 @@ if [ -n "$gssr_out" ]; then
         timeout 60 python3 "$tool" table "$gssr_out" "$GH200_MARKS"
         # a proposal shows a typical run: only sirius.stream on all four GPUs
         timeout 60 python3 "$tool" cut "$gssr_out" "$GH200_MARKS" "node: four modules" "$gssr_out/stream" &&
-            echo "for the PDF: gssr-analyze $(basename "$gssr_out")/stream, or without /stream for the whole job"
+            echo "for the PDF see GSSR.md; $(basename "$gssr_out")/stream is only sirius.stream on all modules"
     } 2>&1 | clean | tee -a "$log"
 fi
 

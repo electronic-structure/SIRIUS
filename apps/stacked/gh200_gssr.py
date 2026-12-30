@@ -10,11 +10,13 @@
 gh200_gssr.py check FOLDER              which metrics are recorded?
 gh200_gssr.py table FOLDER MARKS        mean values for each run
 gh200_gssr.py cut FOLDER MARKS RUN OUT  only the seconds of this run, for gssr-analyze
+gh200_gssr.py busiest FOLDER OUT [T0 T1]  only the GPU with the most work, or only its seconds T0 to T1, for a run on one
+                                        GPU without MARKS: gssr-record takes all GPUs of the node
 gh200_gssr.py clean FOLDER              repair the results and keep only known entries in the description of the job
 
 A line of MARKS is: seconds since 1970, "start" or "end", number of the GPU, name of the run.
 """
-import csv, glob, json, os, sys
+import csv, glob, json, os, re, sys
 from datetime import datetime
 
 # title, metric, factor, digits
@@ -40,11 +42,20 @@ def files(folder):
     return r[-1], r[-1][:-4] + ".meta.txt"
 
 
+def read_meta(name):
+    """description of the job. gssr-record does not mask quotes in the command line, then it is not valid JSON."""
+    text = open(name).read()
+    try:
+        return json.loads(text)
+    except ValueError:
+        return dict(re.findall(r'^ *"([a-z_-]+)": "([^"]*)",?$', text, re.M))
+
+
 def read(folder):
     """list of (seconds since 1970, GPU, {metric: value or None}) and the names of the metrics in the file"""
     name, meta = files(folder)
     try:
-        date = json.load(open(meta))["date"]
+        date = read_meta(meta)["date"]
         # the zone has no colon, the seconds are complete ones: the time is known up to one second
         begin = datetime.strptime(date, "%Y-%m-%dT%H:%M:%S%z").timestamp()
     except (OSError, ValueError, KeyError):
@@ -103,8 +114,13 @@ def line(name, gpu, seconds, count, values, few):
     print("%-44s %4s %6.0f %5s %s" % (name[:44], gpu, seconds, count, text))
 
 
+def header():
+    print("%-44s %4s %6s %5s %s" % ("", "", "", "used", " ".join("%8s" % t for t, _, _, _ in COLUMNS)))
+    print("%-44s %4s %6s %5s %s" % ("run", "GPU", "s", "s", " ".join("%8s" % u for u in UNITS)))
+
+
 def check(folder):
-    rows, header = read(folder)
+    rows, _ = read(folder)
     if not rows:
         print("GSSR: gssr-record has written no values")
         return 1
@@ -115,13 +131,12 @@ def check(folder):
 
 
 def table(folder, marks):
-    rows, header = read(folder)
+    rows, names = read(folder)
     runs = runs_of(marks)
     if not rows or not runs:
         print("GSSR: %s" % ("no runs are marked" if rows else "no values were recorded"))
         return 1
-    print("%-44s %4s %6s %5s %s" % ("", "", "", "used", " ".join("%8s" % t for t, _, _, _ in COLUMNS)))
-    print("%-44s %4s %6s %5s %s" % ("run", "GPU", "s", "s", " ".join("%8s" % u for u in UNITS)))
+    header()
     groups = [("sirius.stream and sirius.scf, each on one module", "compare: "),
               ("one long list, one and four modules", "node: "), ("trials before the runs of sirius.scf", "trial: "),
               ("other runs", "")]
@@ -172,12 +187,12 @@ def table(folder, marks):
     print("C2C: between host and device, seen from the GPU. used s: complete seconds in the mean values; too short: less")
     print("than %i of them. -: no value, *: no value in more than 10%% of the seconds or for a GPU." % FEWEST)
     for t, m in never:
-        why = "this DCGM does not know it" if column(m) not in header else "DCGM has given no value in the whole job"
+        why = "this DCGM does not know it" if column(m) not in names else "DCGM has given no value in the whole job"
         print("MISSING in all runs: %s, %s" % (t, why))
-    names = [t for t, _ in never]
+    lost_all = [t for t, _ in never]
     for n in notes:
         head, _, lost = n.partition(": no values of ")
-        lost = [x for x in lost.split(", ") if x and x not in names]
+        lost = [x for x in lost.split(", ") if x and x not in lost_all]
         if lost or not _:
             print("CHECK: " + (head + ": no values of " + ", ".join(lost) if _ else n))
     # is GPU 0 of nvidia-smi and CUDA also GPU 0 of DCGM? Only one GPU has work in this run.
@@ -216,7 +231,7 @@ def clean(folder):
             lines.append(text)
     with open(name, "w") as f:
         f.writelines(lines)
-    write_meta(meta, json.load(open(meta)), "gh200_node.sh", "")
+    write_meta(meta, read_meta(meta), "gh200_node.sh", "")
     return 0
 
 
@@ -227,28 +242,54 @@ def cut(folder, marks, run, out):
     if not mine or not rows:
         print("GSSR: the run '%s' is not in the recording" % run)
         return 1
-    d = json.load(open(meta))
+    d = read_meta(meta)
     begin = datetime.strptime(d["date"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
     first = int(min(r[2] for r in mine) - begin)
     last = int(max(r[3] for r in mine) - begin) + 1
-    gpus = {str(r[1]) for r in mine}
+    d["executable"], d["arguments"] = "sirius.stream", "one process on each GPU, a part of a recording of gh200_node.sh"
+    copy_part(folder, out, first, last, {r[1] for r in mine}, d)
+    return 0
+
+
+def copy_part(folder, out, first, last, gpus, d):
+    """seconds first to last of these GPUs, with a new begin of the time"""
+    name, _ = files(folder)
+    begin = datetime.strptime(d["date"], "%Y-%m-%dT%H:%M:%S%z")
     target = os.path.join(out, os.path.relpath(name, folder))
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(name) as f, open(target, "w") as g:
         g.write(f.readline())
         for text in f:
             t, gpu, rest = text.split(",", 2)
-            if first < int(t) <= last and gpu in gpus:
-                g.write("%i,%s,%s" % (int(t) - first, gpu, rest))
-    d["date"] = datetime.strptime(d["date"], "%Y-%m-%dT%H:%M:%S%z").fromtimestamp(
-        begin + first, datetime.strptime(d["date"], "%Y-%m-%dT%H:%M:%S%z").tzinfo).strftime("%Y-%m-%dT%H:%M:%S%z")
-    write_meta(target[:-4] + ".meta.txt", d, "sirius.stream",
-               "one process on each GPU, a part of a recording of gh200_node.sh")
+            if first < int(t) <= last and int(gpu) in gpus:
+                g.write("%i,%s,%s" % (int(t) - int(first), gpu, rest))
+    d["date"] = datetime.fromtimestamp(begin.timestamp() + first, begin.tzinfo).strftime("%Y-%m-%dT%H:%M:%S%z")
+    write_meta(target[:-4] + ".meta.txt", d, d.get("executable", ""), d.get("arguments", ""))
+
+
+def busiest(folder, out, t0="0", t1="1e9"):
+    rows, _ = read(folder)
+    if not rows:
+        print("GSSR: no values were recorded")
+        return 1
+    begin = datetime.strptime(read_meta(files(folder)[1])["date"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    t0, t1 = float(t0), min(float(t1), max(r[0] for r in rows) - begin)
+    work = {}
+    for _, gpu, v in rows:
+        work[gpu] = work.get(gpu, 0) + (v["DEV_GPU_UTIL"] or 0)
+    gpu = max(work, key=work.get)
+    header()
+    # the same rows as in the copy
+    values, count = means([r for r in rows if t0 < r[0] - begin <= t1], gpu, 0, float("inf"))
+    line("seconds %.0f to %.0f" % (t0, t1), gpu, t1 - t0, count, values, count < FEWEST)
+    copy_part(folder, out, t0, t1, {gpu}, read_meta(files(folder)[1]))
     return 0
 
 
 if __name__ == "__main__":
-    commands = {"check": (check, 1), "table": (table, 2), "cut": (cut, 4), "clean": (clean, 1)}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) - 2 != commands[sys.argv[1]][1]:
+    commands = {"check": (check, 1, 1), "table": (table, 2, 2), "cut": (cut, 4, 4), "clean": (clean, 1, 1),
+                "busiest": (busiest, 2, 4)}
+    call, fewest, most = commands.get(sys.argv[1] if len(sys.argv) > 1 else "", (None, 0, 0))
+    if not call or not fewest <= len(sys.argv) - 2 <= most:
         sys.exit(__doc__)
-    sys.exit(commands[sys.argv[1]][0](*sys.argv[2:]))
+    sys.exit(call(*sys.argv[2:]))

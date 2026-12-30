@@ -3,6 +3,13 @@
 GSSR (<https://docs.cscs.ch/running/gssr/>) samples the GPU counters (DCGM) once per second and makes a PDF. Tried on a GH200
 node with CUDA 13.4.1, inside a uenv, with version 4b64f94. Not tried: a CI job, daint.
 
+## CI job
+
+The job on four modules does all of this itself: `ci/build-gssr.sh` compiles `gssr-record` with a small patch (a metric without
+data is left empty, rates above 2 GB/s are kept), `gh200_node.sh` runs it next to all runs, prints a table with the averages
+of each run and keeps the results in `gh200_gssr/`. For the PDF take `gh200_gssr/stream`, this is `sirius.stream` on all four
+GPUs, or `gh200_gssr` for the whole job; see "Report", without `busiest`. By hand it is below.
+
 ## Set-up
 
     git clone https://github.com/eth-cscs/GPU-Saturation-Scorer.git
@@ -27,7 +34,7 @@ Put the workload into a script, `job.sh`:
 
 ## Report
 
-    python3 apps/stacked/gssr_one_gpu.py gssr_out gssr_out_1gpu            # see 2. below; prints the averages as text too
+    python3 apps/stacked/gh200_gssr.py busiest gssr_out gssr_out_1gpu     # see 2. below; prints the averages as text too
     GSSR_UV_ACTIVE=1 uv run --with packaging --script GPU-Saturation-Scorer/gssr-analyze gssr_out_1gpu -o report.pdf
 
 ## Pitfalls
@@ -35,12 +42,14 @@ Put the workload into a script, `job.sh`:
 1. `gssr-record` returns 0 also if the workload fails (it only prints a warning). In a CI job the failure is lost: pass
    the exit code on through a file, as above.
 2. It records all 4 GPUs of the node, also with `--gpus=1`. The averages of the report are then up to 4 times too small.
-   `gssr_one_gpu.py` keeps the busiest GPU of each file. On a shared node the others may belong to somebody else.
+   `gh200_gssr.py busiest` keeps the busiest GPU. On a shared node the others may belong to somebody else.
 3. `gssr-analyze` stops with "No module named 'packaging'" and leaves an incomplete PDF. `--with packaging` helps;
    `GSSR_UV_ACTIVE=1` is needed so that the script does not start itself again without it.
 4. Quotes in the command line give invalid JSON in `proc_0.meta.txt` ("Error reading ..."): use a script, not `bash -c "..."`.
 5. In a container (Container Engine) the EDF needs `com.hooks.dcgm.enabled = "true"`. Not needed in a uenv.
-6. At least one minute of steady work. Compile before (`STACKED_TEST` for `gh200_stress.sh`), or it is recorded as idle time.
+6. A signal to `gssr-record` writes the last second twice and `gssr-analyze` fails with "Index contains duplicate entries": let
+   its command end by itself, or repair the results with `gh200_gssr.py clean`.
+7. At least one minute of steady work. Compile before (`STACKED_TEST` for `gh200_stress.sh`), or it is recorded as idle time.
    One sample per second: single launches are not visible, use Nsight Systems for them.
 
 ## Choose the workload
@@ -59,6 +68,6 @@ Put the workload into a script, `job.sh`:
 - "GPU util" only says that some kernel was running: the slowest variant (EIG=single) has the highest value. Look at SM active,
   occupancy, DRAM and power.
 - For the speed of the engine record one long stream (1024 crystals: 54 s), and cut the start and the end:
-  `apps/stacked/gssr_one_gpu.py gssr_out steady 8 45`.
+  `apps/stacked/gh200_gssr.py busiest gssr_out steady 8 45`.
 - The stream of 1024 crystals said: device busy 68%; device thread idle 17.0 s, waiting for the device 25.9 s, starting work
   5.0 s, own work 5.3 s of 54 s. So the GPU has no work for a good part of the time.

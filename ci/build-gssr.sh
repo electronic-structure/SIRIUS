@@ -77,7 +77,7 @@ echo "GSSR: gssr-record $commit is compiled $patched"
 # Names of the folder and of the job in the results come from these variables. Without them the name of the machine is used.
 cat > "$out/record" << 'SH'
 #!/bin/bash
-export SLURM_CLUSTER_NAME="${SLURM_CLUSTER_NAME:-cluster}" SLURM_JOB_ID="${SLURM_JOB_ID:-0}" SLURM_JOB_NAME=sirius-gh200-node
+export SLURM_CLUSTER_NAME="${SLURM_CLUSTER_NAME:-${CLUSTER_NAME:-cluster}}" SLURM_JOB_ID="${SLURM_JOB_ID:-0}" SLURM_JOB_NAME=sirius-gh200-node
 export SLURM_PROCID=0 SLURM_LOCALID=0 SLURM_STEP_ID=0 SLURM_NTASKS=1 SLURM_STEP_NUM_TASKS=1 SLURM_JOB_NUM_NODES=1
 export SLURM_STEP_NUM_NODES=1 SLURM_GPUS_ON_NODE="${SLURM_GPUS_ON_NODE:-4}"
 exec "$(dirname "${BASH_SOURCE[0]}")/gssr-record" "$@"
