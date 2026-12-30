@@ -24,6 +24,7 @@ Environment variables:
   GH200_ARCH            architecture for nvcc (default: sm_90)
   GH200_CXX             host compiler for nvcc (default: what nvcc takes)
   GH200_RUN_SECONDS     time of each run of the stream (default: 120, half of it with one host thread)
+  SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
   GH200_WORK            folder for temporary files (default: gh200_first_run.work next to the log)
 "
 run_stream=1
@@ -309,10 +310,13 @@ if rows:
     c = list(zip(*rows))
     print("nvidia-smi: average use %.0f%%, largest memory %.0f MB, average power %.0f W, average clock %.0f MHz" %
           (sum(c[0]) / len(rows), max(c[1]), sum(c[2]) / len(rows), sum(c[3]) / len(rows)))
-total, count, bad = {}, 0, []
+total, count, bad, repeated = {}, 0, [], False
 if os.path.exists(sys.argv[2]):
     for line in open(sys.argv[2]):
         d = json.loads(line)
+        if "repeated" in d:
+            repeated = True
+            print("REPEATED: %s: %s" % (d["id"], d["repeated"]))
         if d["status"] != "ok":
             bad.append("%s: %s %s" % (d["id"], d["status"], d.get("reason", "")))
         count += 1
@@ -322,12 +326,14 @@ if os.path.exists(sys.argv[2]):
 if count:
     print("host seconds per finished crystal (%i): " % count +
           ", ".join("%s %.2f" % (k, v / count) for k, v in sorted(total.items(), key=lambda x: -x[1]) if v / count > 0.005))
-for e in bad[:5]:
-    print("not ok:", e)
-sys.exit(any(": failed" in e for e in bad))
+# every failure with its complete message: it may be a rare one
+for i, e in enumerate(sorted(bad, key=lambda e: ": failed" not in e)):
+    if ": failed" in e or i < 5:
+        print("not ok:", e)
+sys.exit(any(": failed" in e for e in bad) or repeated)
 PY
             if [ "${PIPESTATUS[0]}" != 0 ]; then
-                failures="$failures"$'\n'"  - stream, $n crystals, $threads host threads: some crystals have failed"
+                failures="$failures"$'\n'"  - stream, $n crystals, $threads host threads: some crystals have failed or were repeated"
             fi
         done
     done
