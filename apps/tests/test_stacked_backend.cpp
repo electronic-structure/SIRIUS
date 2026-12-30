@@ -14,6 +14,8 @@
  *  result alone and in a list, and that broken jobs do not disturb the others.
  */
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -384,7 +386,7 @@ test_gemm(Backend& b__)
         j.k     = s[2];
         j.alpha = (i % 4 == 0) ? complex_t(1, 0) : complex_t(rnd(), rnd());
         j.beta  = (i % 5 < 2) ? complex_t(0, 0) : complex_t(rnd(), (i % 5 == 3) ? 0 : rnd());
-        j.lda = (j.op_a == 'N' ? j.m : j.k) + irnd(1, 3);
+        j.lda   = (j.op_a == 'N' ? j.m : j.k) + irnd(1, 3);
         j.ldb   = (j.op_b == 'N' ? j.k : j.n) + irnd(1, 3);
         j.ldc   = j.m + irnd(1, 3);
         a.push_back(
@@ -567,6 +569,83 @@ test_lapack(Backend& b__)
     }
     report("heevd", diff, 1e-10);
     report("heevd, info and order of eigen-values", info_ok ? 0 : 1, 0);
+}
+
+/// Matrices with degenerate levels, as crystals with symmetry have them.
+/** cuSOLVER returns some of these levels in the wrong order by a rounding error. Sizes 48 and 64 are not extended for the
+ *  batched solver, so that the second attempt with the standard solver gets the same matrix. */
+static void
+test_heevd_degenerate(Backend& b__)
+{
+    const int num{384};
+    std::vector<Heevd_job> jobs;
+    std::vector<std::unique_ptr<Pair<complex_t>>> h;
+    for (int i = 0; i < num; i++) {
+        int const n = std::array<int, 3>{64, 61, 48}[i % 3];
+        std::vector<double> level;
+        while (static_cast<int>(level.size()) < n) {
+            double const e = 0.001 * irnd(-1500, 3000);
+            level.insert(level.end(), irnd(1, 3), e);
+        }
+        std::vector<complex_t> a(n * n);
+        for (int j = 0; j < n; j++) {
+            a[j + n * j] = level[j];
+        }
+        /* a = P a P with reflections P = 1 - 2 |v><v| */
+        for (int k = 0; k < 8; k++) {
+            auto v = random_vector<complex_t>(n);
+            double s{0};
+            for (auto& x : v) {
+                s += std::norm(x);
+            }
+            std::vector<complex_t> w(n);
+            complex_t vw{0};
+            for (int c = 0; c < n; c++) {
+                v[c] /= std::sqrt(s);
+                for (int r = 0; r < n; r++) {
+                    w[r] += a[r + n * c] * v[c];
+                }
+            }
+            for (int r = 0; r < n; r++) {
+                vw += std::conj(v[r]) * w[r];
+            }
+            for (int c = 0; c < n; c++) {
+                for (int r = 0; r < n; r++) {
+                    a[r + n * c] += -2.0 * (v[r] * std::conj(w[c]) + w[r] * std::conj(v[c])) +
+                                    4.0 * vw.real() * v[r] * std::conj(v[c]);
+                }
+            }
+        }
+        h.push_back(std::make_unique<Pair<complex_t>>(b__, a));
+        Heevd_job e;
+        e.n   = n;
+        e.lda = n;
+        e.a   = h.back()->d.data();
+        jobs.push_back(e);
+    }
+    b__.heevd(jobs);
+    double diff{0};
+    int num_bad{0};
+    for (int i = 0; i < num; i++) {
+        auto const& e = jobs[i];
+        if (e.info != 0 || !std::is_sorted(e.eval.begin(), e.eval.end())) {
+            num_bad++;
+            continue;
+        }
+        auto z = h[i]->get();
+        for (int j = 0; j < e.n; j++) {
+            for (int r = 0; r < e.n; r++) {
+                complex_t s = -e.eval[j] * z[r + e.n * j];
+                for (int k = 0; k < e.n; k++) {
+                    /* the solver reads the upper triangle */
+                    s += (r <= k ? h[i]->h[r + e.n * k] : std::conj(h[i]->h[k + e.n * r])) * z[k + e.n * j];
+                }
+                diff = std::max(diff, std::abs(s));
+            }
+        }
+    }
+    report("heevd, degenerate levels", diff, 1e-12);
+    report("heevd, degenerate levels, number of failures", num_bad, 0);
 }
 
 static void
@@ -2158,9 +2237,9 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                 c.bands     = bands;
                 c.npw       = npw;
                 double work = 8.0 * bands * bands * npw;
-                c.num_jobs  = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
-                                                         double(most_input) / (size_t(bands) * npw) / 2,
-                                                         double(most_output) / (size_t(bands) * std::max(bands, npw))}));
+                c.num_jobs = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
+                                                        double(most_input) / (size_t(bands) * npw) / 2,
+                                                        double(most_output) / (size_t(bands) * std::max(bands, npw))}));
                 cases.push_back(c);
             }
         }
@@ -2432,6 +2511,7 @@ main(int argn, char** argv)
             test_fft_sizes(*backend);
             test_gemm(*backend);
             test_lapack(*backend);
+            test_heevd_degenerate(*backend);
             test_projectors(*backend);
             test_residuals(*backend);
             test_independence(*backend);

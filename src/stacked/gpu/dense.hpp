@@ -861,6 +861,8 @@ struct Eig_pack_kernel
 };
 
 /// Do not trust the solver blindly: eigen-values must be finite, ascending and add up to the trace.
+/** cuSOLVER returns degenerate eigen-values in the wrong order by a rounding error (seen: up to 5e-18 * n * norm), with
+ *  info = 0 and good eigen-vectors. This is not an error; only a larger disorder is one. */
 struct Eig_check_kernel
 {
     static constexpr int num_threads = 1;
@@ -886,16 +888,19 @@ struct Eig_check_kernel
         if (*e.status != eig_ok) {
             return;
         }
-        bool ok = (*e.solver_info == 0);
+        bool ok           = (*e.solver_info == 0);
+        double const norm = e.norm[0] > 0 ? e.norm[0] : 1.0;
+        /* size of the errors which a backward stable solver may have */
+        double const rounding = 1e-15 * e.n * norm;
         double sum{0};
         for (int i = 0; i < e.n; i++) {
             sum += e.w[i];
-            if (i > 0 && !(e.w[i] >= e.w[i - 1])) {
+            if (i > 0 && !(e.w[i] >= e.w[i - 1] - rounding)) {
                 ok = false;
             }
         }
         double const d = sum - e.norm[1];
-        if (!((d < 0 ? -d : d) <= 1e-11 * e.n * (e.norm[0] > 0 ? e.norm[0] : 1.0))) {
+        if (!((d < 0 ? -d : d) <= 1e-11 * e.n * norm)) {
             ok = false;
         }
         *e.status = ok ? eig_ok : eig_failed;

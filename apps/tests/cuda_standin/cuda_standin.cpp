@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstdio>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -908,7 +909,8 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
     if (batched && env("CUDA_STANDIN_SYEV_REFUSE", 0)) {
         return CUSOLVER_STATUS_INTERNAL_ERROR;
     }
-    int const every = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
+    int const every     = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
+    bool const disorder = env("CUDA_STANDIN_SYEV_DISORDER", 0) != 0;
     static int64_t num_calls{0};
     int64_t const call = ++num_calls;
     /* the host work space belongs to this call until it is done: a mark tells if somebody else has used it */
@@ -946,6 +948,14 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
             std::vector<int> iw(liwork);
             zheevd_("V", uplo == CUBLAS_FILL_MODE_LOWER ? "L" : "U", &m, ai, &l, wi, zw.data(), &lwork, rw.data(),
                     &lrwork, iw.data(), &liwork, &info[i], 1, 1);
+            /* cuSOLVER does this now and then */
+            if (disorder && info[i] == 0) {
+                for (int k = 1; k < m; k++) {
+                    if (wi[k] - wi[k - 1] <= 1e-14 * std::max(std::abs(wi[0]), std::abs(wi[m - 1]))) {
+                        wi[k] = std::nextafter(wi[k - 1], -std::numeric_limits<double>::infinity());
+                    }
+                }
+            }
         }
     });
     return CUSOLVER_STATUS_SUCCESS;
