@@ -219,7 +219,9 @@ def gen_input(object_name, path, schema, level, scope, defs):
                 public_list.append(f'void {key}({ct} {key}__);')
                 defs.append(f'auto {q}{key}() const -> {ct}')
                 defs.append('{')
-                defs.append(f'    return dict_.at("{path}/{key}"_json_pointer).get<{ct}>();')
+                # the path is parsed only once: accessors are called inside of loops
+                defs.append(f'    static auto const p = "{path}/{key}"_json_pointer;')
+                defs.append(f'    return dict_.at(p).get<{ct}>();')
                 defs.append('}')
                 defs.append('')
                 defs.append(f'void {q}{key}({ct} {key}__)')

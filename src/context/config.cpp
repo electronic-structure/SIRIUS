@@ -19,7 +19,8 @@ config_t::~config_t() = default;
 auto
 config_t::mixer_t::type() const -> std::string
 {
-    return dict_.at("/mixer/type"_json_pointer).get<std::string>();
+    static auto const p = "/mixer/type"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -34,7 +35,8 @@ config_t::mixer_t::type(std::string type__)
 auto
 config_t::mixer_t::beta() const -> double
 {
-    return dict_.at("/mixer/beta"_json_pointer).get<double>();
+    static auto const p = "/mixer/beta"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -49,7 +51,8 @@ config_t::mixer_t::beta(double beta__)
 auto
 config_t::mixer_t::beta0() const -> double
 {
-    return dict_.at("/mixer/beta0"_json_pointer).get<double>();
+    static auto const p = "/mixer/beta0"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -64,7 +67,8 @@ config_t::mixer_t::beta0(double beta0__)
 auto
 config_t::mixer_t::max_history() const -> int
 {
-    return dict_.at("/mixer/max_history"_json_pointer).get<int>();
+    static auto const p = "/mixer/max_history"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -79,7 +83,8 @@ config_t::mixer_t::max_history(int max_history__)
 auto
 config_t::mixer_t::beta_scaling_factor() const -> double
 {
-    return dict_.at("/mixer/beta_scaling_factor"_json_pointer).get<double>();
+    static auto const p = "/mixer/beta_scaling_factor"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -94,7 +99,8 @@ config_t::mixer_t::beta_scaling_factor(double beta_scaling_factor__)
 auto
 config_t::mixer_t::use_hartree() const -> bool
 {
-    return dict_.at("/mixer/use_hartree"_json_pointer).get<bool>();
+    static auto const p = "/mixer/use_hartree"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -109,7 +115,8 @@ config_t::mixer_t::use_hartree(bool use_hartree__)
 auto
 config_t::mixer_t::rms_min() const -> double
 {
-    return dict_.at("/mixer/rms_min"_json_pointer).get<double>();
+    static auto const p = "/mixer/rms_min"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -124,7 +131,8 @@ config_t::mixer_t::rms_min(double rms_min__)
 auto
 config_t::settings_t::tol_ne() const -> double
 {
-    return dict_.at("/settings/tol_ne"_json_pointer).get<double>();
+    static auto const p = "/settings/tol_ne"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -139,7 +147,8 @@ config_t::settings_t::tol_ne(double tol_ne__)
 auto
 config_t::settings_t::nprii_vloc() const -> int
 {
-    return dict_.at("/settings/nprii_vloc"_json_pointer).get<int>();
+    static auto const p = "/settings/nprii_vloc"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -154,7 +163,8 @@ config_t::settings_t::nprii_vloc(int nprii_vloc__)
 auto
 config_t::settings_t::nprii_beta() const -> int
 {
-    return dict_.at("/settings/nprii_beta"_json_pointer).get<int>();
+    static auto const p = "/settings/nprii_beta"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -169,7 +179,8 @@ config_t::settings_t::nprii_beta(int nprii_beta__)
 auto
 config_t::settings_t::nprii_aug() const -> int
 {
-    return dict_.at("/settings/nprii_aug"_json_pointer).get<int>();
+    static auto const p = "/settings/nprii_aug"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -184,7 +195,8 @@ config_t::settings_t::nprii_aug(int nprii_aug__)
 auto
 config_t::settings_t::nprii_rho_core() const -> int
 {
-    return dict_.at("/settings/nprii_rho_core"_json_pointer).get<int>();
+    static auto const p = "/settings/nprii_rho_core"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -199,7 +211,8 @@ config_t::settings_t::nprii_rho_core(int nprii_rho_core__)
 auto
 config_t::settings_t::auto_enu_tol() const -> double
 {
-    return dict_.at("/settings/auto_enu_tol"_json_pointer).get<double>();
+    static auto const p = "/settings/auto_enu_tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -214,7 +227,8 @@ config_t::settings_t::auto_enu_tol(double auto_enu_tol__)
 auto
 config_t::settings_t::fft_grid_size() const -> std::array<int, 3>
 {
-    return dict_.at("/settings/fft_grid_size"_json_pointer).get<std::array<int, 3>>();
+    static auto const p = "/settings/fft_grid_size"_json_pointer;
+    return dict_.at(p).get<std::array<int, 3>>();
 }
 
 void
@@ -229,7 +243,8 @@ config_t::settings_t::fft_grid_size(std::array<int, 3> fft_grid_size__)
 auto
 config_t::settings_t::pseudo_grid_cutoff() const -> double
 {
-    return dict_.at("/settings/pseudo_grid_cutoff"_json_pointer).get<double>();
+    static auto const p = "/settings/pseudo_grid_cutoff"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -244,7 +259,8 @@ config_t::settings_t::pseudo_grid_cutoff(double pseudo_grid_cutoff__)
 auto
 config_t::settings_t::use_coarse_fft_grid() const -> bool
 {
-    return dict_.at("/settings/use_coarse_fft_grid"_json_pointer).get<bool>();
+    static auto const p = "/settings/use_coarse_fft_grid"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -259,7 +275,8 @@ config_t::settings_t::use_coarse_fft_grid(bool use_coarse_fft_grid__)
 auto
 config_t::settings_t::simple_lapw_ri() const -> bool
 {
-    return dict_.at("/settings/simple_lapw_ri"_json_pointer).get<bool>();
+    static auto const p = "/settings/simple_lapw_ri"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -274,7 +291,8 @@ config_t::settings_t::simple_lapw_ri(bool simple_lapw_ri__)
 auto
 config_t::settings_t::radial_grid() const -> std::string
 {
-    return dict_.at("/settings/radial_grid"_json_pointer).get<std::string>();
+    static auto const p = "/settings/radial_grid"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -289,7 +307,8 @@ config_t::settings_t::radial_grid(std::string radial_grid__)
 auto
 config_t::settings_t::sht_coverage() const -> int
 {
-    return dict_.at("/settings/sht_coverage"_json_pointer).get<int>();
+    static auto const p = "/settings/sht_coverage"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -304,7 +323,8 @@ config_t::settings_t::sht_coverage(int sht_coverage__)
 auto
 config_t::settings_t::sht_lmax() const -> int
 {
-    return dict_.at("/settings/sht_lmax"_json_pointer).get<int>();
+    static auto const p = "/settings/sht_lmax"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -319,7 +339,8 @@ config_t::settings_t::sht_lmax(int sht_lmax__)
 auto
 config_t::settings_t::fp32_to_fp64_rms() const -> double
 {
-    return dict_.at("/settings/fp32_to_fp64_rms"_json_pointer).get<double>();
+    static auto const p = "/settings/fp32_to_fp64_rms"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -334,7 +355,8 @@ config_t::settings_t::fp32_to_fp64_rms(double fp32_to_fp64_rms__)
 auto
 config_t::settings_t::xc_use_lapl() const -> bool
 {
-    return dict_.at("/settings/xc_use_lapl"_json_pointer).get<bool>();
+    static auto const p = "/settings/xc_use_lapl"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -349,7 +371,8 @@ config_t::settings_t::xc_use_lapl(bool xc_use_lapl__)
 auto
 config_t::settings_t::smooth_initial_mag() const -> bool
 {
-    return dict_.at("/settings/smooth_initial_mag"_json_pointer).get<bool>();
+    static auto const p = "/settings/smooth_initial_mag"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -364,7 +387,8 @@ config_t::settings_t::smooth_initial_mag(bool smooth_initial_mag__)
 auto
 config_t::settings_t::real_occupation_matrix() const -> bool
 {
-    return dict_.at("/settings/real_occupation_matrix"_json_pointer).get<bool>();
+    static auto const p = "/settings/real_occupation_matrix"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -379,7 +403,8 @@ config_t::settings_t::real_occupation_matrix(bool real_occupation_matrix__)
 auto
 config_t::unit_cell_t::lattice_vectors() const -> std::array<std::array<double, 3>, 3>
 {
-    return dict_.at("/unit_cell/lattice_vectors"_json_pointer).get<std::array<std::array<double, 3>, 3>>();
+    static auto const p = "/unit_cell/lattice_vectors"_json_pointer;
+    return dict_.at(p).get<std::array<std::array<double, 3>, 3>>();
 }
 
 void
@@ -394,7 +419,8 @@ config_t::unit_cell_t::lattice_vectors(std::array<std::array<double, 3>, 3> latt
 auto
 config_t::unit_cell_t::lattice_vectors_scale() const -> double
 {
-    return dict_.at("/unit_cell/lattice_vectors_scale"_json_pointer).get<double>();
+    static auto const p = "/unit_cell/lattice_vectors_scale"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -409,7 +435,8 @@ config_t::unit_cell_t::lattice_vectors_scale(double lattice_vectors_scale__)
 auto
 config_t::unit_cell_t::atom_coordinate_units() const -> std::string
 {
-    return dict_.at("/unit_cell/atom_coordinate_units"_json_pointer).get<std::string>();
+    static auto const p = "/unit_cell/atom_coordinate_units"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -424,7 +451,8 @@ config_t::unit_cell_t::atom_coordinate_units(std::string atom_coordinate_units__
 auto
 config_t::unit_cell_t::atom_types() const -> std::vector<std::string>
 {
-    return dict_.at("/unit_cell/atom_types"_json_pointer).get<std::vector<std::string>>();
+    static auto const p = "/unit_cell/atom_types"_json_pointer;
+    return dict_.at(p).get<std::vector<std::string>>();
 }
 
 void
@@ -460,7 +488,8 @@ config_t::unit_cell_t::atoms(std::string label__) const -> std::vector<std::vect
 auto
 config_t::iterative_solver_t::type() const -> std::string
 {
-    return dict_.at("/iterative_solver/type"_json_pointer).get<std::string>();
+    static auto const p = "/iterative_solver/type"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -475,7 +504,8 @@ config_t::iterative_solver_t::type(std::string type__)
 auto
 config_t::iterative_solver_t::num_steps() const -> int
 {
-    return dict_.at("/iterative_solver/num_steps"_json_pointer).get<int>();
+    static auto const p = "/iterative_solver/num_steps"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -490,7 +520,8 @@ config_t::iterative_solver_t::num_steps(int num_steps__)
 auto
 config_t::iterative_solver_t::subspace_size() const -> int
 {
-    return dict_.at("/iterative_solver/subspace_size"_json_pointer).get<int>();
+    static auto const p = "/iterative_solver/subspace_size"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -505,7 +536,8 @@ config_t::iterative_solver_t::subspace_size(int subspace_size__)
 auto
 config_t::iterative_solver_t::locking() const -> bool
 {
-    return dict_.at("/iterative_solver/locking"_json_pointer).get<bool>();
+    static auto const p = "/iterative_solver/locking"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -520,7 +552,8 @@ config_t::iterative_solver_t::locking(bool locking__)
 auto
 config_t::iterative_solver_t::early_restart() const -> double
 {
-    return dict_.at("/iterative_solver/early_restart"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/early_restart"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -535,7 +568,8 @@ config_t::iterative_solver_t::early_restart(double early_restart__)
 auto
 config_t::iterative_solver_t::energy_tolerance() const -> double
 {
-    return dict_.at("/iterative_solver/energy_tolerance"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/energy_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -550,7 +584,8 @@ config_t::iterative_solver_t::energy_tolerance(double energy_tolerance__)
 auto
 config_t::iterative_solver_t::residual_tolerance() const -> double
 {
-    return dict_.at("/iterative_solver/residual_tolerance"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/residual_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -565,7 +600,8 @@ config_t::iterative_solver_t::residual_tolerance(double residual_tolerance__)
 auto
 config_t::iterative_solver_t::relative_tolerance() const -> double
 {
-    return dict_.at("/iterative_solver/relative_tolerance"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/relative_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -580,7 +616,8 @@ config_t::iterative_solver_t::relative_tolerance(double relative_tolerance__)
 auto
 config_t::iterative_solver_t::empty_states_tolerance() const -> double
 {
-    return dict_.at("/iterative_solver/empty_states_tolerance"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/empty_states_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -595,7 +632,8 @@ config_t::iterative_solver_t::empty_states_tolerance(double empty_states_toleran
 auto
 config_t::iterative_solver_t::min_tolerance() const -> double
 {
-    return dict_.at("/iterative_solver/min_tolerance"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/min_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -610,7 +648,8 @@ config_t::iterative_solver_t::min_tolerance(double min_tolerance__)
 auto
 config_t::iterative_solver_t::converge_by_energy() const -> int
 {
-    return dict_.at("/iterative_solver/converge_by_energy"_json_pointer).get<int>();
+    static auto const p = "/iterative_solver/converge_by_energy"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -625,7 +664,8 @@ config_t::iterative_solver_t::converge_by_energy(int converge_by_energy__)
 auto
 config_t::iterative_solver_t::min_num_res() const -> int
 {
-    return dict_.at("/iterative_solver/min_num_res"_json_pointer).get<int>();
+    static auto const p = "/iterative_solver/min_num_res"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -640,7 +680,8 @@ config_t::iterative_solver_t::min_num_res(int min_num_res__)
 auto
 config_t::iterative_solver_t::num_singular() const -> int
 {
-    return dict_.at("/iterative_solver/num_singular"_json_pointer).get<int>();
+    static auto const p = "/iterative_solver/num_singular"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -655,7 +696,8 @@ config_t::iterative_solver_t::num_singular(int num_singular__)
 auto
 config_t::iterative_solver_t::init_eval_old() const -> bool
 {
-    return dict_.at("/iterative_solver/init_eval_old"_json_pointer).get<bool>();
+    static auto const p = "/iterative_solver/init_eval_old"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -670,7 +712,8 @@ config_t::iterative_solver_t::init_eval_old(bool init_eval_old__)
 auto
 config_t::iterative_solver_t::init_subspace() const -> std::string
 {
-    return dict_.at("/iterative_solver/init_subspace"_json_pointer).get<std::string>();
+    static auto const p = "/iterative_solver/init_subspace"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -685,7 +728,8 @@ config_t::iterative_solver_t::init_subspace(std::string init_subspace__)
 auto
 config_t::iterative_solver_t::extra_ortho() const -> bool
 {
-    return dict_.at("/iterative_solver/extra_ortho"_json_pointer).get<bool>();
+    static auto const p = "/iterative_solver/extra_ortho"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -700,7 +744,8 @@ config_t::iterative_solver_t::extra_ortho(bool extra_ortho__)
 auto
 config_t::iterative_solver_t::min_occupancy() const -> double
 {
-    return dict_.at("/iterative_solver/min_occupancy"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/min_occupancy"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -715,7 +760,8 @@ config_t::iterative_solver_t::min_occupancy(double min_occupancy__)
 auto
 config_t::iterative_solver_t::tolerance_ratio() const -> double
 {
-    return dict_.at("/iterative_solver/tolerance_ratio"_json_pointer).get<double>();
+    static auto const p = "/iterative_solver/tolerance_ratio"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -730,7 +776,8 @@ config_t::iterative_solver_t::tolerance_ratio(double tolerance_ratio__)
 auto
 config_t::iterative_solver_t::tolerance_scale() const -> std::array<double, 2>
 {
-    return dict_.at("/iterative_solver/tolerance_scale"_json_pointer).get<std::array<double, 2>>();
+    static auto const p = "/iterative_solver/tolerance_scale"_json_pointer;
+    return dict_.at(p).get<std::array<double, 2>>();
 }
 
 void
@@ -745,7 +792,8 @@ config_t::iterative_solver_t::tolerance_scale(std::array<double, 2> tolerance_sc
 auto
 config_t::control_t::mpi_grid_dims() const -> std::vector<int>
 {
-    return dict_.at("/control/mpi_grid_dims"_json_pointer).get<std::vector<int>>();
+    static auto const p = "/control/mpi_grid_dims"_json_pointer;
+    return dict_.at(p).get<std::vector<int>>();
 }
 
 void
@@ -760,7 +808,8 @@ config_t::control_t::mpi_grid_dims(std::vector<int> mpi_grid_dims__)
 auto
 config_t::control_t::cyclic_block_size() const -> int
 {
-    return dict_.at("/control/cyclic_block_size"_json_pointer).get<int>();
+    static auto const p = "/control/cyclic_block_size"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -775,7 +824,8 @@ config_t::control_t::cyclic_block_size(int cyclic_block_size__)
 auto
 config_t::control_t::reduce_gvec() const -> bool
 {
-    return dict_.at("/control/reduce_gvec"_json_pointer).get<bool>();
+    static auto const p = "/control/reduce_gvec"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -790,7 +840,8 @@ config_t::control_t::reduce_gvec(bool reduce_gvec__)
 auto
 config_t::control_t::std_evp_solver_name() const -> std::string
 {
-    return dict_.at("/control/std_evp_solver_name"_json_pointer).get<std::string>();
+    static auto const p = "/control/std_evp_solver_name"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -805,7 +856,8 @@ config_t::control_t::std_evp_solver_name(std::string std_evp_solver_name__)
 auto
 config_t::control_t::gen_evp_solver_name() const -> std::string
 {
-    return dict_.at("/control/gen_evp_solver_name"_json_pointer).get<std::string>();
+    static auto const p = "/control/gen_evp_solver_name"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -820,7 +872,8 @@ config_t::control_t::gen_evp_solver_name(std::string gen_evp_solver_name__)
 auto
 config_t::control_t::fft_mode() const -> std::string
 {
-    return dict_.at("/control/fft_mode"_json_pointer).get<std::string>();
+    static auto const p = "/control/fft_mode"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -835,7 +888,8 @@ config_t::control_t::fft_mode(std::string fft_mode__)
 auto
 config_t::control_t::processing_unit() const -> std::string
 {
-    return dict_.at("/control/processing_unit"_json_pointer).get<std::string>();
+    static auto const p = "/control/processing_unit"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -850,7 +904,8 @@ config_t::control_t::processing_unit(std::string processing_unit__)
 auto
 config_t::control_t::rmt_max() const -> double
 {
-    return dict_.at("/control/rmt_max"_json_pointer).get<double>();
+    static auto const p = "/control/rmt_max"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -865,7 +920,8 @@ config_t::control_t::rmt_max(double rmt_max__)
 auto
 config_t::control_t::spglib_tolerance() const -> double
 {
-    return dict_.at("/control/spglib_tolerance"_json_pointer).get<double>();
+    static auto const p = "/control/spglib_tolerance"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -880,7 +936,8 @@ config_t::control_t::spglib_tolerance(double spglib_tolerance__)
 auto
 config_t::control_t::verbosity() const -> int
 {
-    return dict_.at("/control/verbosity"_json_pointer).get<int>();
+    static auto const p = "/control/verbosity"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -895,7 +952,8 @@ config_t::control_t::verbosity(int verbosity__)
 auto
 config_t::control_t::verification() const -> int
 {
-    return dict_.at("/control/verification"_json_pointer).get<int>();
+    static auto const p = "/control/verification"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -910,7 +968,8 @@ config_t::control_t::verification(int verification__)
 auto
 config_t::control_t::num_bands_to_print() const -> int
 {
-    return dict_.at("/control/num_bands_to_print"_json_pointer).get<int>();
+    static auto const p = "/control/num_bands_to_print"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -925,7 +984,8 @@ config_t::control_t::num_bands_to_print(int num_bands_to_print__)
 auto
 config_t::control_t::print_stress() const -> bool
 {
-    return dict_.at("/control/print_stress"_json_pointer).get<bool>();
+    static auto const p = "/control/print_stress"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -940,7 +1000,8 @@ config_t::control_t::print_stress(bool print_stress__)
 auto
 config_t::control_t::print_forces() const -> bool
 {
-    return dict_.at("/control/print_forces"_json_pointer).get<bool>();
+    static auto const p = "/control/print_forces"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -955,7 +1016,8 @@ config_t::control_t::print_forces(bool print_forces__)
 auto
 config_t::control_t::print_neighbors() const -> bool
 {
-    return dict_.at("/control/print_neighbors"_json_pointer).get<bool>();
+    static auto const p = "/control/print_neighbors"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -970,7 +1032,8 @@ config_t::control_t::print_neighbors(bool print_neighbors__)
 auto
 config_t::control_t::use_second_variation() const -> bool
 {
-    return dict_.at("/control/use_second_variation"_json_pointer).get<bool>();
+    static auto const p = "/control/use_second_variation"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -985,7 +1048,8 @@ config_t::control_t::use_second_variation(bool use_second_variation__)
 auto
 config_t::control_t::max_atom_chunk_size() const -> int
 {
-    return dict_.at("/control/max_atom_chunk_size"_json_pointer).get<int>();
+    static auto const p = "/control/max_atom_chunk_size"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1000,7 +1064,8 @@ config_t::control_t::max_atom_chunk_size(int max_atom_chunk_size__)
 auto
 config_t::control_t::beta_on_device() const -> bool
 {
-    return dict_.at("/control/beta_on_device"_json_pointer).get<bool>();
+    static auto const p = "/control/beta_on_device"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1015,7 +1080,8 @@ config_t::control_t::beta_on_device(bool beta_on_device__)
 auto
 config_t::control_t::ortho_rf() const -> bool
 {
-    return dict_.at("/control/ortho_rf"_json_pointer).get<bool>();
+    static auto const p = "/control/ortho_rf"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1030,7 +1096,8 @@ config_t::control_t::ortho_rf(bool ortho_rf__)
 auto
 config_t::control_t::save_rf() const -> bool
 {
-    return dict_.at("/control/save_rf"_json_pointer).get<bool>();
+    static auto const p = "/control/save_rf"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1045,7 +1112,8 @@ config_t::control_t::save_rf(bool save_rf__)
 auto
 config_t::control_t::save_wf() const -> bool
 {
-    return dict_.at("/control/save_wf"_json_pointer).get<bool>();
+    static auto const p = "/control/save_wf"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1060,7 +1128,8 @@ config_t::control_t::save_wf(bool save_wf__)
 auto
 config_t::control_t::output() const -> std::string
 {
-    return dict_.at("/control/output"_json_pointer).get<std::string>();
+    static auto const p = "/control/output"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1075,7 +1144,8 @@ config_t::control_t::output(std::string output__)
 auto
 config_t::control_t::gvec_chunk_size() const -> int
 {
-    return dict_.at("/control/gvec_chunk_size"_json_pointer).get<int>();
+    static auto const p = "/control/gvec_chunk_size"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1090,7 +1160,8 @@ config_t::control_t::gvec_chunk_size(int gvec_chunk_size__)
 auto
 config_t::parameters_t::electronic_structure_method() const -> std::string
 {
-    return dict_.at("/parameters/electronic_structure_method"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/electronic_structure_method"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1105,7 +1176,8 @@ config_t::parameters_t::electronic_structure_method(std::string electronic_struc
 auto
 config_t::parameters_t::xc_functionals() const -> std::vector<std::string>
 {
-    return dict_.at("/parameters/xc_functionals"_json_pointer).get<std::vector<std::string>>();
+    static auto const p = "/parameters/xc_functionals"_json_pointer;
+    return dict_.at(p).get<std::vector<std::string>>();
 }
 
 void
@@ -1120,7 +1192,8 @@ config_t::parameters_t::xc_functionals(std::vector<std::string> xc_functionals__
 auto
 config_t::parameters_t::xc_functionals_weight() const -> std::vector<double>
 {
-    return dict_.at("/parameters/xc_functionals_weight"_json_pointer).get<std::vector<double>>();
+    static auto const p = "/parameters/xc_functionals_weight"_json_pointer;
+    return dict_.at(p).get<std::vector<double>>();
 }
 
 void
@@ -1135,7 +1208,8 @@ config_t::parameters_t::xc_functionals_weight(std::vector<double> xc_functionals
 auto
 config_t::parameters_t::core_relativity() const -> std::string
 {
-    return dict_.at("/parameters/core_relativity"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/core_relativity"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1150,7 +1224,8 @@ config_t::parameters_t::core_relativity(std::string core_relativity__)
 auto
 config_t::parameters_t::valence_relativity() const -> std::string
 {
-    return dict_.at("/parameters/valence_relativity"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/valence_relativity"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1165,7 +1240,8 @@ config_t::parameters_t::valence_relativity(std::string valence_relativity__)
 auto
 config_t::parameters_t::num_bands() const -> int
 {
-    return dict_.at("/parameters/num_bands"_json_pointer).get<int>();
+    static auto const p = "/parameters/num_bands"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1180,7 +1256,8 @@ config_t::parameters_t::num_bands(int num_bands__)
 auto
 config_t::parameters_t::num_fv_states() const -> int
 {
-    return dict_.at("/parameters/num_fv_states"_json_pointer).get<int>();
+    static auto const p = "/parameters/num_fv_states"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1195,7 +1272,8 @@ config_t::parameters_t::num_fv_states(int num_fv_states__)
 auto
 config_t::parameters_t::smearing_width() const -> double
 {
-    return dict_.at("/parameters/smearing_width"_json_pointer).get<double>();
+    static auto const p = "/parameters/smearing_width"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1210,7 +1288,8 @@ config_t::parameters_t::smearing_width(double smearing_width__)
 auto
 config_t::parameters_t::smearing() const -> std::string
 {
-    return dict_.at("/parameters/smearing"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/smearing"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1225,7 +1304,8 @@ config_t::parameters_t::smearing(std::string smearing__)
 auto
 config_t::parameters_t::pw_cutoff() const -> double
 {
-    return dict_.at("/parameters/pw_cutoff"_json_pointer).get<double>();
+    static auto const p = "/parameters/pw_cutoff"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1240,7 +1320,8 @@ config_t::parameters_t::pw_cutoff(double pw_cutoff__)
 auto
 config_t::parameters_t::veff_pw_cutoff() const -> double
 {
-    return dict_.at("/parameters/veff_pw_cutoff"_json_pointer).get<double>();
+    static auto const p = "/parameters/veff_pw_cutoff"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1255,7 +1336,8 @@ config_t::parameters_t::veff_pw_cutoff(double veff_pw_cutoff__)
 auto
 config_t::parameters_t::aw_cutoff() const -> double
 {
-    return dict_.at("/parameters/aw_cutoff"_json_pointer).get<double>();
+    static auto const p = "/parameters/aw_cutoff"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1270,7 +1352,8 @@ config_t::parameters_t::aw_cutoff(double aw_cutoff__)
 auto
 config_t::parameters_t::gk_cutoff() const -> double
 {
-    return dict_.at("/parameters/gk_cutoff"_json_pointer).get<double>();
+    static auto const p = "/parameters/gk_cutoff"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1285,7 +1368,8 @@ config_t::parameters_t::gk_cutoff(double gk_cutoff__)
 auto
 config_t::parameters_t::lmax_apw() const -> int
 {
-    return dict_.at("/parameters/lmax_apw"_json_pointer).get<int>();
+    static auto const p = "/parameters/lmax_apw"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1300,7 +1384,8 @@ config_t::parameters_t::lmax_apw(int lmax_apw__)
 auto
 config_t::parameters_t::lmax_rho() const -> int
 {
-    return dict_.at("/parameters/lmax_rho"_json_pointer).get<int>();
+    static auto const p = "/parameters/lmax_rho"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1315,7 +1400,8 @@ config_t::parameters_t::lmax_rho(int lmax_rho__)
 auto
 config_t::parameters_t::lmax_pot() const -> int
 {
-    return dict_.at("/parameters/lmax_pot"_json_pointer).get<int>();
+    static auto const p = "/parameters/lmax_pot"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1330,7 +1416,8 @@ config_t::parameters_t::lmax_pot(int lmax_pot__)
 auto
 config_t::parameters_t::num_mag_dims() const -> int
 {
-    return dict_.at("/parameters/num_mag_dims"_json_pointer).get<int>();
+    static auto const p = "/parameters/num_mag_dims"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1345,7 +1432,8 @@ config_t::parameters_t::num_mag_dims(int num_mag_dims__)
 auto
 config_t::parameters_t::auto_rmt() const -> int
 {
-    return dict_.at("/parameters/auto_rmt"_json_pointer).get<int>();
+    static auto const p = "/parameters/auto_rmt"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1360,7 +1448,8 @@ config_t::parameters_t::auto_rmt(int auto_rmt__)
 auto
 config_t::parameters_t::ngridk() const -> std::array<int, 3>
 {
-    return dict_.at("/parameters/ngridk"_json_pointer).get<std::array<int, 3>>();
+    static auto const p = "/parameters/ngridk"_json_pointer;
+    return dict_.at(p).get<std::array<int, 3>>();
 }
 
 void
@@ -1375,7 +1464,8 @@ config_t::parameters_t::ngridk(std::array<int, 3> ngridk__)
 auto
 config_t::parameters_t::shiftk() const -> std::array<int, 3>
 {
-    return dict_.at("/parameters/shiftk"_json_pointer).get<std::array<int, 3>>();
+    static auto const p = "/parameters/shiftk"_json_pointer;
+    return dict_.at(p).get<std::array<int, 3>>();
 }
 
 void
@@ -1390,7 +1480,8 @@ config_t::parameters_t::shiftk(std::array<int, 3> shiftk__)
 auto
 config_t::parameters_t::vk() const -> std::vector<std::array<double, 3>>
 {
-    return dict_.at("/parameters/vk"_json_pointer).get<std::vector<std::array<double, 3>>>();
+    static auto const p = "/parameters/vk"_json_pointer;
+    return dict_.at(p).get<std::vector<std::array<double, 3>>>();
 }
 
 void
@@ -1405,7 +1496,8 @@ config_t::parameters_t::vk(std::vector<std::array<double, 3>> vk__)
 auto
 config_t::parameters_t::num_dft_iter() const -> int
 {
-    return dict_.at("/parameters/num_dft_iter"_json_pointer).get<int>();
+    static auto const p = "/parameters/num_dft_iter"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1420,7 +1512,8 @@ config_t::parameters_t::num_dft_iter(int num_dft_iter__)
 auto
 config_t::parameters_t::energy_tol() const -> double
 {
-    return dict_.at("/parameters/energy_tol"_json_pointer).get<double>();
+    static auto const p = "/parameters/energy_tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1435,7 +1528,8 @@ config_t::parameters_t::energy_tol(double energy_tol__)
 auto
 config_t::parameters_t::density_tol() const -> double
 {
-    return dict_.at("/parameters/density_tol"_json_pointer).get<double>();
+    static auto const p = "/parameters/density_tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1450,7 +1544,8 @@ config_t::parameters_t::density_tol(double density_tol__)
 auto
 config_t::parameters_t::molecule() const -> bool
 {
-    return dict_.at("/parameters/molecule"_json_pointer).get<bool>();
+    static auto const p = "/parameters/molecule"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1465,7 +1560,8 @@ config_t::parameters_t::molecule(bool molecule__)
 auto
 config_t::parameters_t::gamma_point() const -> bool
 {
-    return dict_.at("/parameters/gamma_point"_json_pointer).get<bool>();
+    static auto const p = "/parameters/gamma_point"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1480,7 +1576,8 @@ config_t::parameters_t::gamma_point(bool gamma_point__)
 auto
 config_t::parameters_t::so_correction() const -> bool
 {
-    return dict_.at("/parameters/so_correction"_json_pointer).get<bool>();
+    static auto const p = "/parameters/so_correction"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1495,7 +1592,8 @@ config_t::parameters_t::so_correction(bool so_correction__)
 auto
 config_t::parameters_t::dftd3_correction() const -> bool
 {
-    return dict_.at("/parameters/dftd3_correction"_json_pointer).get<bool>();
+    static auto const p = "/parameters/dftd3_correction"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1510,7 +1608,8 @@ config_t::parameters_t::dftd3_correction(bool dftd3_correction__)
 auto
 config_t::parameters_t::dftd4_correction() const -> bool
 {
-    return dict_.at("/parameters/dftd4_correction"_json_pointer).get<bool>();
+    static auto const p = "/parameters/dftd4_correction"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1525,7 +1624,8 @@ config_t::parameters_t::dftd4_correction(bool dftd4_correction__)
 auto
 config_t::parameters_t::hubbard_correction() const -> bool
 {
-    return dict_.at("/parameters/hubbard_correction"_json_pointer).get<bool>();
+    static auto const p = "/parameters/hubbard_correction"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1540,7 +1640,8 @@ config_t::parameters_t::hubbard_correction(bool hubbard_correction__)
 auto
 config_t::parameters_t::use_symmetry() const -> bool
 {
-    return dict_.at("/parameters/use_symmetry"_json_pointer).get<bool>();
+    static auto const p = "/parameters/use_symmetry"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1555,7 +1656,8 @@ config_t::parameters_t::use_symmetry(bool use_symmetry__)
 auto
 config_t::parameters_t::use_ibz() const -> bool
 {
-    return dict_.at("/parameters/use_ibz"_json_pointer).get<bool>();
+    static auto const p = "/parameters/use_ibz"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1570,7 +1672,8 @@ config_t::parameters_t::use_ibz(bool use_ibz__)
 auto
 config_t::parameters_t::nn_radius() const -> double
 {
-    return dict_.at("/parameters/nn_radius"_json_pointer).get<double>();
+    static auto const p = "/parameters/nn_radius"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1585,7 +1688,8 @@ config_t::parameters_t::nn_radius(double nn_radius__)
 auto
 config_t::parameters_t::reduce_aux_bf() const -> double
 {
-    return dict_.at("/parameters/reduce_aux_bf"_json_pointer).get<double>();
+    static auto const p = "/parameters/reduce_aux_bf"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1600,7 +1704,8 @@ config_t::parameters_t::reduce_aux_bf(double reduce_aux_bf__)
 auto
 config_t::parameters_t::extra_charge() const -> double
 {
-    return dict_.at("/parameters/extra_charge"_json_pointer).get<double>();
+    static auto const p = "/parameters/extra_charge"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1615,7 +1720,8 @@ config_t::parameters_t::extra_charge(double extra_charge__)
 auto
 config_t::parameters_t::fixed_mag() const -> double
 {
-    return dict_.at("/parameters/fixed_mag"_json_pointer).get<double>();
+    static auto const p = "/parameters/fixed_mag"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1630,7 +1736,8 @@ config_t::parameters_t::fixed_mag(double fixed_mag__)
 auto
 config_t::parameters_t::xc_dens_tre() const -> double
 {
-    return dict_.at("/parameters/xc_dens_tre"_json_pointer).get<double>();
+    static auto const p = "/parameters/xc_dens_tre"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1645,7 +1752,8 @@ config_t::parameters_t::xc_dens_tre(double xc_dens_tre__)
 auto
 config_t::parameters_t::use_scf_correction() const -> bool
 {
-    return dict_.at("/parameters/use_scf_correction"_json_pointer).get<bool>();
+    static auto const p = "/parameters/use_scf_correction"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1660,7 +1768,8 @@ config_t::parameters_t::use_scf_correction(bool use_scf_correction__)
 auto
 config_t::parameters_t::precision_wf() const -> std::string
 {
-    return dict_.at("/parameters/precision_wf"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/precision_wf"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1675,7 +1784,8 @@ config_t::parameters_t::precision_wf(std::string precision_wf__)
 auto
 config_t::parameters_t::precision_hs() const -> std::string
 {
-    return dict_.at("/parameters/precision_hs"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/precision_hs"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1690,7 +1800,8 @@ config_t::parameters_t::precision_hs(std::string precision_hs__)
 auto
 config_t::parameters_t::precision_gs() const -> std::string
 {
-    return dict_.at("/parameters/precision_gs"_json_pointer).get<std::string>();
+    static auto const p = "/parameters/precision_gs"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1705,7 +1816,8 @@ config_t::parameters_t::precision_gs(std::string precision_gs__)
 auto
 config_t::nlcg_t::maxiter() const -> int
 {
-    return dict_.at("/nlcg/maxiter"_json_pointer).get<int>();
+    static auto const p = "/nlcg/maxiter"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1720,7 +1832,8 @@ config_t::nlcg_t::maxiter(int maxiter__)
 auto
 config_t::nlcg_t::restart() const -> int
 {
-    return dict_.at("/nlcg/restart"_json_pointer).get<int>();
+    static auto const p = "/nlcg/restart"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1735,7 +1848,8 @@ config_t::nlcg_t::restart(int restart__)
 auto
 config_t::nlcg_t::tau() const -> double
 {
-    return dict_.at("/nlcg/tau"_json_pointer).get<double>();
+    static auto const p = "/nlcg/tau"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1750,7 +1864,8 @@ config_t::nlcg_t::tau(double tau__)
 auto
 config_t::nlcg_t::T() const -> double
 {
-    return dict_.at("/nlcg/T"_json_pointer).get<double>();
+    static auto const p = "/nlcg/T"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1765,7 +1880,8 @@ config_t::nlcg_t::T(double T__)
 auto
 config_t::nlcg_t::kappa() const -> double
 {
-    return dict_.at("/nlcg/kappa"_json_pointer).get<double>();
+    static auto const p = "/nlcg/kappa"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1780,7 +1896,8 @@ config_t::nlcg_t::kappa(double kappa__)
 auto
 config_t::nlcg_t::tol() const -> double
 {
-    return dict_.at("/nlcg/tol"_json_pointer).get<double>();
+    static auto const p = "/nlcg/tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1795,7 +1912,8 @@ config_t::nlcg_t::tol(double tol__)
 auto
 config_t::nlcg_t::processing_unit() const -> std::string
 {
-    return dict_.at("/nlcg/processing_unit"_json_pointer).get<std::string>();
+    static auto const p = "/nlcg/processing_unit"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1810,7 +1928,8 @@ config_t::nlcg_t::processing_unit(std::string processing_unit__)
 auto
 config_t::vcsqnm_t::initial_step_size() const -> double
 {
-    return dict_.at("/vcsqnm/initial_step_size"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/initial_step_size"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1825,7 +1944,8 @@ config_t::vcsqnm_t::initial_step_size(double initial_step_size__)
 auto
 config_t::vcsqnm_t::nhist_max() const -> int
 {
-    return dict_.at("/vcsqnm/nhist_max"_json_pointer).get<int>();
+    static auto const p = "/vcsqnm/nhist_max"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1840,7 +1960,8 @@ config_t::vcsqnm_t::nhist_max(int nhist_max__)
 auto
 config_t::vcsqnm_t::lattice_weight() const -> double
 {
-    return dict_.at("/vcsqnm/lattice_weight"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/lattice_weight"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1855,7 +1976,8 @@ config_t::vcsqnm_t::lattice_weight(double lattice_weight__)
 auto
 config_t::vcsqnm_t::alpha0() const -> double
 {
-    return dict_.at("/vcsqnm/alpha0"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/alpha0"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1870,7 +1992,8 @@ config_t::vcsqnm_t::alpha0(double alpha0__)
 auto
 config_t::vcsqnm_t::eps_subsp() const -> double
 {
-    return dict_.at("/vcsqnm/eps_subsp"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/eps_subsp"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1885,7 +2008,8 @@ config_t::vcsqnm_t::eps_subsp(double eps_subsp__)
 auto
 config_t::vcsqnm_t::forces_tol() const -> double
 {
-    return dict_.at("/vcsqnm/forces_tol"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/forces_tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1900,7 +2024,8 @@ config_t::vcsqnm_t::forces_tol(double forces_tol__)
 auto
 config_t::vcsqnm_t::stress_tol() const -> double
 {
-    return dict_.at("/vcsqnm/stress_tol"_json_pointer).get<double>();
+    static auto const p = "/vcsqnm/stress_tol"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -1915,7 +2040,8 @@ config_t::vcsqnm_t::stress_tol(double stress_tol__)
 auto
 config_t::vcsqnm_t::num_steps() const -> int
 {
-    return dict_.at("/vcsqnm/num_steps"_json_pointer).get<int>();
+    static auto const p = "/vcsqnm/num_steps"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -1930,7 +2056,8 @@ config_t::vcsqnm_t::num_steps(int num_steps__)
 auto
 config_t::dftd4_t::method() const -> std::string
 {
-    return dict_.at("/dftd4/method"_json_pointer).get<std::string>();
+    static auto const p = "/dftd4/method"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1945,7 +2072,8 @@ config_t::dftd4_t::method(std::string method__)
 auto
 config_t::dftd4_t::damping() const -> std::string
 {
-    return dict_.at("/dftd4/damping"_json_pointer).get<std::string>();
+    static auto const p = "/dftd4/damping"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1960,7 +2088,8 @@ config_t::dftd4_t::damping(std::string damping__)
 auto
 config_t::dftd4_t::damping_values() const -> std::string
 {
-    return dict_.at("/dftd4/damping_values"_json_pointer).get<std::string>();
+    static auto const p = "/dftd4/damping_values"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -1975,7 +2104,8 @@ config_t::dftd4_t::damping_values(std::string damping_values__)
 auto
 config_t::dftd4_t::three_body() const -> bool
 {
-    return dict_.at("/dftd4/three_body"_json_pointer).get<bool>();
+    static auto const p = "/dftd4/three_body"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -1990,7 +2120,8 @@ config_t::dftd4_t::three_body(bool three_body__)
 auto
 config_t::dftd4_t::cutoff_disp2() const -> double
 {
-    return dict_.at("/dftd4/cutoff_disp2"_json_pointer).get<double>();
+    static auto const p = "/dftd4/cutoff_disp2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2005,7 +2136,8 @@ config_t::dftd4_t::cutoff_disp2(double cutoff_disp2__)
 auto
 config_t::dftd4_t::cutoff_disp3() const -> double
 {
-    return dict_.at("/dftd4/cutoff_disp3"_json_pointer).get<double>();
+    static auto const p = "/dftd4/cutoff_disp3"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2020,7 +2152,8 @@ config_t::dftd4_t::cutoff_disp3(double cutoff_disp3__)
 auto
 config_t::dftd4_t::cutoff_cn() const -> double
 {
-    return dict_.at("/dftd4/cutoff_cn"_json_pointer).get<double>();
+    static auto const p = "/dftd4/cutoff_cn"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2035,7 +2168,8 @@ config_t::dftd4_t::cutoff_cn(double cutoff_cn__)
 auto
 config_t::dftd4_t::cutoff_width2() const -> double
 {
-    return dict_.at("/dftd4/cutoff_width2"_json_pointer).get<double>();
+    static auto const p = "/dftd4/cutoff_width2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2050,7 +2184,8 @@ config_t::dftd4_t::cutoff_width2(double cutoff_width2__)
 auto
 config_t::dftd4_t::cutoff_width3() const -> double
 {
-    return dict_.at("/dftd4/cutoff_width3"_json_pointer).get<double>();
+    static auto const p = "/dftd4/cutoff_width3"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2065,7 +2200,8 @@ config_t::dftd4_t::cutoff_width3(double cutoff_width3__)
 auto
 config_t::dftd4_t::parameters_t::enable() const -> bool
 {
-    return dict_.at("/dftd4/parameters/enable"_json_pointer).get<bool>();
+    static auto const p = "/dftd4/parameters/enable"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -2080,7 +2216,8 @@ config_t::dftd4_t::parameters_t::enable(bool enable__)
 auto
 config_t::dftd4_t::parameters_t::s6() const -> double
 {
-    return dict_.at("/dftd4/parameters/s6"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/s6"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2095,7 +2232,8 @@ config_t::dftd4_t::parameters_t::s6(double s6__)
 auto
 config_t::dftd4_t::parameters_t::s8() const -> double
 {
-    return dict_.at("/dftd4/parameters/s8"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/s8"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2110,7 +2248,8 @@ config_t::dftd4_t::parameters_t::s8(double s8__)
 auto
 config_t::dftd4_t::parameters_t::s9() const -> double
 {
-    return dict_.at("/dftd4/parameters/s9"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/s9"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2125,7 +2264,8 @@ config_t::dftd4_t::parameters_t::s9(double s9__)
 auto
 config_t::dftd4_t::parameters_t::rs6() const -> double
 {
-    return dict_.at("/dftd4/parameters/rs6"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/rs6"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2140,7 +2280,8 @@ config_t::dftd4_t::parameters_t::rs6(double rs6__)
 auto
 config_t::dftd4_t::parameters_t::rs8() const -> double
 {
-    return dict_.at("/dftd4/parameters/rs8"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/rs8"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2155,7 +2296,8 @@ config_t::dftd4_t::parameters_t::rs8(double rs8__)
 auto
 config_t::dftd4_t::parameters_t::a1() const -> double
 {
-    return dict_.at("/dftd4/parameters/a1"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/a1"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2170,7 +2312,8 @@ config_t::dftd4_t::parameters_t::a1(double a1__)
 auto
 config_t::dftd4_t::parameters_t::a2() const -> double
 {
-    return dict_.at("/dftd4/parameters/a2"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/a2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2185,7 +2328,8 @@ config_t::dftd4_t::parameters_t::a2(double a2__)
 auto
 config_t::dftd4_t::parameters_t::alp() const -> double
 {
-    return dict_.at("/dftd4/parameters/alp"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/alp"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2200,7 +2344,8 @@ config_t::dftd4_t::parameters_t::alp(double alp__)
 auto
 config_t::dftd4_t::parameters_t::bet() const -> double
 {
-    return dict_.at("/dftd4/parameters/bet"_json_pointer).get<double>();
+    static auto const p = "/dftd4/parameters/bet"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2215,7 +2360,8 @@ config_t::dftd4_t::parameters_t::bet(double bet__)
 auto
 config_t::dftd3_t::three_body() const -> bool
 {
-    return dict_.at("/dftd3/three_body"_json_pointer).get<bool>();
+    static auto const p = "/dftd3/three_body"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -2230,7 +2376,8 @@ config_t::dftd3_t::three_body(bool three_body__)
 auto
 config_t::dftd3_t::cutoff_disp2() const -> double
 {
-    return dict_.at("/dftd3/cutoff_disp2"_json_pointer).get<double>();
+    static auto const p = "/dftd3/cutoff_disp2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2245,7 +2392,8 @@ config_t::dftd3_t::cutoff_disp2(double cutoff_disp2__)
 auto
 config_t::dftd3_t::cutoff_disp3() const -> double
 {
-    return dict_.at("/dftd3/cutoff_disp3"_json_pointer).get<double>();
+    static auto const p = "/dftd3/cutoff_disp3"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2260,7 +2408,8 @@ config_t::dftd3_t::cutoff_disp3(double cutoff_disp3__)
 auto
 config_t::dftd3_t::cutoff_cn() const -> double
 {
-    return dict_.at("/dftd3/cutoff_cn"_json_pointer).get<double>();
+    static auto const p = "/dftd3/cutoff_cn"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2275,7 +2424,8 @@ config_t::dftd3_t::cutoff_cn(double cutoff_cn__)
 auto
 config_t::dftd3_t::cutoff_width2() const -> double
 {
-    return dict_.at("/dftd3/cutoff_width2"_json_pointer).get<double>();
+    static auto const p = "/dftd3/cutoff_width2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2290,7 +2440,8 @@ config_t::dftd3_t::cutoff_width2(double cutoff_width2__)
 auto
 config_t::dftd3_t::cutoff_width3() const -> double
 {
-    return dict_.at("/dftd3/cutoff_width3"_json_pointer).get<double>();
+    static auto const p = "/dftd3/cutoff_width3"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2305,7 +2456,8 @@ config_t::dftd3_t::cutoff_width3(double cutoff_width3__)
 auto
 config_t::dftd3_t::method() const -> std::string
 {
-    return dict_.at("/dftd3/method"_json_pointer).get<std::string>();
+    static auto const p = "/dftd3/method"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -2320,7 +2472,8 @@ config_t::dftd3_t::method(std::string method__)
 auto
 config_t::dftd3_t::damping() const -> std::string
 {
-    return dict_.at("/dftd3/damping"_json_pointer).get<std::string>();
+    static auto const p = "/dftd3/damping"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -2335,7 +2488,8 @@ config_t::dftd3_t::damping(std::string damping__)
 auto
 config_t::dftd3_t::damping_values() const -> std::string
 {
-    return dict_.at("/dftd3/damping_values"_json_pointer).get<std::string>();
+    static auto const p = "/dftd3/damping_values"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -2350,7 +2504,8 @@ config_t::dftd3_t::damping_values(std::string damping_values__)
 auto
 config_t::dftd3_t::parameters_t::s6() const -> double
 {
-    return dict_.at("/dftd3/parameters/s6"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/s6"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2365,7 +2520,8 @@ config_t::dftd3_t::parameters_t::s6(double s6__)
 auto
 config_t::dftd3_t::parameters_t::s8() const -> double
 {
-    return dict_.at("/dftd3/parameters/s8"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/s8"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2380,7 +2536,8 @@ config_t::dftd3_t::parameters_t::s8(double s8__)
 auto
 config_t::dftd3_t::parameters_t::s9() const -> double
 {
-    return dict_.at("/dftd3/parameters/s9"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/s9"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2395,7 +2552,8 @@ config_t::dftd3_t::parameters_t::s9(double s9__)
 auto
 config_t::dftd3_t::parameters_t::rs6() const -> double
 {
-    return dict_.at("/dftd3/parameters/rs6"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/rs6"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2410,7 +2568,8 @@ config_t::dftd3_t::parameters_t::rs6(double rs6__)
 auto
 config_t::dftd3_t::parameters_t::rs8() const -> double
 {
-    return dict_.at("/dftd3/parameters/rs8"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/rs8"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2425,7 +2584,8 @@ config_t::dftd3_t::parameters_t::rs8(double rs8__)
 auto
 config_t::dftd3_t::parameters_t::a1() const -> double
 {
-    return dict_.at("/dftd3/parameters/a1"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/a1"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2440,7 +2600,8 @@ config_t::dftd3_t::parameters_t::a1(double a1__)
 auto
 config_t::dftd3_t::parameters_t::a2() const -> double
 {
-    return dict_.at("/dftd3/parameters/a2"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/a2"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2455,7 +2616,8 @@ config_t::dftd3_t::parameters_t::a2(double a2__)
 auto
 config_t::dftd3_t::parameters_t::alp() const -> double
 {
-    return dict_.at("/dftd3/parameters/alp"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/alp"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2470,7 +2632,8 @@ config_t::dftd3_t::parameters_t::alp(double alp__)
 auto
 config_t::dftd3_t::parameters_t::beta() const -> double
 {
-    return dict_.at("/dftd3/parameters/beta"_json_pointer).get<double>();
+    static auto const p = "/dftd3/parameters/beta"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2485,7 +2648,8 @@ config_t::dftd3_t::parameters_t::beta(double beta__)
 auto
 config_t::hubbard_t::subspace_method() const -> std::string
 {
-    return dict_.at("/hubbard/subspace_method"_json_pointer).get<std::string>();
+    static auto const p = "/hubbard/subspace_method"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
@@ -2500,7 +2664,8 @@ config_t::hubbard_t::subspace_method(std::string subspace_method__)
 auto
 config_t::hubbard_t::simplified() const -> bool
 {
-    return dict_.at("/hubbard/simplified"_json_pointer).get<bool>();
+    static auto const p = "/hubbard/simplified"_json_pointer;
+    return dict_.at(p).get<bool>();
 }
 
 void
@@ -2709,7 +2874,8 @@ config_t::hubbard_t::nonlocal() const -> nonlocal_list_t
 auto
 config_t::hubbard_t::constraint_t::error() const -> double
 {
-    return dict_.at("/hubbard/constraint/error"_json_pointer).get<double>();
+    static auto const p = "/hubbard/constraint/error"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2724,7 +2890,8 @@ config_t::hubbard_t::constraint_t::error(double error__)
 auto
 config_t::hubbard_t::constraint_t::maxiter() const -> int
 {
-    return dict_.at("/hubbard/constraint/maxiter"_json_pointer).get<int>();
+    static auto const p = "/hubbard/constraint/maxiter"_json_pointer;
+    return dict_.at(p).get<int>();
 }
 
 void
@@ -2739,7 +2906,8 @@ config_t::hubbard_t::constraint_t::maxiter(int maxiter__)
 auto
 config_t::hubbard_t::constraint_t::beta_mixing() const -> double
 {
-    return dict_.at("/hubbard/constraint/beta_mixing"_json_pointer).get<double>();
+    static auto const p = "/hubbard/constraint/beta_mixing"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2754,7 +2922,8 @@ config_t::hubbard_t::constraint_t::beta_mixing(double beta_mixing__)
 auto
 config_t::hubbard_t::constraint_t::strength() const -> double
 {
-    return dict_.at("/hubbard/constraint/strength"_json_pointer).get<double>();
+    static auto const p = "/hubbard/constraint/strength"_json_pointer;
+    return dict_.at(p).get<double>();
 }
 
 void
@@ -2769,7 +2938,8 @@ config_t::hubbard_t::constraint_t::strength(double strength__)
 auto
 config_t::hubbard_t::constraint_t::type() const -> std::string
 {
-    return dict_.at("/hubbard/constraint/type"_json_pointer).get<std::string>();
+    static auto const p = "/hubbard/constraint/type"_json_pointer;
+    return dict_.at(p).get<std::string>();
 }
 
 void
