@@ -107,6 +107,17 @@ set(_SOURCES
   )
 
 
+# device kernels of the stacked engine; not a part of _CUSOURCES because there is no ROCm version yet
+if(SIRIUS_USE_CUDA)
+  list(APPEND _CUSOURCES "stacked/backend_cuda.cu")
+elseif(SIRIUS_STACKED_CUDA_STANDIN)
+  # test only: the same source as plain C++ on top of a CPU stand-in for CUDA
+  set(_standin "${PROJECT_SOURCE_DIR}/apps/tests/cuda_standin")
+  list(APPEND _SOURCES "${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp")
+  set_source_files_properties("${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${_standin}")
+endif()
+
   # create library with .cpp, .cu and .f90 sources
 add_library(sirius_cxx "${_SOURCES};${_CUSOURCES};")
 target_compile_features(sirius_cxx PUBLIC cxx_std_17)
@@ -169,6 +180,7 @@ target_compile_definitions(sirius_cxx PUBLIC
   $<$<BOOL:${SIRIUS_USE_ELPA}>:SIRIUS_ELPA>
   $<$<BOOL:${SIRIUS_USE_NLCGLIB}>:SIRIUS_NLCGLIB>
   $<$<BOOL:${SIRIUS_USE_CUDA}>:SIRIUS_GPU SIRIUS_CUDA>
+  $<$<BOOL:${SIRIUS_STACKED_CUDA_STANDIN}>:SIRIUS_STACKED_CUDA_STANDIN>
   $<$<BOOL:${SIRIUS_USE_NVTX}>:SIRIUS_TX>
   $<$<BOOL:${SIRIUS_USE_MAGMA}>:SIRIUS_MAGMA>
   $<$<BOOL:${SIRIUS_USE_ROCM}>:SIRIUS_GPU SIRIUS_ROCM>

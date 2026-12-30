@@ -13,6 +13,7 @@
 
 #include <stdexcept>
 #include "stacked/backend.hpp"
+#include "stacked/backend_cuda.hpp"
 
 namespace sirius::stacked {
 
@@ -23,6 +24,16 @@ make_backend_cpu();
 std::unique_ptr<Backend>
 make_backend(std::string const& name__)
 {
+#if defined(SIRIUS_CUDA) || defined(SIRIUS_STACKED_CUDA_STANDIN)
+    if (name__ == "cuda") {
+        return make_backend_cuda();
+    }
+#endif
+#if defined(SIRIUS_CUDA)
+    if (name__ == "auto" && have_cuda_device()) {
+        return make_backend_cuda();
+    }
+#endif
     if (name__ == "cpu" || name__ == "auto") {
         return make_backend_cpu();
     }
