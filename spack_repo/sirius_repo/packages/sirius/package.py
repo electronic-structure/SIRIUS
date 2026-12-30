@@ -172,6 +172,10 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     conflicts("+rocm", when="@:7.2.0")
 
     conflicts("^libxc@5.0.0")  # known to produce incorrect results
+    conflicts(
+        "^libxc@7.1:7.2.1",
+        msg="libxc 7.1.0 to 7.2.1 gives NaN or wrong results for spin-polarized functionals",
+    )
     conflicts("+single_precision", when="@:7.2.4")
     conflicts("+scalapack", when="^cray-libsci")
 

@@ -13,7 +13,7 @@ gcc-env:
   - libvdwxc@0.5
   - kokkos+serial@4.7.02
   - py-pytest
-  - libxc@7.0.0
+  - libxc@7.2.2
   variants:
   - +cuda
   - cuda_arch=90

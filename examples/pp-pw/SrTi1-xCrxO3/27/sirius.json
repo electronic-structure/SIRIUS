@@ -35,10 +35,10 @@
 
     "unit_cell": {
         "atom_files": {
-            "O": "O.json",
-            "Sr": "Sr.json",
-            "Ti": "Ti.json",
-            "Cr": "Cr.json"
+            "O": "../../pseudos/O.pbe-n-kjpaw_psl.0.1.UPF.json",
+            "Sr": "../../pseudos/Sr_pbe_v1.uspp.F.UPF.json",
+            "Ti": "../../pseudos/ti_pbe_v1.4.uspp.F.UPF.json",
+            "Cr": "../../pseudos/cr_pbe_v1.5.uspp.F.UPF.json"
         },
         "atom_types": ["Sr","O","Ti", "Cr"],
         "atoms": {
