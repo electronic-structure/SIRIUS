@@ -16,6 +16,8 @@
 
 #include "k_point.hpp"
 #include <array>
+#include <optional>
+#include <set>
 
 namespace sirius {
 
@@ -72,6 +74,16 @@ class K_point_set
     create_k_mesh(r3::vector<int> k_grid__, r3::vector<int> k_shift__, int use_symmetry__);
 
     bool initialized_{false};
+
+    /// Parameters of the k-mesh if it was reduced by symmetry.
+    struct reduced_mesh_t
+    {
+        r3::vector<int> k_grid;
+        r3::vector<int> k_shift;
+        /// Rotations (in fractional coordinates) that were used to reduce the mesh.
+        std::set<std::array<int, 9>> rotations;
+    };
+    std::optional<reduced_mesh_t> reduced_mesh_;
 
     /// Return sum of valence eigen-values store in Kpoint<T>.
     template <typename T>
@@ -171,17 +183,11 @@ class K_point_set
     }
 
     /// Update k-points after moving atoms or changing the lattice vectors.
-    void
-    update()
-    {
-        /* update k-points */
-        for (auto it : spl_num_kpoints_) {
-            kpoints_[it.i]->update();
-#if defined(SIRIUS_USE_FP32)
-            kpoints_float_[it.i]->update();
-#endif
-        }
-    }
+    /** If the set is a mesh reduced by symmetry and some of the symmetry operations are lost, the irreducible part of
+     *  the mesh is generated again.
+     *  \return True if the k-points were replaced. In this case the new wave-functions must be initialized. */
+    bool
+    update();
 
     /// Get a list of band energies for a given k-point index.
     template <typename T>

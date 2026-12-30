@@ -201,7 +201,7 @@ class periodic_optimizer
         // cout << "transform lattice vectors" << endl;
         //  transform lattice vectors
         alat_tilde            = alat * lattice_transformer;
-        Eigen::MatrixXd dalat = calc_lattice_derivatices(stress, alat) * lattice_transformer_inv;
+        Eigen::MatrixXd dalat = calc_lattice_derivatices(stress, alat) * lattice_transformer_inv.transpose();
         Eigen::VectorXd qall  = combine_matrices(q, alat_tilde);
         Eigen::VectorXd dqall = combine_matrices(dq, dalat);
 
@@ -287,12 +287,13 @@ class periodic_optimizer
         this->initial_latttice.col(1) = lat_b;
         this->initial_latttice.col(2) = lat_c;
         this->initial_latttice_inv    = initial_latttice.inverse();
-        lattice_transformer.setZero();
-        for (int i = 0; i < 3; i++) {
-            lattice_transformer(i, i) = 1.0 / (initial_latttice.col(i).norm());
-        }
-        lattice_transformer     = lattice_transformer * (w * sqrt(nat));
-        lattice_transformer_inv = lattice_transformer.inverse();
+        /* The lattice variable is the deformation A * A0^{-1} of the initial cell A0, not the lattice vectors divided by
+         * their length. A symmetric stress then gives a deformation of the same symmetry in any cell. With the scaled
+         * lattice vectors this is true only if they are orthogonal: a step under isotropic stress turned a primitive
+         * fcc cell into a rhombohedral one. For orthogonal lattice vectors the two choices differ by a rotation of the
+         * variables, which does not change the steps. */
+        lattice_transformer     = this->initial_latttice_inv * (w * sqrt(nat));
+        lattice_transformer_inv = this->initial_latttice / (w * sqrt(nat));
         this->opt_lattice       = true;
     }
 };
