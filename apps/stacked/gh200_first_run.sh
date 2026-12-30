@@ -292,24 +292,22 @@ PY
     # a stopped run prints its summary too, the rates in it are what counts. The long list is never finished: up to 256
     # crystals are in work at once and the speed is only known after they have been replaced by new ones.
     stop_is_good=1
-    for threads in 72 72,0.25 36 18 1; do
-        # number after the comma: smaller stacks, --min_stack; the default is 0.5
-        min_stack="${threads#*,}"
-        [ "$min_stack" = "$threads" ] && min_stack=0.5
-        threads="${threads%,*}"
+    for way in 72,0.5,keep 72,0.5,default 72,0.25,keep 36,0.5,keep 18,0.5,keep; do
+        # host threads, --min_stack, SIRIUS_STACKED_MALLOC: default - freed memory goes back to the operating system
+        IFS=, read -r threads min_stack memory <<< "$way"
+        export SIRIUS_STACKED_MALLOC=$memory
         if [ $threads -gt "$cores" ]; then
             say "runs with $threads host threads are skipped: only $cores cores"
             continue
         fi
         for n in 64 4096; do
-            [ $n = 64 ] && [ "$threads $min_stack" != "72 0.5" ] && continue
+            [ $n = 64 ] && [ "$way" != "72,0.5,keep" ] && continue
             seconds=$run_seconds
-            [ $threads = 1 ] && seconds=$((run_seconds / 2))
             rm -f "$work/copies_$n.out.jsonl"
             nvidia-smi -i "${gpu:-0}" --query-gpu=utilization.gpu,memory.used,power.draw,clocks.sm --format=csv,noheader,nounits -l 2 \
                 > "$work/smi" 2> /dev/null &
             smi=$!
-            run "stream, $n crystals, $threads host threads, min_stack $min_stack" "$seconds" "$stream" --input="$work/copies_$n.jsonl" \
+            run "stream, $n crystals, $threads host threads, min_stack $min_stack, memory: $memory" "$seconds" "$stream" --input="$work/copies_$n.jsonl" \
                 --output="$work/copies_$n.out.jsonl" --backend=cuda --threads=$threads --min_stack=$min_stack --quiet "${options[@]}"
             kill $smi 2> /dev/null
             wait $smi 2> /dev/null

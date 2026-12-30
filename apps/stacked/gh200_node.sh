@@ -13,7 +13,7 @@ help_text="All four modules of a node with GH200: a node hour costs the same if 
   LOG           name of the log file (default: gh200_node.log)
 
 First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
-  module 0      gh200_first_run.sh, then gh200_stress.sh (3 minutes)
+  module 0      gh200_first_run.sh, then gh200_stress.sh (8 minutes)
   module 1-3    the runs of gh200_compare.sh, two on each: sirius.stream and 1 process of sirius.scf, 4 and 8, 16 and 32
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
@@ -277,7 +277,7 @@ for m in 0 1 2 3; do
             code=$?
             GH200_WORK="$work/stress" STACKED_TEST="$work/part0/test_stacked_backend" \
                 STRESS_MATRICES="${SIRIUS_STACKED_DUMP:-$work/matrices}" \
-                taskset -c "${cores[m]}" "$root/apps/stacked/gh200_stress.sh" "$work/stress.log" &
+                env STRESS_SECONDS="${STRESS_SECONDS:-480}" taskset -c "${cores[m]}" "$root/apps/stacked/gh200_stress.sh" "$work/stress.log" &
             child=$!
             wait $child || code=1
             exit $code

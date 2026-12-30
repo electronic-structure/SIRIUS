@@ -713,6 +713,7 @@ for n in $processes; do
     [ $((num_cores / n)) -gt 16 ] && ways="$ways gpu:8"
     best=""
     best_rate=-1
+    gpu_failed=0
     for w in $ways; do
         name="trial: scf x $n, ${w%:*}"
         [ "${w#*:}" = 0 ] || name="$name, ${w#*:} threads"
@@ -727,6 +728,7 @@ for n in $processes; do
         rate="$(echo "$result" | awk 'NR == 1 {print $1 + 0}')"
         if echo "$result" | grep -q "failed:"; then
             rate=-1
+            [ "${w#*:}" = 0 ] && [ "${w%:*}" = gpu ] && gpu_failed=1
             problem "sirius.scf with $n processes: trial of ${w%:*} has failed"
         fi
         if echo "$result" | grep -q "WARNING:"; then problem "sirius.scf with $n processes has perhaps not used MPS"; fi
@@ -738,6 +740,12 @@ for n in $processes; do
     if [ -z "$best" ]; then
         say "sirius.scf does not work in any way"
         problem "sirius.scf with $n processes: all trials have failed"
+        runs=$((runs - 1))
+        continue
+    fi
+    if [ $gpu_failed = 1 ] && [ -z "$GH200_COMPARE_CPU" ]; then
+        # a comparison with the program on the CPU alone says nothing about the use of the GPU
+        say "SKIPPED: sirius.scf does not work on the GPU"
         runs=$((runs - 1))
         continue
     fi

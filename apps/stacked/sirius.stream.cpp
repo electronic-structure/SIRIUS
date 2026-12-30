@@ -27,8 +27,10 @@
 #include <set>
 #include <thread>
 #include <fcntl.h>
+#include <malloc.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "core/json.hpp"
@@ -702,6 +704,13 @@ compute(Options const& o__, std::set<std::string> const& only__)
             if (s.num_band_calls) {
                 print_phases(s, options);
             }
+            rusage u;
+            if (getrusage(RUSAGE_SELF, &u) == 0) {
+                auto seconds = [](timeval const& t) { return t.tv_sec + 1e-6 * t.tv_usec; };
+                std::cout << "\nhost: " << std::setprecision(1) << seconds(u.ru_utime) << " s in the program, "
+                          << seconds(u.ru_stime) << " s in the operating system, " << u.ru_minflt << " page faults, "
+                          << u.ru_nivcsw << " times a thread had to give up its core";
+            }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]
                       << " reused" << std::endl;
         }
@@ -833,9 +842,25 @@ watch(Options const& o__)
 
 } // namespace
 
+/// Keep freed memory in the program.
+/** By default glibc returns large arrays to the operating system and gets them back again and again. All threads of the
+ *  program share one lock for that. SIRIUS_STACKED_MALLOC=default switches this off to measure the difference. */
+static void
+keep_memory()
+{
+    auto e = std::getenv("SIRIUS_STACKED_MALLOC");
+    if (e && std::string(e) == "default") {
+        return;
+    }
+    /* the largest value that glibc accepts */
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+}
+
 int
 main(int argn, char** argv)
 {
+    keep_memory();
     auto o = parse_options(argn, argv);
     try {
         auto folder = fs::absolute(o.output).parent_path();
