@@ -238,7 +238,8 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
         auto& type = ctx__.unit_cell().atom_type(iat);
         size_t nbf = type.mt_basis_size();
         nproj += nbf * type.num_atoms();
-        if (type.augment()) {
+        /* on the host sums with the augmentation charges are computed without this matrix, see Augmentation_sum */
+        if (type.augment() && ctx__.processing_unit() != device_t::CPU) {
             size_t q = nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
             bytes += q;
             largest = std::max(largest, q);
@@ -248,11 +249,10 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
         size_t ngk = kset__.get<double>(ik)->num_gkvec();
         size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        /* wave-functions exist twice: in SIRIUS and packed for the device */
-        bytes +=
-                ngk * 16 *
-                        (2 * nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
-                ngk * 100;
+        /* Wave-functions are on the host only for forces, stress and a new basis: then twice, in SIRIUS and packed for the
+         * device. Not all crystals do this at the same time. */
+        bytes += ngk * 16 * (nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
+                 ngk * 100;
     }
     /* temporary arrays of the augmentation, forces and stress */
     bytes += largest * nmag;
@@ -371,6 +371,9 @@ Crystal::run_host()
             }
             case phase_t::end_of_scf: {
                 end_of_scf();
+                if (bands_ && !failed_) {
+                    bands_->release_host_wave_functions();
+                }
                 break;
             }
             case phase_t::rebuild: {
@@ -1329,6 +1332,7 @@ Crystal::rebuild()
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     if (wf_from_saved_) {
         bands_->prepare_wave_functions();
+        bands_->release_host_wave_functions();
     } else {
         bands_->prepare_starting_functions();
     }

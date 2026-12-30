@@ -11,6 +11,8 @@
  *  \brief Device data of one crystal.
  */
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include "context/simulation_context.hpp"
 #include "hamiltonian/hamiltonian.hpp"
 #include "hamiltonian/local_operator.hpp"
@@ -792,6 +794,33 @@ Crystal_bands::unpack_wave_functions()
     buf.clear();
     buf.shrink_to_fit();
     c.fetched = false;
+}
+
+void
+Crystal_bands::release_host_wave_functions()
+{
+#if defined(__linux__)
+    /* The arrays belong to the k-points and stay valid. The system takes back whole pages inside of them, which then read as
+     * zeros and get memory again when they are written. The context works on the host only, so this is ordinary memory. */
+    auto& c           = *impl_;
+    auto const page   = static_cast<uintptr_t>(sysconf(_SC_PAGE_SIZE));
+    auto const last_j = wf::band_index(c.num_bands - 1);
+    if (c.ctx.processing_unit() != device_t::CPU) {
+        return;
+    }
+    for (auto& e : c.k) {
+        auto& wf = e.kp->spinor_wave_functions();
+        for (int is = 0; is < c.settings.num_spins; is++) {
+            auto a = reinterpret_cast<uintptr_t>(wf.at(memory_t::host, 0, wf::spin_index(is), wf::band_index(0)));
+            auto b = reinterpret_cast<uintptr_t>(wf.at(memory_t::host, 0, wf::spin_index(is), last_j) + e.ngk);
+            a      = (a + page - 1) / page * page;
+            b      = b / page * page;
+            if (b > a) {
+                madvise(reinterpret_cast<void*>(a), b - a, MADV_DONTNEED);
+            }
+        }
+    }
+#endif
 }
 
 void

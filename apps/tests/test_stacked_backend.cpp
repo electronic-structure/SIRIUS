@@ -1387,6 +1387,8 @@ struct Bench_options
     int kpoints;
     int bands;
     int repeat;
+    /* average side of the FFT box; the number of plane-waves is 0.056 of its volume */
+    int box;
 };
 
 /// Rate of copies between ordinary host memory and the device, in the sizes which the stream uses.
@@ -1430,7 +1432,9 @@ benchmark_copies(Backend& b__, int repeat__)
     }
 }
 
-/// Kernels for crystals of about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors.
+/// Kernels for the job lists of crystals.
+/** The default is about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors. A crystal of 24 to 60 atoms has
+ *  100 to 450 bands and boxes of 64^3 to 96^3 points. */
 static void
 benchmark_stacked(Backend& b__, Bench_options o__)
 {
@@ -1440,6 +1444,21 @@ benchmark_stacked(Backend& b__, Bench_options o__)
     int const nsub = 2 * nb;
     /* boxes of different crystals around 45^3; the sphere is a bit smaller than the box allows as in SIRIUS */
     std::vector<int> sides({45, 48, 40, 45, 50, 45, 48, 45});
+    if (o__.box != 45) {
+        for (auto& n : sides) {
+            n = n * o__.box / 45;
+            /* next number without large prime factors */
+            for (bool good = false; !good; n += !good) {
+                int k = n;
+                for (int p : {2, 3, 5}) {
+                    while (k % p == 0) {
+                        k /= p;
+                    }
+                }
+                good = k == 1;
+            }
+        }
+    }
 
     struct Kpoint
     {
@@ -2639,10 +2658,11 @@ main(int argn, char** argv)
     cmd_args args(argn, argv,
                   {{"backend=", "(string) name of the backend: cpu, cuda or auto"},
                    {"benchmark", "measure apply_local for one job"},
-                   {"bench", "measure job lists of crystals with about 10 atoms"},
+                   {"bench", "measure job lists of crystals, by default with about 10 atoms"},
                    {"crystals=", "(int) number of crystals for --bench (default: 1, 8 and 32, as far as they fit)"},
                    {"kpoints=", "(int) number of k-points for --bench (default: 30)"},
                    {"bands=", "(int) number of bands for --bench (default: 60)"},
+                   {"box=", "(int) side of the FFT box for --bench (default: 45)"},
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
                    {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
                    {"seed=", "(int) random numbers of --stress (default: 42)"},
@@ -2690,7 +2710,7 @@ main(int argn, char** argv)
             for (int c : crystals) {
                 try {
                     benchmark_stacked(*backend, {c, args.value<int>("kpoints", 30), args.value<int>("bands", 60),
-                                                 args.value<int>("repeat", 5)});
+                                                 args.value<int>("repeat", 5), args.value<int>("box", 45)});
                 } catch (std::bad_alloc const&) {
                     std::printf("%i crystals do not fit into the memory\n", c);
                 }

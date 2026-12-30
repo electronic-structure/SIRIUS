@@ -125,6 +125,11 @@ class Crystal_bands
     /// Write fetched wave-functions into the k-point set; does nothing if they were not fetched.
     void
     unpack_wave_functions();
+    /// The wave-functions of the k-point set are not needed any more: give their memory back.
+    /** They are written again by unpack_wave_functions(). Without this they would double the host memory of a crystal with
+     *  many k-points. */
+    void
+    release_host_wave_functions();
     /// Host part of generate_valence() for requests with split = true.
     void
     finish_valence(Density& density__);

@@ -74,6 +74,8 @@ Options:
   --task=NAME           default task: energy (default), relax_atoms, relax_cell
   --backend=NAME        cpu, cuda or auto (default: auto)
   --threads=N           number of host threads (default: all cores available to the process)
+  --omp_threads=N       cores for the host work of one crystal (default 1); 0: more than one, at most 16, if there are
+                        fewer crystals on the device than host threads
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
                         (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
@@ -171,6 +173,8 @@ parse_options(int argn__, char** argv__)
             o.stream.backend = val;
         } else if (key == "--threads") {
             o.stream.num_workers = std::max(1, static_cast<int>(number()));
+        } else if (key == "--omp_threads") {
+            o.stream.omp_threads = std::max(0, static_cast<int>(number()));
         } else if (key == "--stack") {
             using s = Stream_options::stack_t;
             std::map<std::string, s> const m{{"yes", s::yes}, {"no", s::no}, {"auto", s::automatic}};

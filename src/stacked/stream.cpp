@@ -173,6 +173,8 @@ class Stream
     int num_reading_{0};
     int num_active_{0};
     int num_idle_{0};
+    /* cores which are used by the workers */
+    int num_cores_used_{0};
     size_t host_limit_{0};
     /* seconds since the start when the free memory was looked at */
     std::atomic<double> last_trim_{0};
@@ -415,6 +417,23 @@ class Stream
         }
     }
 
+    /// Number of OpenMP threads for the next work of a worker.
+    int
+    num_omp_threads_locked() const
+    {
+        if (options_.omp_threads) {
+            return options_.omp_threads;
+        }
+        int num_ready{1};
+        for (auto& e : items_) {
+            num_ready += !e.in_work && for_host(e);
+        }
+        /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
+        int const part = options_.num_workers / std::max(1, num_active_);
+        int const free = (options_.num_workers - num_cores_used_) / num_ready;
+        return std::max(1, std::min({part, free, 16}));
+    }
+
     /// Host work with the highest priority.
     /** Crystals on the device go first, they feed it. The short step between bands and density goes before all other work:
      *  a stack must come back complete. The rest is done in the order of arrival, such that all crystals advance. */
@@ -614,10 +633,22 @@ class Stream
         }
     }
 
+    /// The other OpenMP threads of a worker: private timer, no record of events, which are shared by all threads.
+    static void
+    prepare_helpers()
+    {
+#pragma omp parallel
+        if (omp_get_thread_num()) {
+            static thread_local rt_graph::Timer timer(1);
+            timer.clear(1000);
+            thread_rtgraph_timer()    = &timer;
+            power::Profile::enabled() = false;
+        }
+    }
+
     void
     worker()
     {
-        omp_set_num_threads(options_.omp_threads);
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
         power::Profile::enabled() = false;
@@ -633,6 +664,7 @@ class Stream
         while (true) {
             Item* item{nullptr};
             bool read{false};
+            int num_threads{1};
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 while (true) {
@@ -670,6 +702,8 @@ class Stream
                 }
                 if (item) {
                     item->in_work = true;
+                    num_threads   = num_omp_threads_locked();
+                    num_cores_used_ += num_threads;
                 }
                 /* there can be more */
                 if (read) {
@@ -700,6 +734,10 @@ class Stream
             }
             bool done{false};
             auto const start = clock_t::now();
+            omp_set_num_threads(num_threads);
+            if (num_threads > 1) {
+                prepare_helpers();
+            }
             {
                 In_work w(item->crystal->id());
                 auto& c = *item->crystal;
@@ -725,7 +763,8 @@ class Stream
             warnings.clear();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                count_locked(&Stream_phase::host_busy, seconds_since(start));
+                count_locked(&Stream_phase::host_busy, num_threads * seconds_since(start));
+                num_cores_used_ -= num_threads;
             }
             put_back({item});
             if (!options_.print_profile) {

@@ -196,6 +196,12 @@ run "time of the kernels, default" 60 env SIRIUS_STACKED_PROFILE=1 "$test_bin" -
 run "time of the kernels, lines and own matrix products" 60 env SIRIUS_STACKED_PROFILE=1 SIRIUS_STACKED_FFT=lines \
     SIRIUS_STACKED_GEMM=native "$test_bin" --no_tests --bench --crystals=32
 run "comparison of versions" 180 "$test_bin" --no_tests --scan
+# crystals with 24 to 60 atoms: rates of large matrices, and how much the stack still helps (1, 8 and 32 k-points)
+for size in "250 72 1" "250 72 8" "250 72 32" "220 84 8" "400 90 1" "400 90 8"; do
+    read -r bands box kpoints <<< "$size"
+    run "benchmark, $bands bands, box $box, $kpoints k-points" 60 "$test_bin" --no_tests --bench --crystals=1 --repeat=2 \
+        --bands="$bands" --box="$box" --kpoints="$kpoints"
+done
 stop_is_good=0
 
 # ---------------------------------------------------------------------------------------------------------- stream
