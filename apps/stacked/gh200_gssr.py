@@ -111,12 +111,12 @@ def line(name, gpu, seconds, count, values, few):
     if few:
         # seconds are missing although the run was long enough
         text = "too short" if seconds < LONG else "NO DATA"
-    print("%-44s %4s %6.0f %5s %s" % (name[:44], gpu, seconds, count, text))
+    print("%-71s %4s %6.0f %5s %s" % (name[:71], gpu, seconds, count, text))
 
 
 def header():
-    print("%-44s %4s %6s %5s %s" % ("", "", "", "used", " ".join("%8s" % t for t, _, _, _ in COLUMNS)))
-    print("%-44s %4s %6s %5s %s" % ("run", "GPU", "s", "s", " ".join("%8s" % u for u in UNITS)))
+    print("%-71s %4s %6s %5s %s" % ("", "", "", "used", " ".join("%8s" % t for t, _, _, _ in COLUMNS)))
+    print("%-71s %4s %6s %5s %s" % ("run", "GPU", "s", "s", " ".join("%8s" % u for u in UNITS)))
 
 
 def check(folder):

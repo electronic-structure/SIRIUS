@@ -40,7 +40,7 @@ for x in $(ldconfig -p 2> /dev/null | awk '/libdcgm\.so/ {print $NF}'); do
 done
 [ -n "$lib" ] || lib="$(search 'libdcgm.so' /usr/lib64 /usr/lib/"$(uname -m)"-linux-gnu /usr/local/lib64 /usr/local/lib)"
 [ -n "$lib" ] || lib="$(search 'libdcgm.so.[34]' /nonexistent)"
-[ -n "$lib" ] || no "libdcgm is not on this node"
+[ -e "$lib" ] || no "libdcgm is not on this node"
 version="$(basename "$(readlink -f "$lib")" | sed -n 's/^libdcgm\.so\.\([0-9][0-9.]*\)$/\1/p')"
 header="$(search dcgm_agent.h ${GH200_DCGM_INCLUDE:+"$GH200_DCGM_INCLUDE"} /usr/include \
     /usr/include/datacenter-gpu-manager-4 /usr/local/include /usr/local/dcgm/include)"
