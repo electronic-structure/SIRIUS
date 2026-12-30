@@ -1249,6 +1249,10 @@ Crystal::restore_wave_functions()
 {
     wf_from_saved_ = false;
     std::vector<Saved_state::K const*> src;
+    /* a look-up in the input is too slow for the loop over G-vectors */
+    int const num_bands   = ctx_->num_bands();
+    int const num_spins   = ctx_->num_spins();
+    int const num_spinors = ctx_->num_spinors();
     for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
         auto vk = kset_->get<double>(ik)->vk();
         Saved_state::K const* found{nullptr};
@@ -1257,7 +1261,7 @@ Crystal::restore_wave_functions()
                 found = &k;
             }
         }
-        if (!found || static_cast<int>(found->wf.size(1)) != ctx_->num_bands()) {
+        if (!found || static_cast<int>(found->wf.size(1)) != num_bands) {
             return;
         }
         src.push_back(found);
@@ -1265,15 +1269,15 @@ Crystal::restore_wave_functions()
     for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
         auto& kp = *kset_->get<double>(ik);
         auto& wf = kp.spinor_wave_functions();
-        for (int is = 0; is < ctx_->num_spins(); is++) {
-            wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, ctx_->num_bands()));
+        for (int is = 0; is < num_spins; is++) {
+            wf.zero(memory_t::host, wf::spin_index(is), wf::band_range(0, num_bands));
         }
         Gvec_lookup lookup(kp.gkvec());
         for (size_t ig = 0; ig < src[ik]->gvec.size(); ig++) {
             int ig1 = lookup(src[ik]->gvec[ig]);
             int ig2 = kp.gkvec().reduced() ? lookup(src[ik]->gvec[ig] * (-1)) : -1;
-            for (int is = 0; is < ctx_->num_spins(); is++) {
-                for (int j = 0; j < ctx_->num_bands(); j++) {
+            for (int is = 0; is < num_spins; is++) {
+                for (int j = 0; j < num_bands; j++) {
                     auto z = src[ik]->wf(ig, j, is);
                     if (ig1 >= 0) {
                         wf.pw_coeffs(ig1, wf::spin_index(is), wf::band_index(j)) = z;
@@ -1285,8 +1289,8 @@ Crystal::restore_wave_functions()
             }
         }
         int i{0};
-        for (int is = 0; is < ctx_->num_spinors(); is++) {
-            for (int j = 0; j < ctx_->num_bands(); j++) {
+        for (int is = 0; is < num_spinors; is++) {
+            for (int j = 0; j < num_bands; j++) {
                 kp.band_energy(j, is, src[ik]->energy[i++]);
             }
         }

@@ -22,6 +22,75 @@
 
 namespace sirius {
 
+/// Contribution of a chunk of beta-projectors on the host.
+/** \f$ \sum_{n} z_{in} \langle \beta_i^{x} | \psi_n \rangle \f$ is computed as
+ *  \f$ \sum_{\bf G} \beta_i^{x*}({\bf G}) W_i({\bf G}) \f$ with \f$ W_i = \sum_{n} z_{in} \psi_n \f$, which doesn't depend on
+ *  the component x of the derivative. */
+template <typename T, typename F>
+void
+add_nonlocal_host(Simulation_context const& ctx__, Beta_projectors_base<T> const& bp_base__, K_point<T>& kp__,
+                  int ichunk__, mdarray<std::complex<real_type<F>>, 2> const* z_beta_phi__,
+                  mdarray<real_type<F>, 2>& collect_res__)
+{
+    auto const& chunk = bp_base__.chunk(ichunk__);
+    auto const& gkvec = kp__.gkvec();
+    int ngk           = gkvec.count();
+    int nx            = bp_base__.num_comp();
+
+    if (!ngk || !chunk.num_beta_) {
+        return;
+    }
+
+    mdarray<std::complex<T>, 2> w({ngk, chunk.num_beta_}, get_memory_pool(memory_t::host));
+
+    for (int ispn = 0; ispn < ctx__.num_spins(); ispn++) {
+        int nbnd = kp__.num_occupied_bands(ispn);
+        if (!nbnd) {
+            continue;
+        }
+        auto const& psi = kp__.spinor_wave_functions().pw_coeffs(wf::spin_index(ispn));
+        auto const& z   = z_beta_phi__[ispn];
+        la::wrap(la::lib_t::blas)
+                .gemm('N', 'T', ngk, chunk.num_beta_, nbnd, &la::constant<std::complex<T>>::one(),
+                      psi.at(memory_t::host), psi.ld(), z.at(memory_t::host), z.ld(),
+                      &la::constant<std::complex<T>>::zero(), w.at(memory_t::host), w.ld());
+
+        #pragma omp parallel for
+        for (int i = 0; i < chunk.num_atoms_; i++) {
+            int ia     = chunk.desc_(beta_desc_idx::ia, i);
+            int offs   = chunk.desc_(beta_desc_idx::offset, i);
+            int offs_t = chunk.desc_(beta_desc_idx::offset_t, i);
+            int nbf    = chunk.desc_(beta_desc_idx::nbf, i);
+            auto phase_k =
+                    std::exp(std::complex<double>(0, twopi * dot(gkvec.vk(), ctx__.unit_cell().atom(ia).position())));
+
+            /* only half of the G-vectors is stored for real wave-functions */
+            std::vector<std::complex<T>> phase(ngk);
+            for (int ig = 0; ig < ngk; ig++) {
+                auto G    = gkvec.gvec(gvec_index_t::local(ig));
+                double s  = (gkvec.reduced() && !(ig == 0 && gkvec.skip_g0())) ? 2 : 1;
+                phase[ig] = static_cast<std::complex<T>>(s * ctx__.gvec_phase_factor(G, ia) * phase_k);
+            }
+            for (int xi = 0; xi < nbf; xi++) {
+                auto* wi = &w(0, offs + xi);
+                for (int ig = 0; ig < ngk; ig++) {
+                    wi[ig] *= phase[ig];
+                }
+                auto const* pw = reinterpret_cast<T const*>(wi);
+                for (int x = 0; x < nx; x++) {
+                    auto const* pb = reinterpret_cast<T const*>(&bp_base__.pw_coeffs_t(0, offs_t + xi, x));
+                    T sum{0};
+                    #pragma omp simd reduction(+ : sum)
+                    for (int ig = 0; ig < 2 * ngk; ig++) {
+                        sum += pb[ig] * pw[ig];
+                    }
+                    collect_res__(x, ia) += sum;
+                }
+            }
+        }
+    }
+}
+
 /** \tparam T  Precision type of the wave-functions */
 template <typename T, typename F>
 void
@@ -135,6 +204,12 @@ add_k_point_contribution_nonlocal(Potential& potential__, Beta_projectors_base<T
                     }
                 }
             }
+        }
+
+        if (is_host_memory(mt) && kp__.comm().size() == 1) {
+            /* one matrix product instead of one for each component */
+            add_nonlocal_host<T, F>(ctx, bp_base__, kp__, icnk, z_beta_phi, collect_res__);
+            continue;
         }
 
         for (int x = 0; x < bp_base__.num_comp(); x++) {

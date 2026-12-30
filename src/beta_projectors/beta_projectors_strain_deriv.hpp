@@ -123,6 +123,12 @@ class Beta_projectors_strain_deriv : public Beta_projectors_base<T>
 
         this->pw_coeffs_t_.zero(memory_t::host);
 
+        /* (-i)^l * 4 * pi / sqrt(omega) */
+        std::vector<std::complex<double>> zl(lmax + 1);
+        for (int l = 0; l <= lmax; l++) {
+            zl[l] = std::pow(std::complex<double>(0, -1), l) * fourpi / std::sqrt(uc.omega());
+        }
+
         /* compute d <G+k|beta> / d epsilon_{mu, nu} */
         #pragma omp parallel for schedule(static)
         for (int igkloc = 0; igkloc < this->num_gkvec_loc(); igkloc++) {
@@ -147,14 +153,12 @@ class Beta_projectors_strain_deriv : public Beta_projectors_base<T>
                             int lm    = atom_type.indexb(xi).lm;
                             int idxrf = atom_type.indexb(xi).idxrf;
 
-                            auto z = std::pow(std::complex<double>(0, -1), l) * fourpi / std::sqrt(uc.omega());
-
                             auto d1 = ri0(idxrf) * (-gvc[mu] * rlm_dg(lm, nu, igkloc) - p * rlm_g(lm, igkloc));
 
                             auto d2 = ri1(idxrf) * rlm_g(lm, igkloc) * (-gvc[mu] * gvc[nu] * inv_len);
 
                             this->pw_coeffs_t_(igkloc, offset_t[atom_type.id()] + xi, mu + nu * 3) =
-                                    static_cast<std::complex<T>>(z * (d1 + d2));
+                                    static_cast<std::complex<T>>(zl[l] * (d1 + d2));
                         }
                     }
                 }
