@@ -536,12 +536,16 @@ struct Scf
     }
 
     void
-    update(int max_iter__)
+    update(int max_iter__, bool stacked__ = true)
     {
         auto& ctx  = *c.ctx;
         auto& itso = ctx.cfg().iterative_solver();
         auto& rho  = c.dft->density();
-        rho.generate_from_smooth_valence(*c.kset, ctx.use_symmetry());
+        if (stacked__) {
+            rho.generate_from_smooth_valence(*c.kset, ctx.use_symmetry());
+        } else {
+            rho.generate<double>(*c.kset, nullptr, ctx.use_symmetry(), true, true);
+        }
         double e1 = energy_potential(rho, c.dft->potential());
         Density rho1(ctx);
         copy(rho, rho1);
@@ -624,6 +628,26 @@ run_scf(std::vector<std::unique_ptr<Scf>>& scf__, Backend& backend__)
     }
 }
 
+/// Time of the band problems in the same loop with the normal solver.
+static double
+time_normal_scf(Scf& s__)
+{
+    double t{0};
+    auto& ctx = *s__.c.ctx;
+    while (!s__.converged) {
+        double t0 = now();
+        Hamiltonian0<double> H0(s__.c.dft->potential());
+        if (s__.num_iter == 0) {
+            initialize_subspace(*s__.c.kset, H0);
+        }
+        sirius::diagonalize<double, double>(H0, *s__.c.kset, s__.tol, ctx.cfg().iterative_solver().num_steps());
+        t += now() - t0;
+        s__.c.kset->find_band_occupancies<double>();
+        s__.update(ctx.cfg().parameters().num_dft_iter(), false);
+    }
+    return t;
+}
+
 static void
 test_scf(std::vector<std::string> const& fname__, json const& change__, Backend& backend__, bool skip_normal__)
 {
@@ -638,6 +662,28 @@ test_scf(std::vector<std::string> const& fname__, json const& change__, Backend&
         std::printf("%s stacked: energy %.10f, SCF steps %3i, H applied %7li, seconds: bands %.2f density %.2f %s\n",
                     s.c.label.c_str(), s.etot, s.num_iter, static_cast<long>(s.num_h), t[0], t[1], s.error.c_str());
         std::fflush(stdout);
+        /* orthogonality of wave-functions is reused between the steps, check that errors do not grow */
+        double diff{0};
+        auto& c = s.bands->impl();
+        for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
+            for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
+                int m = c.problem_size(ik).m;
+                int n = c.num_bands;
+                std::vector<complex_t> psi(m * n), hpsi(m * n), spsi(m * n);
+                backend__.copy_to_host(psi.data(), c.psi_ptr(ik, ispn), psi.size() * sizeof(complex_t));
+                stacked::apply_h_s(*s.bands, ik, ispn, n, psi.data(), hpsi.data(), spsi.data());
+                for (int i = 0; i < n; i++) {
+                    for (int j = 0; j < n; j++) {
+                        complex_t z{i == j ? -1.0 : 0.0, 0};
+                        for (int l = 0; l < m; l++) {
+                            z += std::conj(psi[l + m * i]) * spsi[l + m * j];
+                        }
+                        diff = std::max(diff, std::abs(z));
+                    }
+                }
+            }
+        }
+        report("orthogonality of wave-functions", diff, 1e-10);
         alone.push_back(s.etot);
         alone_iter.push_back(s.num_iter);
         num_failed += !s.error.empty();
@@ -650,6 +696,9 @@ test_scf(std::vector<std::string> const& fname__, json const& change__, Backend&
             int n  = r.contains("num_scf_iterations") ? r["num_scf_iterations"].get<int>() + 1 : -1;
             std::printf("%s normal : energy %.10f, SCF steps %3i, H applied %7i\n", c.label.c_str(),
                         c.dft->total_energy(), n, c.ctx->num_loc_op_applied());
+            Scf n1(f, change__, backend__);
+            double tn = time_normal_scf(n1);
+            std::printf("  seconds for band problems: %.2f normal, %.2f stacked\n", tn, t[0]);
             report("total energy", std::abs(c.dft->total_energy() - s.etot), std::max(1e-6, 10 * p.energy_tol()));
         }
     }
@@ -728,6 +777,7 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
     auto reset = [&]() {
         for (size_t i = 0; i < bands.size(); i++) {
             bands[i].impl().psi.upload(start[i].data());
+            bands[i].impl().invalidate_projections();
         }
     };
     std::vector<std::string> error;

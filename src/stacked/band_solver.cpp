@@ -226,7 +226,8 @@ struct Problem
     /* orthogonalization */
     int num_pass{0};
     bool again{false};
-    int info{0};
+    /* new functions are known to be orthonormal, and their projections are known too */
+    bool orthonormal{false};
     int num_fill{0};
     size_t exchange{0};
 
@@ -472,7 +473,7 @@ class Stacked_solver
         Problems todo;
         for (auto p : list__) {
             p->num_pass = 0;
-            if (p->n) {
+            if (p->n && !p->orthonormal) {
                 todo.push_back(p);
             }
         }
@@ -646,7 +647,8 @@ class Stacked_solver
             Problems missing;
             for (auto p : todo) {
                 p->N += p->n;
-                p->n = 0;
+                p->n           = 0;
+                p->orthonormal = false;
                 if (p->N < p->nb) {
                     if (++p->num_fill > 4) {
                         p->fail("failed to find enough linearly independent functions");
@@ -939,7 +941,8 @@ class Stacked_solver
                     copy.push_back(make_copy(p->np, p->bphi, p->np, p->L, bpsi, p->np));
                 }
             }
-            kd.becp_valid[p->ispn] = true;
+            kd.becp_valid[p->ispn]  = true;
+            kd.orthonormal[p->ispn] = true;
             for (int j = 0; j < p->nb; j++) {
                 kd.kp->band_energy(j, p->ispn, init_ ? 0 : p->eval[j]);
             }
@@ -1168,7 +1171,16 @@ class Stacked_solver
                 if (!init_ && !entered.empty()) {
                     std::vector<Copy_job> copy;
                     for (auto p : entered) {
-                        copy.push_back(make_copy(p->m, p->g->c->psi_ptr(p->g->ik, p->ispn), p->m, p->nb, p->phi, p->m));
+                        auto& c = *p->g->c;
+                        copy.push_back(make_copy(p->m, c.psi_ptr(p->g->ik, p->ispn), p->m, p->nb, p->phi, p->m));
+                        /* In the same geometry the wave-functions of the previous call are still orthonormal. They are
+                           orthogonalized from time to time to stop the accumulation of rounding errors. */
+                        auto& kd       = c.k[p->g->ik];
+                        p->orthonormal = kd.orthonormal[p->ispn] && ++kd.num_reused[p->ispn] % 16;
+                        if (p->orthonormal && p->np) {
+                            copy.push_back(
+                                    make_copy(p->np, c.becp_ptr(p->g->ik, p->ispn), p->np, p->nb, p->bphi, p->np));
+                        }
                     }
                     b_.copy(copy);
                 }
