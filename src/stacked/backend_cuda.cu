@@ -1412,8 +1412,19 @@ class Backend_cuda : public Backend
         /* error code of the library if it has refused the call; size of the batch */
         std::vector<int> library_error(num, 0);
         std::vector<int> batch(num, 0);
-        /* host work space must live until the device is done */
-        std::vector<std::unique_ptr<char[]>> host_work;
+        /* host work space must live until the device is done, also if something below throws */
+        struct Host_work
+        {
+            Backend_cuda& b;
+            std::vector<std::unique_ptr<char[]>> list;
+            bool in_use{true};
+            ~Host_work()
+            {
+                if (in_use && !list.empty()) {
+                    cudaStreamSynchronize(b.stream_);
+                }
+            }
+        } host_work{*this, {}};
 
         size_t const mark = work_used_;
         size_t w_pos{0};
@@ -1443,8 +1454,8 @@ class Backend_cuda : public Backend
             void* const dev_work = work_allocate(std::max<size_t>(lwork.first, 16));
             /* the library may use it when the device comes to this call, therefore each call gets its own */
             auto new_host_work = [&]() {
-                host_work.emplace_back(new char[std::max<size_t>(lwork.second, 16)]);
-                return host_work.back().get();
+                host_work.list.emplace_back(new char[std::max<size_t>(lwork.second, 16)]);
+                return host_work.list.back().get();
             };
 
             Descriptors descr(*this, Descriptors::bytes<Eig_item>(count) + Descriptors::bytes<int>(count + 1));
@@ -1514,6 +1525,7 @@ class Backend_cuda : public Backend
         }
 
         char const* h       = this->fetch(result, result_bytes);
+        host_work.in_use    = false;
         double const* h_w   = reinterpret_cast<double const*>(h);
         double const* h_nrm = h_w + num_eval;
         int const* h_status = reinterpret_cast<int const*>(h_nrm + 2 * num);

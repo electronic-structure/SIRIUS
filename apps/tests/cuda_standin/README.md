@@ -26,5 +26,6 @@ What is checked, because the real thing would fail or be undefined:
 
 Other variables: `CUDA_STANDIN_MEMORY` (size of the device in MB, default 2048), `CUDA_STANDIN_CHECK=1` (look for host
 pointers in kernel arguments and descriptors), `CUDA_STANDIN_SYEV_FAIL=n` (every n-th matrix of a batched solver fails),
-`CUDA_STANDIN_SYEVD_FAIL=n` (every n-th call of the solver for one matrix fails), `CUDA_STANDIN_SYEV_REFUSE=1` (the
+`CUDA_STANDIN_LAUNCH_FAIL=n` (one of n launches fails, at random: the engine then repeats the work for each crystal
+alone), `CUDA_STANDIN_SYEVD_FAIL=n` (every n-th call of the solver for one matrix fails), `CUDA_STANDIN_SYEV_REFUSE=1` (the
 batched solver returns an error code).

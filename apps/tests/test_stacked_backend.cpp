@@ -26,6 +26,7 @@
 /* only the CUDA backend and this file, no other part of SIRIUS; see src/stacked/README.md */
 #include "core/cmd_args.hpp"
 #include "stacked/backend_cuda.hpp"
+#include "stacked/failed_matrix.hpp"
 namespace sirius {
 static void
 initialize(bool)
@@ -47,6 +48,7 @@ make_backend(std::string const&)
 #else
 #include "sirius.hpp"
 #include "stacked/backend.hpp"
+#include "stacked/failed_matrix.hpp"
 #endif
 
 using namespace sirius;
@@ -1606,6 +1608,107 @@ benchmark_stacked(Backend& b__, Bench_options o__)
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* large stacks again and again */
 
+/// Eigen-values of a Hermitian matrix with the Jacobi method: slow, simple and independent of any library.
+static std::vector<double>
+host_eigen_values(std::vector<complex_t> a__, int n__)
+{
+    auto a = [&](int i, int j) -> complex_t& { return a__[i + static_cast<size_t>(n__) * j]; };
+    for (int j = 0; j < n__; j++) {
+        a(j, j) = a(j, j).real();
+        for (int i = 0; i < j; i++) {
+            a(j, i) = std::conj(a(i, j));
+        }
+    }
+    double norm{0};
+    for (auto z : a__) {
+        norm += std::norm(z);
+    }
+    for (int sweep = 0; sweep < 60; sweep++) {
+        double off{0};
+        for (int q = 1; q < n__; q++) {
+            for (int p = 0; p < q; p++) {
+                double const r = std::abs(a(p, q));
+                off += r * r;
+                if (r == 0) {
+                    continue;
+                }
+                complex_t const phase = a(p, q) / r;
+                double const theta    = (a(q, q).real() - a(p, p).real()) / (2 * r);
+                double const t        = (theta >= 0 ? 1 : -1) / (std::abs(theta) + std::hypot(theta, 1.0));
+                double const c        = 1 / std::hypot(t, 1.0);
+                complex_t const s     = t * c * phase;
+                /* columns, then rows */
+                for (int i = 0; i < n__; i++) {
+                    complex_t const x = a(i, p), y = a(i, q);
+                    a(i, p) = c * x - std::conj(s) * y;
+                    a(i, q) = s * x + c * y;
+                }
+                for (int i = 0; i < n__; i++) {
+                    complex_t const x = a(p, i), y = a(q, i);
+                    a(p, i) = c * x - s * y;
+                    a(q, i) = std::conj(s) * x + c * y;
+                }
+            }
+        }
+        if (!(off > 1e-30 * norm)) {
+            break;
+        }
+    }
+    std::vector<double> e(n__);
+    for (int i = 0; i < n__; i++) {
+        e[i] = a(i, i).real();
+    }
+    std::sort(e.begin(), e.end());
+    return e;
+}
+
+/// Solve a matrix alone or in a stack of copies and compare with the host; returns a short text.
+static std::string
+solve_alone(Backend& b__, std::vector<complex_t> const& a__, int n__, int num_copies__ = 1)
+{
+    std::vector<std::unique_ptr<Pair<complex_t>>> a;
+    std::vector<Heevd_job> jobs(num_copies__);
+    for (auto& e : jobs) {
+        a.push_back(std::make_unique<Pair<complex_t>>(b__, a__));
+        e.n = e.lda = n__;
+        e.a         = a.back()->d.data();
+    }
+    b__.heevd(jobs);
+    auto const ref = host_eigen_values(a__, n__);
+    int num{0};
+    double diff{0};
+    std::string message;
+    for (auto& e : jobs) {
+        if (e.info) {
+            message = num++ ? message : e.message;
+        } else {
+            diff = std::max(diff, max_diff(e.eval, ref));
+        }
+    }
+    char s[200];
+    std::snprintf(s, sizeof(s), "%i of %i fail, largest difference to the host %.1e, eigen-values from %.6f to %.6f ",
+                  num, num_copies__, diff, ref.front(), ref.back());
+    return s + message;
+}
+
+/// Repeat a matrix from a file: alone and in a large stack of copies.
+static void
+test_matrix(Backend& b__, std::string const& name__, int stack__)
+{
+    std::vector<complex_t> a;
+    int const n = read_matrix(name__, a);
+    if (!n) {
+        std::printf("can't read %s\n", name__.c_str());
+        num_failed++;
+        return;
+    }
+    std::printf("%s, n = %i\n  alone: %s\n", name__.c_str(), n, solve_alone(b__, a, n).c_str());
+    std::printf("  stack: %s\n", solve_alone(b__, a, n, stack__).c_str());
+    auto s = b__.stats();
+    std::printf("  %lld matrices were repeated one by one, %lld failed again. %s\n", (long long)s.num_eig_repeated,
+                (long long)s.num_eig_failed, s.first_eig_repeated.c_str());
+}
+
 /// Matrix like that of a subspace after a restart at a k-point of high symmetry.
 /** Ritz values are on the diagonal, many of them are equal; the new functions are coupled to them by numbers between
  *  1e-2 and 1e-18 or by zeros. The upper triangle is the one which the solver takes. */
@@ -1720,6 +1823,7 @@ stress(Backend& b__, double max_seconds__, int stack__)
 
     int64_t num_calls{0};
     int64_t num_info{0};
+    int64_t num_bad_stacks{0};
     double worst{0};
     double worst_hpsi{0};
     int num_guard{0};
@@ -1763,15 +1867,45 @@ stress(Backend& b__, double max_seconds__, int stack__)
                     jobs[i].a               = z.data() + offset[i];
                 }
                 b__.copy(copy);
+                auto again    = jobs;
+                auto const s0 = b__.stats();
                 b__.heevd(jobs);
+                auto const s1   = b__.stats();
+                bool const good = std::all_of(jobs.begin(), jobs.end(), [](Heevd_job const& j) { return j.info == 0; });
+                if (s1.num_eig_repeated != s0.num_eig_repeated || !good) {
+                    num_bad_stacks++;
+                }
+                if (!good && num_info < 5) {
+                    /* the matrix alone and on the host, then the same stack once more */
+                    int i = 0;
+                    while (!jobs[i].info) {
+                        i++;
+                    }
+                    auto const& m = matrices[id[i]];
+                    std::printf("heevd failed: matrix %i, %s\n", id[i], jobs[i].message.c_str());
+                    auto file = save_failed_matrix(m.a->h, m.n, "upper triangle is used; " + jobs[i].message);
+                    std::printf("  saved as %s\n",
+                                file.empty() ? "nothing, SIRIUS_STACKED_DUMP is not set" : file.c_str());
+                    std::printf("  alone: %s\n", solve_alone(b__, m.a->h, m.n).c_str());
+                    b__.copy(copy);
+                    b__.heevd(again);
+                    int num_again =
+                            std::count_if(again.begin(), again.end(), [](Heevd_job const& j) { return j.info != 0; });
+                    std::printf("  the same stack again: %i fail, this one %s\n", num_again,
+                                again[i].info ? again[i].message.c_str() : "works");
+                    /* the check below needs eigen-values and eigen-vectors of the same solution */
+                    for (int k = 0; k < num; k++) {
+                        int const info = jobs[k].info;
+                        jobs[k]        = again[k];
+                        jobs[k].info   = info ? info : again[k].info;
+                    }
+                }
                 std::vector<Gemm_job> mult;
                 std::vector<Residual_job> check;
                 for (int i = 0; i < num; i++) {
                     auto& m = matrices[id[i]];
                     if (jobs[i].info) {
-                        if (num_info++ < 5) {
-                            std::printf("heevd failed: %s\n", jobs[i].message.c_str());
-                        }
+                        num_info++;
                         continue;
                     }
                     Gemm_job g;
@@ -1909,6 +2043,7 @@ stress(Backend& b__, double max_seconds__, int stack__)
                 seconds(), (long long)eig.num);
     std::printf("eigen-solver: %lld matrices were repeated one by one, %lld failed again. %s\n",
                 (long long)s.num_eig_repeated, (long long)s.num_eig_failed, s.first_eig_repeated.c_str());
+    std::printf("eigen-solver: this happened in %lld of the stacks\n", (long long)num_bad_stacks);
     std::printf("eigen-solver: %lld answers differ from the first one, at most by %.2e\n", (long long)eig.num_different,
                 eig.diff);
     report("stress, failures of heevd", num_info, 0);
@@ -2281,6 +2416,7 @@ main(int argn, char** argv)
                    {"bands=", "(int) number of bands for --bench (default: 60)"},
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
                    {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
+                   {"matrix=", "(string) file of a matrix which has failed, see SIRIUS_STACKED_DUMP: solve it again"},
                    {"stack=", "(int) largest number of jobs in a stack of --stress (default: 1500)"},
                    {"scan", "compare the versions of the kernels for many sizes"},
                    {"scan_small", "the same with a few small sizes, to see that everything runs"},
@@ -2305,6 +2441,9 @@ main(int argn, char** argv)
             auto s = backend->stats();
             std::printf("jobs: %lld, transforms: %lld, launches: %lld, waits: %lld\n", (long long)s.num_jobs,
                         (long long)s.num_fft, (long long)s.num_device_calls, (long long)s.num_waits);
+        }
+        if (args.exist("matrix")) {
+            test_matrix(*backend, args.value<std::string>("matrix"), args.value<int>("stack", 1500));
         }
         if (args.exist("stress")) {
             stress(*backend, args.value<double>("stress"), args.value<int>("stack", 1500));

@@ -142,6 +142,10 @@ scan_for_host_pointers(void const*, size_t, char const*);
 int
 thread_order();
 
+/// True if this launch has to fail without a reason, see CUDA_STANDIN_LAUNCH_FAIL.
+bool
+refuse_launch();
+
 inline void
 make_order(std::vector<int>& order__, int n__, unsigned seed__)
 {
@@ -184,6 +188,9 @@ launch(cudaStream_t stream__, K const& k__, int num_blocks__, size_t shared_byte
     /* limits of H100 */
     if (num_blocks__ <= 0 || K::num_threads > 1024 || shared_bytes__ > shared_memory_limit<K>() || sizeof(K) > 4096) {
         fail(cudaErrorInvalidConfiguration, "launch of a kernel");
+        return;
+    }
+    if (refuse_launch()) {
         return;
     }
     scan_for_host_pointers(&k__, sizeof(K), "arguments of a kernel");

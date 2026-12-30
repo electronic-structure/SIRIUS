@@ -23,6 +23,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -30,6 +31,7 @@
 #include <set>
 #include "context/simulation_context.hpp"
 #include "stacked/crystal_bands_impl.hpp"
+#include "stacked/failed_matrix.hpp"
 
 namespace sirius::stacked {
 
@@ -639,6 +641,77 @@ class Stacked_solver
         return s.str();
     }
 
+    /// What happens if the matrix which has failed is solved again: alone, in the same stack and on the host?
+    /** The matrices of the subspace are still there, only their copies were destroyed. Nothing else is changed. */
+    std::string
+    solve_again(Problems const& list__, Problem const* failed__)
+    {
+        std::stringstream s;
+        auto source = [](Problem const& p) { return p.hmlt + p.L + static_cast<size_t>(p.cap) * p.L; };
+        auto run    = [&](Problems const& list) {
+            size_t total{0};
+            for (auto p : list) {
+                total += align(static_cast<size_t>(p->N - p->L) * (p->N - p->L));
+            }
+            Device_array<complex_t> a(b_, total);
+            std::vector<Copy_job> copy;
+            std::vector<Heevd_job> jobs;
+            total = 0;
+            for (auto p : list) {
+                int const n = p->N - p->L;
+                Heevd_job j;
+                j.n = j.lda = n;
+                j.a         = a.data() + total;
+                total += align(static_cast<size_t>(n) * n);
+                copy.push_back(make_copy(n, source(*p), p->cap, n, j.a, n));
+                jobs.push_back(j);
+            }
+            b_.copy(copy);
+            b_.heevd(jobs);
+            int num_failed{0};
+            for (size_t i = 0; i < list.size(); i++) {
+                num_failed += jobs[i].info != 0;
+                if (list[i] == failed__) {
+                    s << (jobs[i].info ? "fails again (" + jobs[i].message + ")" : std::string("works"));
+                }
+            }
+            s << ", " << num_failed << " of " << list.size() << " fail";
+        };
+        auto guarded = [&](char const* name, auto&& f) {
+            s << "; " << name << ": ";
+            try {
+                f();
+            } catch (std::exception const& e) {
+                s << e.what();
+            }
+        };
+        s << "solved again";
+        guarded("alone", [&]() { run({const_cast<Problem*>(failed__)}); });
+        guarded("the same stack", [&]() { run(list__); });
+        int const n = failed__->N - failed__->L;
+        std::vector<complex_t> h(static_cast<size_t>(n) * n);
+        guarded("on the host", [&]() {
+            Device_array<complex_t> a(b_, h.size());
+            b_.copy({make_copy(n, source(*failed__), failed__->cap, n, a.data(), n)});
+            a.download(h.data());
+            auto x = h;
+            std::vector<Heevd_job> job(1);
+            job[0].n = job[0].lda = n;
+            job[0].a              = x.data();
+            make_backend("cpu")->heevd(job);
+            if (job[0].info) {
+                s << "fails, " << job[0].message;
+            } else {
+                s << "works, eigen-values from " << job[0].eval.front() << " to " << job[0].eval.back();
+            }
+        });
+        auto file = save_failed_matrix(h, n, "upper triangle is used; " + s.str());
+        if (!file.empty()) {
+            s << "; saved as " << file.substr(file.rfind('/') + 1);
+        }
+        return s.str();
+    }
+
     /// Add new functions, stored behind the subspace, to the subspace and diagonalize the Hamiltonian in it.
     void
     expand(Problems list__)
@@ -730,8 +803,9 @@ class Stacked_solver
         }
         b_.copy(copy);
         b_.heevd(heevd);
-        /* the description takes time, one is enough */
-        bool described{false};
+        /* the description takes time: one for each call is enough, and not again and again if everything fails */
+        static std::atomic<int> num_described{0};
+        bool described = num_described >= 20;
         for (size_t i = 0; i < heevd.size(); i++) {
             auto p  = list__[i];
             auto& e = heevd[i].eval;
@@ -739,7 +813,9 @@ class Stacked_solver
                 p->fail("failed to diagonalize the Hamiltonian matrix");
                 if (!described) {
                     described = true;
-                    p->g->req->error += ": " + heevd[i].message + "; " + this->describe(*p, list__.size());
+                    num_described++;
+                    p->g->req->error += ": " + heevd[i].message + "; " + this->describe(*p, list__.size()) + "; " +
+                                        this->solve_again(list__, p);
                 }
                 continue;
             }
@@ -996,8 +1072,9 @@ class Stacked_solver
                     copy.push_back(make_copy(p->np, p->bphi, p->np, p->L, bpsi, p->np));
                 }
             }
-            kd.becp_valid[p->ispn]  = true;
-            kd.orthonormal[p->ispn] = true;
+            /* if something throws below, a part of the arrays is old and a part is new */
+            kd.becp_valid[p->ispn]  = false;
+            kd.orthonormal[p->ispn] = false;
             for (int j = 0; j < p->nb; j++) {
                 kd.kp->band_energy(j, p->ispn, init_ ? 0 : p->eval[j]);
             }
@@ -1005,6 +1082,11 @@ class Stacked_solver
         b_.gemm(rotate);
         if (!copy.empty()) {
             b_.copy(copy);
+        }
+        for (auto p : list__) {
+            auto& kd                = p->g->c->k[p->g->ik];
+            kd.becp_valid[p->ispn]  = true;
+            kd.orthonormal[p->ispn] = true;
         }
     }
 

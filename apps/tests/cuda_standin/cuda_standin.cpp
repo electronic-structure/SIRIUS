@@ -192,6 +192,20 @@ fail(cudaError_t err__, std::string const& what__)
 }
 
 bool
+refuse_launch()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    static long const every = env("CUDA_STANDIN_LAUNCH_FAIL", 0);
+    static std::mt19937 rnd(static_cast<unsigned>(every));
+    if (every <= 0 || rnd() % every) {
+        return false;
+    }
+    /* the device itself is fine, the next launch works */
+    last_error = cudaErrorNotReady;
+    return true;
+}
+
+bool
 on_device(void const* ptr__, size_t bytes__)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
