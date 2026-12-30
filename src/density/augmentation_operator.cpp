@@ -48,7 +48,7 @@ Augmentation_operator::generate_pw_coeffs()
         case device_t::CPU:
         case device_t::GPU: {
             /* Gaunt coefficients of three real spherical harmonics */
-            Gaunt_coefficients<double> gaunt_coefs(lmax_beta, 2 * lmax_beta, lmax_beta, SHT::gaunt_rrr);
+            auto& gaunt_coefs = gaunt_coefficients_rrr(lmax_beta);
             #pragma omp parallel for
             for (int igloc = 0; igloc < gvec_count; igloc++) {
                 std::vector<double> rlm(lmmax);
@@ -149,7 +149,7 @@ Augmentation_operator::generate_pw_coeffs_gvec_deriv(int nu__)
         case device_t::GPU:
         case device_t::CPU: {
             /* Gaunt coefficients of three real spherical harmonics */
-            Gaunt_coefficients<double> gaunt_coefs(lmax_beta, 2 * lmax_beta, lmax_beta, SHT::gaunt_rrr);
+            auto& gaunt_coefs = gaunt_coefficients_rrr(lmax_beta);
             #pragma omp parallel for
             for (int igloc = 0; igloc < gvec_count; igloc++) {
                 /* index of the G-vector shell */

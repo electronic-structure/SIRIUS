@@ -115,26 +115,6 @@ class Spline : public Radial_grid<U>
         return 0;
     }
 
-    void
-    interpolation_matrix(T* dl__, T* d__, T* du__) const
-    {
-        int n = this->num_points();
-        for (int i = 0; i < n - 2; i++) {
-            d__[i + 1] = static_cast<T>(this->x(i + 2) - this->x(i)) * 2.0;
-        }
-        for (int i = 0; i < n - 1; i++) {
-            du__[i] = this->dx(i);
-            dl__[i] = this->dx(i);
-        }
-        U h0        = this->dx(0);
-        U h1        = this->dx(1);
-        d__[0]      = h0 - (h1 / h0) * h1;
-        du__[0]     = h1 * ((h1 / h0) + 1) + 2 * (h0 + h1);
-        h0          = this->dx(n - 2);
-        h1          = this->dx(n - 3);
-        d__[n - 1]  = h0 - (h1 / h0) * h1;
-        dl__[n - 2] = h1 * ((h1 / h0) + 1) + 2 * (h0 + h1);
-    }
     /// Init the underlying radial grid.
     void
     init_grid(Radial_grid<U> const& radial_grid__)
@@ -146,6 +126,27 @@ class Spline : public Radial_grid<U>
     }
 
   public:
+    /// Diagonals of the matrix of the spline equations on a given grid.
+    static void
+    interpolation_matrix(Radial_grid<U> const& grid__, T* dl__, T* d__, T* du__)
+    {
+        int n = grid__.num_points();
+        for (int i = 0; i < n - 2; i++) {
+            d__[i + 1] = static_cast<T>(grid__.x(i + 2) - grid__.x(i)) * 2.0;
+        }
+        for (int i = 0; i < n - 1; i++) {
+            du__[i] = grid__.dx(i);
+            dl__[i] = grid__.dx(i);
+        }
+        U h0        = grid__.dx(0);
+        U h1        = grid__.dx(1);
+        d__[0]      = h0 - (h1 / h0) * h1;
+        du__[0]     = h1 * ((h1 / h0) + 1) + 2 * (h0 + h1);
+        h0          = grid__.dx(n - 2);
+        h1          = grid__.dx(n - 3);
+        d__[n - 1]  = h0 - (h1 / h0) * h1;
+        dl__[n - 2] = h1 * ((h1 / h0) + 1) + 2 * (h0 + h1);
+    }
     /// Default constructor.
     Spline()
     {
@@ -322,7 +323,7 @@ class Spline : public Radial_grid<U>
         m[0]      = m[1];
         m[ns - 1] = m[ns - 2];
 
-        interpolation_matrix(dl, d, du);
+        interpolation_matrix(*this, dl, d, du);
 
         /* solve tridiagonal system */
         // int info = linalg<device_t::CPU>::gtsv(ns, 1, &dl[0], &d[0], &du[0], &m[0], ns);
@@ -373,7 +374,7 @@ class Spline : public Radial_grid<U>
             m[i] += -h * dcoeffs__(i, 1) / 3.0 + dcoeffs__(i, 2) / 2.0 - dcoeffs__(i, 3) / (6.0 * h);
             m[i + 1] += -h * dcoeffs__(i, 1) / 6.0 + dcoeffs__(i, 3) / (6.0 * h);
         }
-        interpolation_matrix(dl.data(), d.data(), du.data());
+        interpolation_matrix(*this, dl.data(), d.data(), du.data());
         // The not-a-knot matrix is not symmetric. Swap its diagonals for A^T.
         if (solve(du.data(), d.data(), dl.data(), m.data(), n)) {
             RTE_THROW("spline interpolation adjoint: transpose solve failed");

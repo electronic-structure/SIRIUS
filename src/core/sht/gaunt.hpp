@@ -14,9 +14,14 @@
 #ifndef __GAUNT_HPP__
 #define __GAUNT_HPP__
 
+#include <map>
+#include <memory>
+#include <mutex>
+
 #include "core/memory.hpp"
 #include "core/typedefs.hpp"
 #include "core/sf/specfunc.hpp"
+#include "core/sht/sht.hpp"
 
 namespace sirius {
 
@@ -214,6 +219,22 @@ class Gaunt_coefficients
         return gc;
     }
 };
+
+/// Gaunt coefficients of real harmonics \f$ \langle R_{\ell_1 m_1} | R_{\ell_3 m_3} | R_{\ell_2 m_2} \rangle \f$ with
+/// \f$ \ell_1, \ell_2 \le \ell_{max} \f$ and \f$ \ell_3 \le 2 \ell_{max} \f$.
+/** The table depends on lmax only and is expensive to compute, so one copy is kept for the whole process. */
+inline Gaunt_coefficients<double> const&
+gaunt_coefficients_rrr(int lmax__)
+{
+    static std::mutex mutex;
+    static std::map<int, std::unique_ptr<Gaunt_coefficients<double> const>> tables;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& table = tables[lmax__];
+    if (!table) {
+        table = std::make_unique<Gaunt_coefficients<double> const>(lmax__, 2 * lmax__, lmax__, SHT::gaunt_rrr);
+    }
+    return *table;
+}
 
 }; // namespace sirius
 

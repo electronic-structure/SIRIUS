@@ -617,7 +617,7 @@ Density::generate_paw_density(paw_atom_index_t::local ialoc__)
     auto l_by_lm = sf::l_by_lm(2 * lmax);
 
     /* get gaunt coefficients */
-    Gaunt_coefficients<double> GC(lmax, 2 * lmax, lmax, SHT::gaunt_rrr);
+    auto& GC = gaunt_coefficients_rrr(lmax);
 
     paw_density_->zero(ia);
 
@@ -2081,11 +2081,12 @@ mdarray<double, 2>
 Density::density_matrix_aux(typename atom_index_t::global ia__) const
 {
     auto nbf = ctx_.unit_cell().atom(ia__).type().mt_basis_size();
-    mdarray<double, 2> dm({nbf * (nbf + 1) / 2, ctx_.num_mag_dims() + 1});
+    int const num_mag_dims = ctx_.num_mag_dims();
+    mdarray<double, 2> dm({nbf * (nbf + 1) / 2, num_mag_dims + 1});
     for (int xi2 = 0; xi2 < nbf; xi2++) {
         for (int xi1 = 0; xi1 <= xi2; xi1++) {
             auto idx12 = packed_index(xi1, xi2);
-            switch (ctx_.num_mag_dims()) {
+            switch (num_mag_dims) {
                 case 3: {
                     dm(idx12, 2) = 2 * std::real(this->density_matrix(ia__)(xi2, xi1, 2));
                     dm(idx12, 3) = -2 * std::imag(this->density_matrix(ia__)(xi2, xi1, 2));

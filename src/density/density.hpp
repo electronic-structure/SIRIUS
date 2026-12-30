@@ -724,6 +724,8 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
 
     auto& ctx      = const_cast<Simulation_context&>(density__.ctx());
     int num_points = ctx.spfft<double>().local_slice_size();
+    /* a look-up in the input is too slow for the loop over points */
+    int const num_mag_dims = ctx.num_mag_dims();
 
     auto rho_up = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
     auto rho_dn = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
@@ -733,7 +735,7 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
     #pragma omp parallel for reduction(min : rhomin)
     for (int ir = 0; ir < num_points; ir++) {
         r3::vector<double> m;
-        for (int j = 0; j < ctx.num_mag_dims(); j++) {
+        for (int j = 0; j < num_mag_dims; j++) {
             m[j] = density__.mag(j).rg().value(ir) * (1 + add_delta_mag_xc__);
         }
 
@@ -743,7 +745,7 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
         }
         rho *= (1 + add_delta_rho_xc__);
         rhomin   = std::min(rhomin, rho);
-        auto rud = get_rho_up_dn(ctx.num_mag_dims(), rho, m);
+        auto rud = get_rho_up_dn(num_mag_dims, rho, m);
 
         rho_up->value(ir) = rud[0];
         rho_dn->value(ir) = rud[1];

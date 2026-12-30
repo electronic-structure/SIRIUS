@@ -282,6 +282,8 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
     bool is_gga = is_gradient_correction();
 
     int num_points = ctx_.spfft<double>().local_slice_size();
+    /* a look-up in the input is too slow for the loop over points */
+    int const num_mag_dims = ctx_.num_mag_dims();
 
     auto result = get_rho_up_dn<add_pseudo_core__>(density__, add_delta_rho_xc_, add_delta_mag_xc_);
 
@@ -484,13 +486,13 @@ Potential::xc_rg_magnetic(Density const& density__, bool use_lapl__, const bool 
                 auto s = sign((rho_up.value(irloc) - rho_dn.value(irloc)) * bxc);
 
                 r3::vector<double> m;
-                for (int j = 0; j < ctx_.num_mag_dims(); j++) {
+                for (int j = 0; j < num_mag_dims; j++) {
                     m[j] = density__.mag(j).rg().value(irloc);
                 }
                 auto m_len = m.length();
 
                 if (m_len > 1e-8) {
-                    for (int j = 0; j < ctx_.num_mag_dims(); j++) {
+                    for (int j = 0; j < num_mag_dims; j++) {
                         effective_magnetic_field(j).rg().value(irloc) += std::abs(bxc) * s * m[j] / m_len;
                     }
                 }

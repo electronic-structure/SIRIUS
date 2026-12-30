@@ -267,7 +267,7 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
 
     auto l_by_lm = sf::l_by_lm(2 * lmax);
 
-    Gaunt_coefficients<double> GC(lmax, 2 * lmax, lmax, SHT::gaunt_rrr);
+    auto& GC = gaunt_coefficients_rrr(lmax);
 
     auto nbrf = atom_type.num_beta_radial_functions();
 
@@ -355,10 +355,11 @@ Potential::calc_PAW_one_elec_energy(Atom const& atom__, mdarray<double, 2> const
                                     mdarray<double, 3> const& paw_dij__) const
 {
     double energy{0.0};
+    int const num_mag_dims = ctx_.num_mag_dims();
 
     for (int ib2 = 0; ib2 < atom__.mt_basis_size(); ib2++) {
         for (int ib1 = 0; ib1 < atom__.mt_basis_size(); ib1++) {
-            for (int imagn = 0; imagn < ctx_.num_mag_dims() + 1; imagn++) {
+            for (int imagn = 0; imagn < num_mag_dims + 1; imagn++) {
                 energy += density_matrix__(packed_index(ib1, ib2), imagn) * paw_dij__(ib1, ib2, imagn);
             }
         }
