@@ -63,6 +63,17 @@ clean() {
 say() { echo "$*" | clean | tee -a "$log"; }
 problems=""
 problem() { problems="$problems"$'\n'"  - $1"; }
+gpu="${CUDA_VISIBLE_DEVICES%%,*}"
+# mark start|end NAME: time of a run for the table of gh200_gssr.py
+mark() {
+    [ -z "$GH200_MARKS" ] || echo "$(date +%s.%N) $1 ${gpu:-0} $2" >> "$GH200_MARKS"
+}
+# mark_steady NAME < output of sirius.stream: the same for the steady state, which the program has found itself
+mark_steady() {
+    [ -n "$GH200_MARKS" ] || return 0
+    awk -v name="${gpu:-0} $1, steady" '/^time of the steady state:/ {a = $6; b = $8}
+        END {if (b) printf "%s start %s\n%s end %s\n", a, name, b, name}' >> "$GH200_MARKS"
+}
 trap 'exit 130' INT TERM
 
 test_bin="${STACKED_TEST:-$work/test_stacked_backend}"
@@ -82,9 +93,11 @@ for way in "SIRIUS_STACKED_CHECK=1" "SIRIUS_STACKED_EIG=single"; do
     say ""
     say "=================== stress of the kernels, $way ==================="
     t=$((seconds / 8))
+    mark start "stress: kernels, $way"
     $LAUNCH timeout --foreground -k 10 $((t + 25)) env "$way" "$test_bin" --backend="$backend" --no_tests --stress=$t \
         2>&1 | clean | tee -a "$log"
     code=${PIPESTATUS[0]}
+    mark end "stress: kernels, $way"
     [ "$code" = 0 ] || problem "stress of the kernels with $way: exit code $code"
 done
 
@@ -140,10 +153,14 @@ PY
         # a stopped program finishes the step of the device in work
         limit=$(($(left) - 10))
         [ "$limit" -gt 20 ] || limit=20
+        lines=$(wc -l < "$log")
+        mark start "stress: stream $n, $way"
         $LAUNCH timeout --foreground -s TERM -k 15 "$limit" env "$way" "$stream" \
             --input="$work/stress.jsonl" --output="$work/stress.$n.jsonl" --backend="$backend" --threads="$threads" --quiet \
             --table_dir="$work/tables" --overwrite 2>&1 | clean | tee -a "$log"
         code=${PIPESTATUS[0]}
+        mark end "stress: stream $n, $way"
+        tail -n +"$lines" "$log" | mark_steady "stress: stream $n, $way"
         # the last run is only as long as the time allows; failed crystals are found in its output
         if [ $last = 1 ] && { [ "$code" = 124 ] || [ "$code" = 137 ]; }; then
             say "[stopped by the time]"

@@ -62,6 +62,8 @@ struct Stream_options
 /// What happened in one part of a run.
 struct Stream_phase
 {
+    /* start, in seconds since 1970 */
+    double begin{0};
     double seconds{0};
     int num_done{0};
     /* seconds of the device thread in its stages and in waiting for the device in them */
