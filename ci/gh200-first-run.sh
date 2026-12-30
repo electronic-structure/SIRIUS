@@ -110,6 +110,8 @@ export OMP_NUM_THREADS=1
 mkdir -p gh200_matrices
 export SIRIUS_STACKED_DUMP="$PWD/gh200_matrices"
 if [ "${GH200_MODULES:-1}" = 4 ]; then
+    # use of the GPUs; the job is the same without it
+    ./ci/build-gssr.sh "$work/gssr" && export GH200_GSSR="$work/gssr/record" GH200_GSSR_OUT="$PWD/gh200_gssr"
     GH200_WORK="$work/node" ./apps/stacked/gh200_node.sh gh200_node.log
     exit
 fi

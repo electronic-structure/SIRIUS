@@ -113,9 +113,19 @@ smi=""
 trap '[ -z "$smi" ] || kill $smi 2> /dev/null' EXIT
 trap 'exit 130' INT TERM
 left() { echo $((gpu_minutes * 60 - (SECONDS - start))); }
+# mark start|end NAME: time of a run for the table of gh200_gssr.py
+mark() {
+    [ -z "$GH200_MARKS" ] || echo "$(date +%s.%N) $1 ${gpu:-0} $2" >> "$GH200_MARKS"
+}
+# mark_steady NAME < output of sirius.stream: the same for the steady state, which the program has found itself
+mark_steady() {
+    [ -n "$GH200_MARKS" ] || return 0
+    awk -v name="${gpu:-0} $1, steady" '/^time of the steady state:/ {a = $6; b = $8}
+        END {if (b) printf "%s start %s\n%s end %s\n", a, name, b, name}' >> "$GH200_MARKS"
+}
 # run NAME SECONDS COMMAND...: output goes to the log, the program is stopped after this time
 run() {
-    local name="$1" limit="$2" code t0=$SECONDS
+    local name="$1" limit="$2" code lines t0=$SECONDS
     shift 2
     if [ "$(left)" -lt "$limit" ]; then limit=$(left); fi
     if [ "$limit" -lt 20 ]; then
@@ -124,9 +134,13 @@ run() {
         return 1
     fi
     title "$name"
+    lines=$(wc -l < "$log")
+    mark start "first run: $name"
     # --foreground: the signal goes only to the program, which then finishes in order and prints its summary
     $LAUNCH timeout --foreground -s TERM -k 60 "$limit" "$@" 2>&1 | clean | tee -a "$log"
     code=${PIPESTATUS[0]}
+    mark end "first run: $name"
+    tail -n +"$lines" "$log" | mark_steady "first run: $name"
     say "[$name: exit code $code, $((SECONDS - t0)) s]"
     if [ $code = 124 ] && [ "$stop_is_good" = 1 ]; then code=0; fi
     if [ $code != 0 ]; then failures="$failures"$'\n'"  - $name: exit code $code"; fi

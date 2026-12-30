@@ -562,6 +562,8 @@ print_phases(Stream_stats const& s__, Stream_options const& options__)
                     3 * std::max(1, s__.max_active));
     } else {
         std::printf("steady state: %.0f crystals per hour\n", p.num_done * 3600 / p.seconds);
+        /* for a comparison with other records of this machine */
+        std::printf("time of the steady state: %.1f to %.1f (seconds since 1970)\n", p.begin, p.begin + p.seconds);
     }
     std::fflush(stdout);
 }

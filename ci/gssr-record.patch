@@ -1,0 +1,72 @@
+Changes to gssr-record of the GPU Saturation Scorer, commit 4b64f94:
+- a metric without data is left empty in the table; the original drops all metrics of this GPU and second
+- rates of more than 2 GB/s are kept; the original writes 0 (it takes them for a missing value)
+
+diff --git a/gssr-record.c b/gssr-record.c
+index 483e284..772e1b3 100644
+--- a/gssr-record.c
++++ b/gssr-record.c
+@@ -344,12 +344,12 @@ void record_metrics(dcgmHandle_t handle,
+ 
+             if (dcgmGetFieldSummary(handle, &req) != DCGM_ST_OK) {
+                 //fprintf(stderr, PROGNAME": Error getting %s\n", fieldNames[field_idx]);
+-                goto skip_record;
++                continue;
+             }
+ 
+             if (req.response.summaryCount != 3) {
+                 fprintf(stderr, PROGNAME": Incorrect summary count from dcgmGetFieldSummary. Expected 3, got %i. Trying to continue.\n", req.response.summaryCount);
+-                goto skip_record;
++                continue;
+             }
+ 
+             records[*record_count].values[field_idx].fieldId = fieldIds[field_idx];
+@@ -357,21 +357,27 @@ void record_metrics(dcgmHandle_t handle,
+ 
+             if (req.response.fieldType == DCGM_FT_INT64)
+             {
+-                records[*record_count].values[field_idx].min = req.response.values[0].i64 > 2000000000 ? 0 : req.response.values[0].i64;
+-                records[*record_count].values[field_idx].max = req.response.values[1].i64 > 2000000000 ? 0 : req.response.values[1].i64;
+-                records[*record_count].values[field_idx].avg = req.response.values[2].i64 > 2000000000 ? 0 : req.response.values[2].i64;
++                if (DCGM_INT64_IS_BLANK(req.response.values[2].i64)) {
++                    records[*record_count].values[field_idx].fieldType = 0;
++                    continue;
++                }
++                records[*record_count].values[field_idx].min = DCGM_INT64_IS_BLANK(req.response.values[0].i64) ? 0 : req.response.values[0].i64;
++                records[*record_count].values[field_idx].max = DCGM_INT64_IS_BLANK(req.response.values[1].i64) ? 0 : req.response.values[1].i64;
++                records[*record_count].values[field_idx].avg = DCGM_INT64_IS_BLANK(req.response.values[2].i64) ? 0 : req.response.values[2].i64;
+             }
+             else
+             {
+-                records[*record_count].values[field_idx].min = req.response.values[0].fp64 > 2e9 ? 0 : req.response.values[0].fp64;
+-                records[*record_count].values[field_idx].max = req.response.values[1].fp64 > 2e9 ? 0 : req.response.values[1].fp64;
+-                records[*record_count].values[field_idx].avg = req.response.values[2].fp64 > 2e9 ? 0 : req.response.values[2].fp64;
++                if (DCGM_FP64_IS_BLANK(req.response.values[2].fp64)) {
++                    records[*record_count].values[field_idx].fieldType = 0;
++                    continue;
++                }
++                records[*record_count].values[field_idx].min = DCGM_FP64_IS_BLANK(req.response.values[0].fp64) ? 0 : req.response.values[0].fp64;
++                records[*record_count].values[field_idx].max = DCGM_FP64_IS_BLANK(req.response.values[1].fp64) ? 0 : req.response.values[1].fp64;
++                records[*record_count].values[field_idx].avg = DCGM_FP64_IS_BLANK(req.response.values[2].fp64) ? 0 : req.response.values[2].fp64;
+             }
+         }
+ 
+         (*record_count)++;
+-skip_record:
+-        ;
+     }
+ }
+ 
+@@ -460,7 +466,11 @@ void write_records(FILE *fp, int n, record_t *records, int with_header)
+         fprintf(fp, "%ld,%u", records[i].ts, records[i].gpuId);
+         for (int j = 0; j < numFields; j++) 
+         {
+-            if (records[i].values[j].fieldType == DCGM_FT_INT64)
++            if (records[i].values[j].fieldType == 0)
++            {
++                fprintf(fp, ",,,");
++            }
++            else if (records[i].values[j].fieldType == DCGM_FT_INT64)
+             {
+                 fprintf(fp, ",%ld,%ld,%ld",
+                         (int64_t)records[i].values[j].min,

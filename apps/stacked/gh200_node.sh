@@ -28,6 +28,9 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_PART_MINUTES    time for the first part (default: 30)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
+  GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
+                        and a table for all runs is printed (default: not used)
+  GH200_GSSR_OUT        folder for its results (default: next to the log)
 "
 log=gh200_node.log
 for a in "$@"; do
@@ -79,10 +82,58 @@ say() { echo "$*" | clean | tee -a "$log"; }
 title() { say ""; say "=================== $* ==================="; }
 failures=""
 problem() { failures="$failures"$'\n'"  - $1"; }
+# mark start|end NAME MODULE: time of a run for the table of gh200_gssr.py
+mark() {
+    [ -z "$GH200_MARKS" ] || echo "$(date +%s.%N) $1 ${gpus[$3]} $2" >> "$GH200_MARKS"
+}
+# mark_steady NAME MODULE < output of sirius.stream: the same for the steady state, which the program has found itself
+mark_steady() {
+    [ -n "$GH200_MARKS" ] || return 0
+    awk -v name="${gpus[$2]} $1, steady" '/^time of the steady state:/ {a = $6; b = $8}
+        END {if (b) printf "%s start %s\n%s end %s\n", a, name, b, name}' >> "$GH200_MARKS"
+}
 children=()
+# The recorder of the GPU Saturation Scorer runs next to this script and not around it: it does not return the exit code of
+# its command. It ends together with the command, here a loop which waits for a file or for the end of this script. A signal
+# would also stop it, but then the last second is twice in the results and gssr-analyze fails. It records all GPUs
+# of the node. What goes wrong with it is only printed.
+recorder=""
+gssr_out=""
+start_recorder() {
+    [ -n "$GH200_GSSR" ] && [ -x "$GH200_GSSR" ] || return 0
+    gssr_out="${GH200_GSSR_OUT:-${log%.log}_gssr}"
+    if ! mkdir -p "$gssr_out" || ! gssr_out="$(cd "$gssr_out" && pwd)"; then
+        say "GSSR: can't write $gssr_out"
+        gssr_out=""
+        return 0
+    fi
+    export GH200_MARKS="$gssr_out/marks.txt"
+    : > "$GH200_MARKS"
+    rm -f "$work/gssr.stop"
+    "$GH200_GSSR" -o "$gssr_out" bash -c 'while [ ! -e "$1" ] && kill -0 "$2" 2> /dev/null; do sleep 0.5; done' \
+        gssr "$work/gssr.stop" $$ > "$work/gssr.log" 2>&1 < /dev/null &
+    recorder=$!
+    say "GSSR: the use of the GPUs is recorded"
+}
+stop_recorder() {
+    [ -n "$recorder" ] || return 0
+    local pid=$recorder
+    recorder=""
+    : > "$work/gssr.stop"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2> /dev/null || break
+        sleep 1
+    done
+    kill "$pid" 2> /dev/null && sleep 2
+    kill -9 "$pid" 2> /dev/null
+    wait "$pid" 2> /dev/null
+    # also if this script is interrupted: the results are complete and have no names of folders
+    timeout 60 python3 "$root/apps/stacked/gh200_gssr.py" clean "$gssr_out" > /dev/null 2>&1
+}
 finish() {
     # the scripts and programs which are started here stop their own children
     [ ${#children[@]} = 0 ] || { kill "${children[@]}" 2> /dev/null; wait "${children[@]}" 2> /dev/null; }
+    stop_recorder
     [ -n "$keep_work" ] || rm -rf "$work"
 }
 trap finish EXIT
@@ -199,6 +250,7 @@ PY
 mapfile -t cores < <(python3 "$work/node.py" cores "${gpus[@]:0:4}")
 [ ${#cores[@]} = 4 ] || stop "can't find the host cores of the four modules"
 
+start_recorder
 title "modules"
 for m in 0 1 2 3; do
     say "module $m: GPU ${gpus[m]}, host cores $(taskset -c "${cores[m]}" awk '/Cpus_allowed_list/ {print $2}' /proc/self/status)"
@@ -272,8 +324,12 @@ start_stream() {
     local m="$1" d="$work/$2" smi pid
     mkdir -p "$d"
     (
+        # all runs which go side by side have the same name
+        name="node: one module"
+        [ "$2" = alone ] || name="node: four modules"
         nvidia-smi -i "${gpus[m]}" --query-gpu=utilization.gpu --format=csv,noheader,nounits -l 2 > "$d/smi" 2> /dev/null &
         smi=$!
+        mark start "$name" "$m"
         # shellcheck disable=SC2086
         CUDA_VISIBLE_DEVICES="${gpus[m]}" CUDA_MPS_PIPE_DIRECTORY="$d/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
             $LAUNCH timeout --foreground -s TERM -k 60 "$seconds" taskset -c "${cores[m]}" "$stream" \
@@ -284,6 +340,8 @@ start_stream() {
         trap 'kill $pid $smi 2> /dev/null; wait $pid; exit 130' TERM INT
         wait $pid
         code=$?
+        mark end "$name" "$m"
+        mark_steady "$name" "$m" < "$d/log"
         kill $smi 2> /dev/null
         # the list is so long that it is stopped by the time
         [ $code = 124 ] && code=0
@@ -318,6 +376,19 @@ if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$
 else
     say "can't write the long list"
     problem "the long list was not computed"
+fi
+
+if [ -n "$gssr_out" ]; then
+    title "use of the GPUs, GPU Saturation Scorer (DCGM)"
+    stop_recorder
+    grep -v "warning: Workload was terminated" "$work/gssr.log" | sort | uniq -c | head -8 | clean | tee -a "$log"
+    {
+        tool="$root/apps/stacked/gh200_gssr.py"
+        timeout 60 python3 "$tool" table "$gssr_out" "$GH200_MARKS"
+        # a proposal shows a typical run: only sirius.stream on all four GPUs
+        timeout 60 python3 "$tool" cut "$gssr_out" "$GH200_MARKS" "node: four modules" "$gssr_out/stream" &&
+            echo "for the PDF: gssr-analyze $(basename "$gssr_out")/stream, or without /stream for the whole job"
+    } 2>&1 | clean | tee -a "$log"
 fi
 
 title "summary of the node"

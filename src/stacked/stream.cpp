@@ -140,6 +140,12 @@ class Stream
         return std::chrono::duration<double>(clock_t::now() - t__).count();
     }
 
+    static double
+    seconds_since_1970()
+    {
+        return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
     void
     update_phase_locked()
     {
@@ -155,6 +161,7 @@ class Stream
             stats_.phase[phase_].seconds += seconds_since(phase_start_);
             phase_start_ = clock_t::now();
             phase_       = next;
+            stats_.phase[phase_].begin = seconds_since_1970();
         }
     }
 
@@ -646,6 +653,7 @@ class Stream
     {
         auto t0      = clock_t::now();
         phase_start_ = t0;
+        stats_.phase[phase_].begin = seconds_since_1970();
 
         size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
         host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;

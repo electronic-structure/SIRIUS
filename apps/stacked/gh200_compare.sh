@@ -121,6 +121,16 @@ clean() {
 }
 say() { echo "$*" | clean | tee -a "$log"; }
 title() { say ""; say "=================== $* ==================="; }
+# mark start|end NAME: time of a run for the table of gh200_gssr.py
+mark() {
+    [ -z "$GH200_MARKS" ] || echo "$(date +%s.%N) $1 ${gpu:-0} $2" >> "$GH200_MARKS"
+}
+# mark_steady NAME < output of sirius.stream: the same for the steady state, which the program has found itself
+mark_steady() {
+    [ -n "$GH200_MARKS" ] || return 0
+    awk -v name="${gpu:-0} $1, steady" '/^time of the steady state:/ {a = $6; b = $8}
+        END {if (b) printf "%s start %s\n%s end %s\n", a, name, b, name}' >> "$GH200_MARKS"
+}
 failures=""
 problem() { failures="$failures"$'\n'"  - $1"; }
 left() { echo $((minutes * 60 - SECONDS)); }
@@ -662,6 +672,7 @@ if [ $run_stream = 1 ]; then
     limit=$(($(left) / 5))
     start_smi "$work/stream.smi"
     t0=$(date +%s.%N)
+    mark start "compare: stream"
     CUDA_VISIBLE_DEVICES="$gpu" CUDA_MPS_PIPE_DIRECTORY="$work/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
         $LAUNCH timeout --foreground -s TERM -k 60 "$limit" taskset -c "$core_list" "$stream" --input="$work/list.jsonl" \
         --output="$work/stream.out.jsonl" --backend=cuda --threads="$num_cores" --quiet --overwrite > "$work/stream.log" 2>&1 &
@@ -670,6 +681,8 @@ if [ $run_stream = 1 ]; then
     code=$?
     child=""
     t1=$(date +%s.%N)
+    mark end "compare: stream"
+    mark_steady "compare: stream" < "$work/stream.log"
     stop_smi
     python3 -c "import sys; print(float(sys.argv[2]) - float(sys.argv[1]), sys.argv[3])" "$t0" "$t1" "$code" > "$work/stream.info"
     tail -n 25 "$work/stream.log" | clean | tee -a "$log"
@@ -701,8 +714,12 @@ for n in $processes; do
     best=""
     best_rate=-1
     for w in $ways; do
+        name="trial: scf x $n, ${w%:*}"
+        [ "${w#*:}" = 0 ] || name="$name, ${w#*:} threads"
+        mark start "$name"
         # no $(copies ...): the script could not stop it when it is interrupted
         copies "$work/trial.jsonl" "$work/trial.out" "$n" "${w#*:}" "${w%:*}" "$trial_seconds" 1 > "$work/out"
+        mark end "$name"
         result="$(cat "$work/out")"
         threads=${w#*:}
         [ "$threads" = 0 ] && threads=$((num_cores / n > 0 ? num_cores / n : 1))
@@ -733,8 +750,10 @@ for n in $processes; do
     fi
     say "fastest: ${best%:*}; now the list for at most $limit s"
     start_smi "$work/scf_$n.smi"
+    mark start "compare: scf x $n, ${best%:*}"
     copies "$work/list.jsonl" "$work/scf_$n.jsonl" "$n" "${best#*:}" "${best%:*}" "$limit" 0 > "$work/out"
     code=$?
+    mark end "compare: scf x $n, ${best%:*}"
     stop_smi
     clean < "$work/out" | tee -a "$log"
     [ $code = 0 ] || problem "sirius.scf with $n processes: see above"
