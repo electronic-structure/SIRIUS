@@ -105,10 +105,11 @@ Nothing is wrong with the result then; the line `EIGEN-SOLVER` of `sirius.stream
 `SIRIUS_STACKED_DUMP=folder` up to 10 of these matrices are saved.
 
 `apps/stacked/gh200_stress.sh` looks for rare failures: large stacks again and again for 3 minutes, all results are compared.
-If the host can not solve an eigen-value problem of the subspace either, the message of the crystal tells the method, the size, the
-batch, what is not finite, and what happens if the matrix is solved again alone, in the same stack and on the host. With
-`SIRIUS_STACKED_DUMP=folder` this matrix is saved, too; `test_stacked_backend --no_tests --matrix=FILE` repeats it. The bands of
-such a crystal are computed once more alone; this is counted, printed and written into its result (`repeated`).
+If the host can not solve an eigen-value problem of the subspace either, the message of the crystal tells the method,
+the size, the batch, what is not finite, and what happens if the matrix is solved again alone, in the same stack and on
+the host. With `SIRIUS_STACKED_DUMP=folder` this matrix is saved, too; `test_stacked_backend --no_tests --matrix=FILE`
+repeats it. The bands of such a crystal are computed once more alone; this is counted, printed and written into its
+result (`repeated`).
 
 `apps/stacked/gh200_compare.sh` compares the speed with `sirius.scf` on the same GPU, host cores and list of crystals: 1
 process, and 4, 8, 16 and 32 processes which share the GPU through NVIDIA MPS. For each of them it takes the fastest of
