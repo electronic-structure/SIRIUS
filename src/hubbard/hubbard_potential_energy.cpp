@@ -143,6 +143,11 @@ generate_potential_collinear_local(Simulation_context const& ctx__, Atom_type co
             }
         }
 
+        /* in the non-magnetic case only one spin channel is stored; the other one is identical and
+           contributes equally to the total occupancy and to the direct term */
+        double const spin_factor = (ctx__.num_mag_dims() == 0) ? 2.0 : 1.0;
+        n_total *= spin_factor;
+
         // now hubbard contribution
 
         for (int is = 0; is < ctx__.num_spins(); is++) {
@@ -156,7 +161,8 @@ generate_potential_collinear_local(Simulation_context const& ctx__, Atom_type co
                     for (int m3 = 0; m3 < lmax_at; m3++) {
                         for (int m4 = 0; m4 < lmax_at; m4++) {
                             for (int is2 = 0; is2 < ctx__.num_spins(); is2++) {
-                                um__(m1, m2, is) += hub_wf.hubbard_matrix(m1, m3, m2, m4) * om__(m3, m4, is2);
+                                um__(m1, m2, is) +=
+                                        spin_factor * hub_wf.hubbard_matrix(m1, m3, m2, m4) * om__(m3, m4, is2);
                             }
 
                             um__(m1, m2, is) -= hub_wf.hubbard_matrix(m1, m3, m4, m2) * om__(m3, m4, is);
