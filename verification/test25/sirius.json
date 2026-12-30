@@ -62,7 +62,7 @@
     },
     "unit_cell": {
         "atom_coordinate_units": "lattice",
-        "atom_files": { "Ni": "Ni.json", "O": "O.json" },
+        "atom_files": { "Ni": "../pseudos/ni_pbe_v1.4.uspp.F.UPF.json", "O": "../pseudos/o_pbe_v1.2.uspp.F.UPF.json" },
         "atom_types": [ "Ni", "O" ],
         "atoms": {
                 "Ni": [
