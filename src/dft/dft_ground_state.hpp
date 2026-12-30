@@ -57,6 +57,10 @@ class DFT_ground_state
     /// Correction to total energy from the SCF density minimisation.
     double scf_correction_energy_{0};
 
+    /// Generate a subspace of wave-functions from atomic orbitals in the current potential (pseudopotential case).
+    void
+    initial_wave_functions();
+
   public:
     /// Constructor.
     DFT_ground_state(K_point_set& kset__)

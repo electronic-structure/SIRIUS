@@ -2,7 +2,8 @@ set(unit_tests "test_init;test_nan;test_ylm;test_rlm;test_sinx_cosx;test_gvec;te
 test_fft_correctness_2;test_fft_correctness_3;test_rlm_deriv;test_spline_1;\
 test_spline_2;test_rot_ylm;test_linalg;test_wf_ortho_1;test_serialize;test_mempool;test_sim_ctx;test_roundoff;\
 test_sht_lapl;test_sht;test_spheric_function;test_splindex;test_gaunt_coeff_1;test_gaunt_coeff_2;test_gaunt_coeff_3;\
-test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_meta_gga;test_external_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf")
+test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_meta_gga;test_external_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf;\
+test_k_mesh_update")
 
 foreach(name ${unit_tests})
   add_executable(${name} "${name}.cpp")
@@ -10,6 +11,13 @@ foreach(name ${unit_tests})
   install(TARGETS ${name} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
   add_test(NAME ${name} COMMAND ${name})
 endforeach()
+
+if(SIRIUS_USE_VCSQNM)
+  add_executable(test_vcsqnm_symmetry test_vcsqnm_symmetry.cpp)
+  target_link_libraries(test_vcsqnm_symmetry PRIVATE sirius_cxx Eigen3::Eigen)
+  install(TARGETS test_vcsqnm_symmetry RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
+  add_test(NAME test_vcsqnm_symmetry COMMAND test_vcsqnm_symmetry)
+endif()
 
 set_tests_properties(test_kinetic_density test_meta_gga test_external_xc PROPERTIES TIMEOUT 120)
 add_test(NAME test_lapw_xc_scf_collinear COMMAND test_lapw_xc_scf collinear)

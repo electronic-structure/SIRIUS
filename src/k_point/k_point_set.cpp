@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <algorithm>
 #include <optional>
 #include <fmt/format.h>
 #include <limits>
@@ -77,6 +78,52 @@ template void
 K_point_set::sync_band<float, sync_band_t::occupancy>();
 #endif
 
+/// Rotations of the symmetry operations in fractional coordinates.
+static auto
+get_rotations(Crystal_symmetry const& sym__)
+{
+    std::set<std::array<int, 9>> result;
+    for (int isym = 0; isym < sym__.size(); isym++) {
+        std::array<int, 9> r;
+        for (int x : {0, 1, 2}) {
+            for (int y : {0, 1, 2}) {
+                r[3 * x + y] = sym__[isym].spg_op.R(x, y);
+            }
+        }
+        result.insert(r);
+    }
+    return result;
+}
+
+bool
+K_point_set::update()
+{
+    if (reduced_mesh_) {
+        auto rotations = get_rotations(ctx_.unit_cell().symmetry());
+        auto& used     = reduced_mesh_->rotations;
+        /* the points stay valid as long as every operation that was used to reduce the mesh is still a symmetry */
+        if (!std::includes(rotations.begin(), rotations.end(), used.begin(), used.end())) {
+            RTE_OUT(ctx_.out(1)) << "crystal symmetry is reduced; generating new irreducible k-points" << std::endl;
+            auto mesh = *reduced_mesh_;
+            kpoints_.clear();
+#if defined(SIRIUS_USE_FP32)
+            kpoints_float_.clear();
+#endif
+            initialized_ = false;
+            create_k_mesh(mesh.k_grid, mesh.k_shift, true);
+            return true;
+        }
+    }
+
+    for (auto it : spl_num_kpoints_) {
+        kpoints_[it.i]->update();
+#if defined(SIRIUS_USE_FP32)
+        kpoints_float_[it.i]->update();
+#endif
+    }
+    return false;
+}
+
 void
 K_point_set::create_k_mesh(r3::vector<int> k_grid__, r3::vector<int> k_shift__, int use_symmetry__)
 {
@@ -86,6 +133,8 @@ K_point_set::create_k_mesh(r3::vector<int> k_grid__, r3::vector<int> k_shift__, 
     mdarray<double, 2> kp;
     std::vector<double> wk;
     if (use_symmetry__) {
+        reduced_mesh_ = reduced_mesh_t{k_grid__, k_shift__, get_rotations(ctx_.unit_cell().symmetry())};
+
         auto result = get_irreducible_reciprocal_mesh(ctx_.unit_cell().symmetry(), k_grid__, k_shift__);
         nk          = std::get<0>(result);
         wk          = std::get<1>(result);

@@ -28,18 +28,25 @@ DFT_ground_state::initial_state()
 
     density_.initial_density();
     potential_.generate(density_, ctx_.use_symmetry(), true);
-    if (!ctx_.full_potential()) {
-        if (ctx_.cfg().parameters().precision_wf() == "fp32") {
+    initial_wave_functions();
+}
+
+void
+DFT_ground_state::initial_wave_functions()
+{
+    if (ctx_.full_potential()) {
+        return;
+    }
+    if (ctx_.cfg().parameters().precision_wf() == "fp32") {
 #if defined(SIRIUS_USE_FP32)
-            Hamiltonian0<float> H0(potential_);
-            initialize_subspace(kset_, H0);
+        Hamiltonian0<float> H0(potential_);
+        initialize_subspace(kset_, H0);
 #else
-            RTE_THROW("not compiled with FP32 support");
+        RTE_THROW("not compiled with FP32 support");
 #endif
-        } else {
-            Hamiltonian0<double> H0(potential_);
-            initialize_subspace(kset_, H0);
-        }
+    } else {
+        Hamiltonian0<double> H0(potential_);
+        initialize_subspace(kset_, H0);
     }
 }
 
@@ -49,9 +56,13 @@ DFT_ground_state::update()
     PROFILE("sirius::DFT_ground_state::update");
 
     ctx_.update();
-    kset_.update();
+    bool new_kpoints = kset_.update();
     potential_.update();
     density_.update();
+    if (new_kpoints) {
+        /* wave-functions of the old k-points are gone; start from atomic orbitals in the present potential */
+        initial_wave_functions();
+    }
 }
 
 double
