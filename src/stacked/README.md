@@ -14,6 +14,46 @@ Solves many small crystals together. Bands, k-points and crystals are packed int
 Rules: a crystal gives the same answer alone, in any batch and in any order; energies, forces and stresses agree with
 `sirius.scf` to 1e-6 at tight convergence.
 
+## Band solver
+
+`band_solver.cpp` is a block Davidson method with the same convergence criteria and the same parameters
+(`iterative_solver`) as the normal solver; it needs the same number of applications of H, so self-consistent loops
+behave in the same way. `S|phi>` is never computed: `H` and `S` are written with one set of projectors, and only
+`phi`, the local part of `H|phi>` and `<p|phi>` are stored.
+
+- Problems (crystal, k-point, spin) which do not fit into the device memory wait until others are finished. The result
+  does not depend on it. `Crystal_bands::device_bytes()` is what a crystal needs if nothing has to wait.
+- Errors (NaN, S-operator which is not positive definite, too few plane-waves, not enough memory for one k-point) are
+  returned in `Band_request::error` and `Density_request::error` of that crystal only.
+- After `diagonalize()` the wave-functions are on the device. Call `wave_functions_to_host()` before forces and
+  stress, and `wave_functions_to_device()` if they were changed on the host. `update_geometry()` and then
+  `set_potential()` must be called when atoms or the lattice have moved; wave-functions are kept.
+- Not supported: full potential, meta-GGA, the "exact" solver, `gamma_point = true` (set it to false: the results are
+  the same), Hubbard correction with non-collinear magnetism.
+
+`test_stacked_bands --input=a.json,b.json` compares with the normal code, `--scf` runs self-consistent loops alone and
+in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a very small basis.
+
+## Stream
+
+`apps/stacked/sirius.stream` is the program (`--help` describes input and output), `stream.hpp` the queue,
+`crystal.hpp` the state machine of one crystal: host stages run in worker threads, device stages in one thread.
+
+- Physics and tolerances of the SCF loop are those of `DFT_ground_state::find()`.
+- Stacks: bands are computed when half of the active crystals is ready (`--min_stack`), density when all crystals of the
+  last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
+  nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
+  The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
+  always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
+- LAPW, meta-GGA and other cases which the band solver refuses are computed by the normal code in a worker
+  (`"engine": "single"` and `"engine_reason"` in the result).
+- `iterative_solver.residual_tolerance` (default 1e-6) limits the accuracy of forces, here and in `sirius.scf`: errors up
+  to 2e-6 Ha/bohr were seen however small `density_tol` is. Use 1e-8 if forces must be better; it costs about 10-20%
+  more applications of H. The last points of relaxations use a small value always.
+
+Checks: `apps/stacked/check_stream.py --help`.
+
 ## CUDA backend
 
 `backend_cuda.cu` with the kernels in `gpu/` needs only cudart, cuBLAS, cuFFT and cuSOLVER. The settings

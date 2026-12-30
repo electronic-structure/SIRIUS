@@ -132,6 +132,13 @@ class DFT_ground_state
         return scf_correction_energy_;
     }
 
+    /// Set the correction to the total energy if the SCF loop is done by somebody else.
+    inline void
+    scf_correction_energy(double e__)
+    {
+        scf_correction_energy_ = e__;
+    }
+
     double
     total_energy() const;
 

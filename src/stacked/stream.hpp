@@ -1,0 +1,97 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/** \file stream.hpp
+ *
+ *  \brief Endless stream of crystals through one device and a few host threads.
+ */
+
+#ifndef __STACKED_STREAM_HPP__
+#define __STACKED_STREAM_HPP__
+
+#include <atomic>
+#include <functional>
+#include <string>
+#include "stacked/crystal.hpp"
+
+namespace sirius::stacked {
+
+struct Stream_options
+{
+    /// "cpu", "cuda" or "auto".
+    std::string backend{"auto"};
+    /// Number of host threads, each works on one crystal at a time.
+    int num_workers{1};
+    /// Threads of the device stages if the backend is the CPU and the crystals are stacked.
+    int num_device_threads{1};
+    /// If true, one thread does the device stages of all crystals which are ready together; if false, each worker does
+    /// them alone for its crystal. The second way is good only for the CPU backend.
+    enum class stack_t
+    {
+        no,
+        yes,
+        automatic
+    };
+    /// automatic: yes for a GPU, no for the CPU.
+    stack_t stack{stack_t::automatic};
+    /// Upper limit for the number of crystals on the device.
+    int max_active{256};
+    /// Limit of the device memory in bytes, 0: what the backend reports as available.
+    size_t device_memory{0};
+    /// Limit of the (estimated) host memory, 0: 80% of the memory of the machine.
+    size_t host_memory{0};
+    /// Policy of the stacks: bands are computed when this part of the active crystals is ready. With one half the host
+    /// works on one half of the crystals while the device works on the other one.
+    double min_stack{0.5};
+    /// The device does not wait longer than this (seconds) if there are idle host threads. If all host threads are busy
+    /// a wait costs nothing, then it can be 10 times longer.
+    double max_wait{1.0};
+    /// Threads per worker in OpenMP regions.
+    int omp_threads{1};
+    /// Collect timers of the profiler from all threads and print them at the end.
+    bool print_profile{false};
+};
+
+struct Stream_stats
+{
+    int num_done{0};
+    int num_failed{0};
+    /* calls of the device stages and the sum of the number of crystals in them */
+    int64_t num_calls{0};
+    int64_t num_stacked{0};
+    /* the same for the band stage, and the sum of the number of eigenvalue problems (k-points times spins) */
+    int64_t num_band_calls{0};
+    int64_t num_band_crystals{0};
+    int64_t num_band_problems{0};
+    int max_band_problems{0};
+    /* seconds in which the device thread was waiting for work or working */
+    double device_idle{0};
+    double device_busy{0};
+    double wall{0};
+    int max_active{0};
+};
+
+/// Compute all crystals which next__() returns.
+/** \param next__    Gets the next job, returns false if there are no more jobs. Called from one thread at a time.
+ *  \param done__    Receives the finished crystal. Called from one thread at a time.
+ *  \param stop__    If it becomes true, crystals in work are dropped (dropped__ is called for them) and the function
+ *                   returns.
+ */
+Stream_stats
+run_stream(Stream_options const& options__, std::function<bool(Job&)> next__,
+           std::function<void(Crystal const&)> done__, std::function<void(Crystal const&)> dropped__,
+           std::atomic<bool> const& stop__);
+
+/// Name of the crystal which the calling thread is working on; empty if there is none or many of them.
+/** It is safe to call this function from a signal handler. */
+char const*
+crystal_in_work() noexcept;
+
+} // namespace sirius::stacked
+
+#endif

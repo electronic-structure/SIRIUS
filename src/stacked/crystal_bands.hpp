@@ -80,6 +80,8 @@ struct Band_request
     /* tolerance of the band energies: occupied bands and what is added for the empty ones */
     double tolerance{0};
     double empty_tolerance{0};
+    /* residuals with a smaller norm are ignored; 0: take iterative_solver.residual_tolerance of the input */
+    double residual_tolerance{0};
     int num_steps{0};
     /* out; band energies are written into the k-point set of the crystal */
     bool converged{false};

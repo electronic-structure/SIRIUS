@@ -83,6 +83,8 @@ Crystal_bands::device_bytes(Simulation_context const& ctx__, K_point_set const& 
 
     /* potential and density */
     size_t result = 2 * nr * (ctx__.num_mag_dims() + 1) * sizeof(double);
+    /* small exchange buffers and rounding of sizes by the backend */
+    result += (size_t(1) << 22) + 5 * kset__.num_kpoints() * ctx__.num_bands() * ns * sizeof(complex_t);
     /* D and Q; at most dense */
     result += 2 * np * (min_block_size + 32) * ns * ns * sizeof(complex_t);
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
@@ -183,7 +185,6 @@ Crystal_bands::Impl::update_geometry()
 
         /* projectors stay in the host memory and are copied to the device only when they are needed */
         kd.projectors.resize(static_cast<size_t>(kd.ngk) * num_projectors());
-        kd.becp_valid = {{false, false}};
         atom_beta.clear();
         if (num_beta) {
             auto gen    = kd.kp->beta_projectors().make_generator();
@@ -220,6 +221,7 @@ Crystal_bands::Impl::update_geometry()
         }
         beta_block.back().second += a[2];
     }
+    invalidate_projections();
     /* the preconditioner depends on it */
     has_potential = false;
 }
@@ -577,9 +579,9 @@ Crystal_bands::wave_functions_to_device()
                 }
             }
         }
-        c.k[ik].becp_valid = {{false, false}};
     }
     c.psi.upload(buf.data());
+    c.invalidate_projections();
     c.has_wave_functions = true;
 }
 

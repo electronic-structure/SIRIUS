@@ -1,0 +1,592 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/** \file stream.cpp
+ *
+ *  \brief Endless stream of crystals through one device and a few host threads.
+ */
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <list>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <tuple>
+#include <malloc.h>
+#include <unistd.h>
+#include <gsl/gsl_errno.h>
+#include "core/omp.hpp"
+#include "core/power.hpp"
+#include "core/profiler.hpp"
+#include "stacked/stream.hpp"
+
+namespace sirius::stacked {
+
+namespace {
+
+thread_local char current_id[256] = "";
+
+/// Remember the name of the crystal in the calling thread for a report after a crash.
+class In_work
+{
+  public:
+    explicit In_work(std::string const& id__)
+    {
+        std::strncpy(current_id, id__.c_str(), sizeof(current_id) - 1);
+    }
+    ~In_work()
+    {
+        current_id[0] = 0;
+    }
+};
+
+class Stream
+{
+  private:
+    using clock_t = std::chrono::steady_clock;
+
+    /// A crystal and its place in the queues.
+    struct Item
+    {
+        std::unique_ptr<Crystal> crystal;
+        /* occupies memory of the device */
+        bool active{false};
+        size_t device_bytes{0};
+        size_t host_bytes{0};
+        /* the item belongs to a worker or to the device thread at the moment */
+        bool in_work{false};
+        int64_t order{0};
+        /* host work: device stage which comes after it and place in the queue; set when the item was put back */
+        stage_t coming{stage_t::open};
+        int64_t queue{0};
+    };
+
+    Stream_options const& options_;
+    std::function<bool(Job&)> next_job_;
+    std::function<void(Crystal const&)> done_;
+    std::function<void(Crystal const&)> dropped_;
+    std::atomic<bool> const& stop_;
+
+    std::unique_ptr<Backend> backend_;
+    /* true if there is a device thread */
+    std::atomic<bool> stack_{false};
+
+    std::mutex mutex_;
+    std::mutex mutex_done_;
+    std::mutex mutex_next_;
+    std::condition_variable cv_host_;
+    std::condition_variable cv_device_;
+    std::list<Item> items_;
+    bool no_more_jobs_{false};
+    int num_reading_{0};
+    int num_active_{0};
+    int num_idle_{0};
+    size_t device_limit_{0};
+    size_t device_used_{0};
+    size_t host_limit_{0};
+    size_t host_used_{0};
+    int64_t counter_{0};
+    std::exception_ptr error_;
+    std::mutex mutex_timers_;
+
+    Stream_stats stats_;
+
+    /* all functions below with the name ending with "locked" need the mutex */
+
+    bool
+    finished_locked() const
+    {
+        return error_ || ((no_more_jobs_ || stop_) && items_.empty() && num_reading_ == 0);
+    }
+
+    static bool
+    on_device(stage_t s__)
+    {
+        return s__ != stage_t::host && s__ != stage_t::done;
+    }
+
+    /// Crystals which were read but have not been on the device yet.
+    int
+    num_waiting_locked() const
+    {
+        int n{0};
+        for (auto& e : items_) {
+            n += !e.active;
+        }
+        return n;
+    }
+
+    /// Allow crystals to enter the device: first in the queue first, a large one does not block smaller ones behind.
+    void
+    admit_locked()
+    {
+        std::vector<Item*> list;
+        for (auto& e : items_) {
+            if (!e.active && !e.in_work && e.crystal->stage() == stage_t::open) {
+                list.push_back(&e);
+            }
+        }
+        std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
+        for (auto e : list) {
+            size_t d = e->crystal->device_bytes();
+            size_t h = e->crystal->host_bytes();
+            if (d > device_limit_) {
+                std::stringstream s;
+                s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (device_limit_ >> 20)
+                  << " MB";
+                e->crystal->cancel(s.str());
+                continue;
+            }
+            bool fits = num_active_ == 0 || (num_active_ < options_.max_active && device_used_ + d <= device_limit_ &&
+                                             host_used_ + h <= host_limit_);
+            if (fits) {
+                e->active       = true;
+                e->device_bytes = d;
+                e->host_bytes   = h;
+                device_used_ += d;
+                host_used_ += h;
+                num_active_++;
+                stats_.max_active = std::max(stats_.max_active, num_active_);
+            }
+        }
+    }
+
+    /// After a stop request nobody else would take care of crystals which wait for the device memory.
+    void
+    cancel_waiting_locked()
+    {
+        for (auto& e : items_) {
+            if (!e.active && !e.in_work && e.crystal->stage() == stage_t::open) {
+                e.crystal->cancel("stopped");
+            }
+        }
+    }
+
+    void
+    release_locked(Item& e__)
+    {
+        if (e__.active) {
+            e__.active = false;
+            device_used_ -= e__.device_bytes;
+            host_used_ -= e__.host_bytes;
+            num_active_--;
+        }
+    }
+
+    /// Host work with the highest priority.
+    /** Crystals on the device go first, they feed it. The short step between bands and density goes before all other work:
+     *  a stack must come back complete. The rest is done in the order of arrival, such that all crystals advance. */
+    Item*
+    pick_host_locked()
+    {
+        Item* best{nullptr};
+        for (auto& e : items_) {
+            if (e.in_work) {
+                continue;
+            }
+            auto s    = e.crystal->stage();
+            bool mine = s == stage_t::host || (!stack_ && on_device(s) && (s != stage_t::open || e.active));
+            auto rank = [](Item const& i) { return std::make_tuple(!i.active, i.coming != stage_t::density, i.queue); };
+            if (mine && (!best || rank(e) < rank(*best))) {
+                best = &e;
+            }
+        }
+        return best;
+    }
+
+    /// Next work of the device or stage_t::done if it has to wait. Argument: how long it waits already.
+    stage_t
+    pick_device_locked(double waited__) const
+    {
+        std::map<stage_t, int> ready;
+        std::map<stage_t, int> coming;
+        int num_long{0};
+        for (auto& e : items_) {
+            auto s = e.in_work ? stage_t::host : e.crystal->stage();
+            if (s == stage_t::host) {
+                if (e.active || e.in_work) {
+                    coming[e.coming]++;
+                    num_long += e.active && e.coming == stage_t::done;
+                }
+            } else if (s != stage_t::done && (s != stage_t::open || e.active)) {
+                ready[s]++;
+            }
+        }
+        /* cheap stages which bring a crystal back to the host */
+        for (auto s : {stage_t::close, stage_t::fetch}) {
+            if (ready[s]) {
+                return s;
+            }
+        }
+        bool late = waited__ > options_.max_wait * (num_idle_ ? 1 : 10);
+        /* density needs all crystals of the last band stage, they arrive soon */
+        if (ready[stage_t::density] && (!coming[stage_t::density] || late)) {
+            return stage_t::density;
+        }
+        /* new and moved crystals enter the device together, just before the bands */
+        int num_ready = ready[stage_t::open] + ready[stage_t::move] + ready[stage_t::bands];
+        /* these will come if we wait */
+        int num_more = coming[stage_t::bands] + coming[stage_t::density] + ready[stage_t::density] + num_long;
+        if (num_active_ < options_.max_active) {
+            num_more += coming[stage_t::open];
+        }
+        if (num_ready && (late || num_ready >= options_.min_stack * (num_ready + num_more))) {
+            for (auto s : {stage_t::open, stage_t::move}) {
+                if (ready[s]) {
+                    return s;
+                }
+            }
+            return stage_t::bands;
+        }
+        return stage_t::done;
+    }
+
+    /// True if it is worth to prepare one more crystal.
+    bool
+    want_job_locked() const
+    {
+        if (no_more_jobs_ || stop_) {
+            return false;
+        }
+        int waiting = num_waiting_locked() + num_reading_;
+        if (!stack_) {
+            /* nobody else can feed a worker, but do not start more crystals than workers */
+            return static_cast<int>(items_.size()) + num_reading_ < options_.num_workers;
+        }
+        /* a few crystals must be ready to replace those which leave */
+        int ahead = std::max(options_.num_workers, num_active_ / 8);
+        return waiting < ahead && host_used_ < host_limit_ &&
+               (num_active_ < options_.max_active || waiting < options_.num_workers);
+    }
+
+    void
+    after_work(Item& e__)
+    {
+        /* called without the mutex */
+        if (e__.crystal->stage() == stage_t::done) {
+            std::lock_guard<std::mutex> lock(mutex_done_);
+            stats_.num_done++;
+            stats_.num_failed += e__.crystal->result()["status"] == "failed";
+            done_(*e__.crystal);
+        }
+    }
+
+    void
+    put_back(std::vector<Item*> const& list__)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto e : list__) {
+            e->in_work = false;
+            e->coming  = e->crystal->coming_stage();
+            e->queue   = counter_++;
+            /* the wave-functions are gone from the device */
+            if (!e->crystal->has_bands() && e->crystal->stage() != stage_t::open) {
+                release_locked(*e);
+            }
+            if (e->crystal->stage() == stage_t::done) {
+                items_.remove_if([e](Item& i) { return &i == e; });
+            }
+        }
+        admit_locked();
+        cv_host_.notify_all();
+        cv_device_.notify_all();
+    }
+
+    void
+    worker()
+    {
+        omp_set_num_threads(options_.omp_threads);
+        rt_graph::Timer timer(1);
+        thread_rtgraph_timer()    = &timer;
+        power::Profile::enabled() = false;
+        /* warnings about one crystal are of no use in the common output */
+        std::stringstream warnings;
+        rte::warning_stream() = &warnings;
+
+        std::unique_ptr<Backend> backend;
+        if (!stack_) {
+            backend = make_backend(options_.backend);
+        }
+
+        while (true) {
+            Item* item{nullptr};
+            bool read{false};
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                while (true) {
+                    if (finished_locked()) {
+                        cv_host_.notify_all();
+                        cv_device_.notify_all();
+                        if (options_.print_profile) {
+                            std::cout << timer.process().print({rt_graph::Stat::Count, rt_graph::Stat::Total,
+                                                                rt_graph::Stat::Percentage,
+                                                                rt_graph::Stat::SelfPercentage})
+                                      << std::endl;
+                        }
+                        return;
+                    }
+                    if (stop_) {
+                        cancel_waiting_locked();
+                    }
+                    item = pick_host_locked();
+                    if (item && item->active) {
+                        break;
+                    }
+                    if (!item && want_job_locked()) {
+                        read = true;
+                        num_reading_++;
+                        break;
+                    }
+                    if (item) {
+                        break;
+                    }
+                    num_idle_++;
+                    cv_device_.notify_all();
+                    cv_host_.wait_for(lock, std::chrono::milliseconds(200));
+                    num_idle_--;
+                }
+                if (item) {
+                    item->in_work = true;
+                }
+            }
+            if (read) {
+                Job job;
+                bool found{false};
+                {
+                    std::lock_guard<std::mutex> lock(mutex_next_);
+                    found = next_job_(job);
+                }
+                std::lock_guard<std::mutex> lock(mutex_);
+                num_reading_--;
+                if (found) {
+                    items_.emplace_back();
+                    items_.back().crystal = std::make_unique<Crystal>(std::move(job));
+                    items_.back().order   = counter_++;
+                    items_.back().queue   = items_.back().order;
+                } else {
+                    no_more_jobs_ = true;
+                }
+                cv_host_.notify_all();
+                continue;
+            }
+            bool done{false};
+            {
+                In_work w(item->crystal->id());
+                auto& c = *item->crystal;
+                if (stop_) {
+                    c.cancel("stopped");
+                }
+                if (c.stage() == stage_t::host) {
+                    c.run_host();
+                } else {
+                    Crystal::run_device(*backend, c.stage(), {&c});
+                }
+                done = c.stage() == stage_t::done;
+                if (done) {
+                    if (c.result().value("reason", std::string()) == "stopped") {
+                        std::lock_guard<std::mutex> lock(mutex_done_);
+                        dropped_(c);
+                    } else {
+                        after_work(*item);
+                    }
+                }
+            }
+            warnings.str("");
+            warnings.clear();
+            put_back({item});
+            if (!options_.print_profile) {
+                timer.clear(1000);
+            }
+            if (done) {
+                /* give the memory of the finished crystal back to the system */
+                malloc_trim(size_t(64) << 20);
+            }
+        }
+    }
+
+    /// The only thread which touches the device.
+    void
+    device()
+    {
+        omp_set_num_threads(options_.num_device_threads);
+        rt_graph::Timer timer(1);
+        thread_rtgraph_timer()    = &timer;
+        power::Profile::enabled() = false;
+        std::stringstream warnings;
+        rte::warning_stream() = &warnings;
+
+        while (true) {
+            std::vector<Item*> list;
+            stage_t stage{stage_t::done};
+            auto t0 = clock_t::now();
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                while (true) {
+                    if (finished_locked()) {
+                        cv_host_.notify_all();
+                        break;
+                    }
+                    stage = pick_device_locked(std::chrono::duration<double>(clock_t::now() - t0).count());
+                    if (stage != stage_t::done) {
+                        for (auto& e : items_) {
+                            if (!e.in_work && e.crystal->stage() == stage && (stage != stage_t::open || e.active)) {
+                                e.in_work = true;
+                                e.coming  = stage_t::done;
+                                list.push_back(&e);
+                            }
+                        }
+                        break;
+                    }
+                    cv_device_.wait_for(lock, std::chrono::milliseconds(20));
+                }
+                stats_.device_idle += std::chrono::duration<double>(clock_t::now() - t0).count();
+            }
+            if (list.empty()) {
+                break;
+            }
+            t0 = clock_t::now();
+            std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
+            std::vector<Crystal*> crystals;
+            int num_problems{0};
+            for (auto e : list) {
+                crystals.push_back(e->crystal.get());
+                num_problems += e->crystal->num_band_problems();
+            }
+            {
+                In_work w(crystals.size() == 1 ? crystals[0]->id() : std::string());
+                if (stop_) {
+                    for (auto c : crystals) {
+                        c->cancel("stopped");
+                    }
+                    for (auto c : crystals) {
+                        if (c->stage() == stage_t::close) {
+                            Crystal::run_device(*backend_, stage_t::close, {c});
+                        }
+                    }
+                } else {
+                    Crystal::run_device(*backend_, stage, crystals);
+                }
+            }
+            warnings.str("");
+            warnings.clear();
+            timer.clear(1000);
+            stats_.device_busy += std::chrono::duration<double>(clock_t::now() - t0).count();
+            stats_.num_calls++;
+            stats_.num_stacked += crystals.size();
+            if (stage == stage_t::bands) {
+                stats_.num_band_calls++;
+                stats_.num_band_crystals += crystals.size();
+                stats_.num_band_problems += num_problems;
+                stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
+            }
+            put_back(list);
+        }
+        backend_.reset();
+    }
+
+    void
+    guarded(std::function<void()> f__)
+    {
+        try {
+            f__();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!error_) {
+                error_ = std::current_exception();
+            }
+            cv_host_.notify_all();
+            cv_device_.notify_all();
+        }
+    }
+
+  public:
+    Stream(Stream_options const& options__, std::function<bool(Job&)> next__,
+           std::function<void(Crystal const&)> done__, std::function<void(Crystal const&)> dropped__,
+           std::atomic<bool> const& stop__)
+        : options_(options__)
+        , next_job_(next__)
+        , done_(done__)
+        , dropped_(dropped__)
+        , stop_(stop__)
+    {
+    }
+
+    Stream_stats
+    run()
+    {
+        auto t0 = clock_t::now();
+
+        size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
+        host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;
+
+        stack_ = options_.stack != Stream_options::stack_t::no;
+        std::vector<std::thread> threads;
+        std::atomic<bool> device_ready{false};
+        if (stack_) {
+            threads.emplace_back([&]() {
+                guarded([&]() {
+                    /* a GPU context belongs to the thread which works with it */
+                    backend_ = make_backend(options_.backend);
+                    if (backend_->name() == "cpu" && options_.stack == Stream_options::stack_t::automatic) {
+                        /* cores are the same for host and device stages, a queue between them would only cost time */
+                        stack_ = false;
+                        backend_.reset();
+                    } else {
+                        device_limit_ = options_.device_memory ? options_.device_memory : backend_->available();
+                    }
+                });
+                device_ready = true;
+                if (stack_ && !error_) {
+                    guarded([&]() { device(); });
+                }
+            });
+            while (!device_ready) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (!stack_) {
+            device_limit_ = options_.device_memory ? options_.device_memory : host_limit_;
+        }
+        for (int i = 0; i < options_.num_workers; i++) {
+            threads.emplace_back([&]() { guarded([&]() { worker(); }); });
+        }
+        for (auto& t : threads) {
+            t.join();
+        }
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+        stats_.wall = std::chrono::duration<double>(clock_t::now() - t0).count();
+        return stats_;
+    }
+};
+
+} // namespace
+
+char const*
+crystal_in_work() noexcept
+{
+    return current_id;
+}
+
+Stream_stats
+run_stream(Stream_options const& options__, std::function<bool(Job&)> next__,
+           std::function<void(Crystal const&)> done__, std::function<void(Crystal const&)> dropped__,
+           std::atomic<bool> const& stop__)
+{
+    /* the default handler of GSL ends the program */
+    gsl_set_error_handler_off();
+
+    Stream s(options__, next__, done__, dropped__, stop__);
+    return s.run();
+}
+
+} // namespace sirius::stacked
