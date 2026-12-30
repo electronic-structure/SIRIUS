@@ -83,6 +83,11 @@ Without a GPU, `-DSIRIUS_STACKED_CUDA_STANDIN=ON` builds the same source as plai
          apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp -lcublas -lcufft -lcusolver -o test_stacked_backend
     ./test_stacked_backend --bench
     SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas ./test_stacked_backend --no_tests --bench
+    SIRIUS_STACKED_PROFILE=1 ./test_stacked_backend --no_tests --bench --crystals=32
+    ./test_stacked_backend --no_tests --scan
+
+The third line adds the time of each kernel, the last one compares the versions of the matrix product and of the
+transforms for many sizes.
 
 The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DSIRIUS_USE_FP32=OFF`, target
 `sirius.stream`; SpFFT and SPLA must have been built with CUDA, but the engine does not use them on the device.

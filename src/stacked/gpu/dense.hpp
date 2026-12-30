@@ -13,7 +13,7 @@
  *  Shapes of the jobs differ almost always (number of plane waves, number of unconverged bands), while library calls
  *  for batches want equal shapes. Here a block works on one 32 x 32 tile of the result and looks up its job in a table.
  *  Multiplication, Cholesky factorization and triangular solve share the same inner loop: 64 threads, each keeping
- *  4 x 4 elements of the result in registers.
+ *  4 x 4 elements of the result in registers. The multiplication can also be made with other tiles.
  */
 
 #ifndef __STACKED_GPU_DENSE_HPP__
@@ -29,73 +29,102 @@ constexpr int tile_threads = 64;
 constexpr int tile_shared = 2 * tile_size * tile_size;
 
 STACKED_CONSTEXPR int
-num_tiles(int n)
+num_tiles(int n, int size = tile_size)
 {
-    return (n + tile_size - 1) / tile_size;
+    return (n + size - 1) / size;
 }
 
-/// 4 x 4 elements of a thread.
+/// RM x RN elements of a thread.
+template <int RM = 4, int RN = 4>
 struct Tile_sum
 {
-    zc c[4][4];
+    zc c[RM][RN];
 };
 
+template <int RM, int RN>
 STACKED_DEVICE void
-tile_zero(Tile_sum& s)
+tile_zero(Tile_sum<RM, RN>& s)
 {
     STACKED_UNROLL
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < RM; i++) {
         STACKED_UNROLL
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < RN; j++) {
             s.c[i][j] = zc{0, 0};
         }
     }
 }
 
-/// Load a tile of a matrix: shm[r + 32 * l] = M(r, l), r < num_r, l < num_l.
-/** If the index r runs along the columns in memory then M(r, l) = a[r + ld * l], otherwise a[l + ld * r]. */
+/// Load a tile of a matrix: shm[r + R * l] = M(r, l), r < num_r <= R, l < num_l <= L.
+/** If the index r runs along the columns in memory then M(r, l) = a[r + ld * l], otherwise a[l + ld * r].
+ *  A thread first asks for several elements and then stores them: one element at a time would mean to wait for the
+ *  device memory (hundreds of cycles) before each of them, which costs more than the multiplication itself. */
+template <int R = tile_size, int L = tile_size, int T = tile_threads>
 STACKED_DEVICE void
 tile_load(int tid, bool r_first, bool conj__, zc const* a, int64_t ld, int num_r, int num_l, zc* shm)
 {
+    constexpr int num_loads = 8;
+
     if (r_first) {
-        for (int e = tid; e < tile_size * num_l; e += tile_threads) {
-            int const r = e % tile_size;
-            int const l = e / tile_size;
-            if (r < num_r) {
-                zc const z = a[r + ld * l];
-                shm[e]     = conj__ ? conj(z) : z;
+        for (int e0 = tid; e0 < R * num_l; e0 += num_loads * T) {
+            zc z[num_loads];
+            STACKED_UNROLL
+            for (int q = 0; q < num_loads; q++) {
+                int const e = e0 + q * T;
+                if (e < R * num_l && e % R < num_r) {
+                    z[q] = a[e % R + ld * (e / R)];
+                }
+            }
+            STACKED_UNROLL
+            for (int q = 0; q < num_loads; q++) {
+                int const e = e0 + q * T;
+                if (e < R * num_l && e % R < num_r) {
+                    shm[e] = conj__ ? conj(z[q]) : z[q];
+                }
             }
         }
     } else {
-        for (int e = tid; e < tile_size * num_r; e += tile_threads) {
-            int const l = e % tile_size;
-            int const r = e / tile_size;
-            if (l < num_l) {
-                zc const z                = a[l + ld * r];
-                shm[r + tile_size * l] = conj__ ? conj(z) : z;
+        for (int e0 = tid; e0 < L * num_r; e0 += num_loads * T) {
+            zc z[num_loads];
+            STACKED_UNROLL
+            for (int q = 0; q < num_loads; q++) {
+                int const e = e0 + q * T;
+                if (e < L * num_r && e % L < num_l) {
+                    z[q] = a[e % L + ld * (e / L)];
+                }
+            }
+            STACKED_UNROLL
+            for (int q = 0; q < num_loads; q++) {
+                int const e = e0 + q * T;
+                if (e < L * num_r && e % L < num_l) {
+                    shm[e / L + R * (e % L)] = conj__ ? conj(z[q]) : z[q];
+                }
             }
         }
     }
 }
 
-/// s += A * B^T for the loaded tiles.
+/// s += A * B^T for the loaded tiles of TM and TN rows.
+template <int TM = tile_size, int TN = tile_size, int RM, int RN>
 STACKED_DEVICE void
-tile_multiply(int tid, int num_l, zc const* a, zc const* b, Tile_sum& s)
+tile_multiply(int tid, int num_l, zc const* a, zc const* b, Tile_sum<RM, RN>& s)
 {
-    int const i0 = 4 * (tid % 8);
-    int const j0 = 4 * (tid / 8);
+    int const i0 = RM * (tid % (TM / RM));
+    int const j0 = RN * (tid / (TM / RM));
     for (int l = 0; l < num_l; l++) {
-        zc x[4];
-        zc y[4];
+        zc x[RM];
+        zc y[RN];
         STACKED_UNROLL
-        for (int i = 0; i < 4; i++) {
-            x[i] = a[i0 + i + tile_size * l];
-            y[i] = b[j0 + i + tile_size * l];
+        for (int i = 0; i < RM; i++) {
+            x[i] = a[i0 + i + TM * l];
         }
         STACKED_UNROLL
-        for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < RN; j++) {
+            y[j] = b[j0 + j + TN * l];
+        }
+        STACKED_UNROLL
+        for (int i = 0; i < RM; i++) {
             STACKED_UNROLL
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < RN; j++) {
                 add_mul(s.c[i][j], x[i], y[j]);
             }
         }
@@ -120,19 +149,29 @@ struct Gemm_item
 };
 
 /// C = alpha op(A) op(B) + beta C
+/** A block makes a tile of TM x TN elements of C, each thread RM x RN of them; L terms of the sum are loaded at once.
+ *  Every element is summed in the natural order of the index k, thus the result does not depend on these numbers. */
+template <int TM = tile_size, int TN = tile_size, int L = tile_size, int RM = 4, int RN = 4>
 struct Gemm_kernel
 {
-    static constexpr int num_threads = tile_threads;
+    static constexpr int num_threads = (TM / RM) * (TN / RN);
+    static constexpr int num_shared  = (TM + TN) * L;
 
     Gemm_item const* items;
     int const* prefix;
     int num_items;
 
+    static int64_t
+    num_blocks(int m, int n)
+    {
+        return static_cast<int64_t>(num_tiles(m, TM)) * num_tiles(n, TN);
+    }
+
     struct State
     {
         Gemm_item g;
         int i0, j0, num_i, num_j;
-        Tile_sum sum;
+        Tile_sum<RM, RN> sum;
     };
 
     STACKED_DEVICE int
@@ -141,56 +180,63 @@ struct Gemm_kernel
         int i = find_job(prefix, num_items, block);
         s.g   = items[i];
         block -= prefix[i];
-        int const mt = num_tiles(s.g.m);
-        s.i0         = tile_size * (block % mt);
-        s.j0         = tile_size * (block / mt);
-        s.num_i      = s.g.m - s.i0 < tile_size ? s.g.m - s.i0 : tile_size;
-        s.num_j      = s.g.n - s.j0 < tile_size ? s.g.n - s.j0 : tile_size;
+        int const mt = num_tiles(s.g.m, TM);
+        s.i0         = TM * (block % mt);
+        s.j0         = TN * (block / mt);
+        s.num_i      = s.g.m - s.i0 < TM ? s.g.m - s.i0 : TM;
+        s.num_j      = s.g.n - s.j0 < TN ? s.g.n - s.j0 : TN;
         tile_zero(s.sum);
-        return s.g.k == 0 ? 1 : 2 * num_tiles(s.g.k);
+        return s.g.k == 0 ? 1 : 2 * num_tiles(s.g.k, L);
     }
 
     STACKED_DEVICE void
     phase(int ph, int tid, State& s, void* shm__) const
     {
         zc* sa             = static_cast<zc*>(shm__);
-        zc* sb             = sa + tile_size * tile_size;
+        zc* sb             = sa + TM * L;
         Gemm_item const& g = s.g;
-        int64_t const l0   = static_cast<int64_t>(ph / 2) * tile_size;
-        int const num_l    = g.k - l0 < tile_size ? static_cast<int>(g.k - l0) : tile_size;
+        int64_t const l0   = static_cast<int64_t>(ph / 2) * L;
+        int const num_l    = g.k - l0 < L ? static_cast<int>(g.k - l0) : L;
 
         if (ph % 2 == 0 && g.k > 0) {
             if (g.conj_a) {
-                tile_load(tid, false, true, g.a + l0 + g.lda * s.i0, g.lda, s.num_i, num_l, sa);
+                tile_load<TM, L, num_threads>(tid, false, true, g.a + l0 + g.lda * s.i0, g.lda, s.num_i, num_l, sa);
             } else {
-                tile_load(tid, true, false, g.a + s.i0 + g.lda * l0, g.lda, s.num_i, num_l, sa);
+                tile_load<TM, L, num_threads>(tid, true, false, g.a + s.i0 + g.lda * l0, g.lda, s.num_i, num_l, sa);
             }
             if (g.conj_b) {
-                tile_load(tid, true, true, g.b + s.j0 + g.ldb * l0, g.ldb, s.num_j, num_l, sb);
+                tile_load<TN, L, num_threads>(tid, true, true, g.b + s.j0 + g.ldb * l0, g.ldb, s.num_j, num_l, sb);
             } else {
-                tile_load(tid, false, false, g.b + l0 + g.ldb * s.j0, g.ldb, s.num_j, num_l, sb);
+                tile_load<TN, L, num_threads>(tid, false, false, g.b + l0 + g.ldb * s.j0, g.ldb, s.num_j, num_l, sb);
             }
             return;
         }
-        int const i1 = 4 * (tid % 8);
-        int const j1 = 4 * (tid / 8);
+        int const i1 = RM * (tid % (TM / RM));
+        int const j1 = RN * (tid / (TM / RM));
         if (i1 >= s.num_i || j1 >= s.num_j) {
             return;
         }
         if (g.k > 0) {
-            tile_multiply(tid, num_l, sa, sb, s.sum);
-            if (l0 + tile_size < g.k) {
+            tile_multiply<TM, TN>(tid, num_l, sa, sb, s.sum);
+            if (l0 + L < g.k) {
                 return;
             }
         }
         STACKED_UNROLL
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < RN; j++) {
+            zc* c = g.c + s.i0 + i1 + g.ldc * (s.j0 + j1 + j);
+            zc old[RM];
             STACKED_UNROLL
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < RM; i++) {
+                if (!g.overwrite && i1 + i < s.num_i && j1 + j < s.num_j) {
+                    old[i] = c[i];
+                }
+            }
+            STACKED_UNROLL
+            for (int i = 0; i < RM; i++) {
                 if (i1 + i < s.num_i && j1 + j < s.num_j) {
-                    zc& c      = g.c[s.i0 + i1 + i + g.ldc * (s.j0 + j1 + j)];
                     zc const r = g.alpha * s.sum.c[i][j];
-                    c          = g.overwrite ? r : r + g.beta * c;
+                    c[i]       = g.overwrite ? r : r + g.beta * old[i];
                 }
             }
         }
@@ -225,7 +271,7 @@ struct Trsm_kernel
         /* current panel and phase of the panel */
         int panel;
         int step;
-        Tile_sum sum;
+        Tile_sum<> sum;
     };
 
     STACKED_DEVICE int
@@ -330,7 +376,7 @@ struct Potrf_diag_kernel
         int num;
         /* order of the leading minor which is not positive definite */
         int bad;
-        Tile_sum sum;
+        Tile_sum<> sum;
     };
 
     STACKED_DEVICE int
@@ -439,7 +485,7 @@ struct Potrf_row_kernel
         Potrf_item t;
         int j0;
         int num;
-        Tile_sum sum;
+        Tile_sum<> sum;
     };
 
     STACKED_DEVICE int

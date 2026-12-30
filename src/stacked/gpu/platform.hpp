@@ -182,6 +182,8 @@ launch(cudaStream_t stream__, K const& k__, int num_blocks__, int num_shared__)
         }
         allowed = shared_bytes;
     }
+    /* forget what earlier calls have left: an event which was not ready, a failed allocation somewhere else */
+    cudaGetLastError();
 #if defined(__CUDACC__)
     run_kernel<K><<<num_blocks__, K::num_threads, shared_bytes, stream__>>>(k__);
 #else
