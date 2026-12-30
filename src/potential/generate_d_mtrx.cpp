@@ -155,13 +155,23 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
                 int na = atom_type.num_atoms();
                 int nv = ctx_.num_mag_dims() + 1;
                 ctx_.augmentation_op(iat).sum().sum_gvec(
-                        [&](int igloc, std::complex<double>* v) {
-                            int ig = ctx_.gvec().offset() + igloc;
+                        [&](int n, int const* igloc, std::complex<double>* v) {
+                            std::vector<double> phase(2 * n);
+                            double* re = phase.data();
+                            double* im = phase.data() + n;
                             for (int i = 0; i < na; i++) {
                                 /* V(G) * exp(i * G * r_{alpha}) */
-                                auto z = ctx_.gvec_phase_factor(ig, atom_type.atom_id(i));
+                                ctx_.gvec_phase_factors(atom_type.atom_id(i), n, igloc, re, im);
                                 for (int iv = 0; iv < nv; iv++) {
-                                    v[i + na * iv] = fields__[iv]->rg().f_pw_local(igloc) * z;
+                                    auto const* f = reinterpret_cast<double const*>(&fields__[iv]->rg().f_pw_local(0));
+                                    auto* vj      = reinterpret_cast<double*>(v + i + na * iv);
+                                    #pragma omp simd
+                                    for (int j = 0; j < n; j++) {
+                                        double a                = f[2 * igloc[j]];
+                                        double b                = f[2 * igloc[j] + 1];
+                                        vj[2 * na * nv * j]     = a * re[j] - b * im[j];
+                                        vj[2 * na * nv * j + 1] = a * im[j] + b * re[j];
+                                    }
                                 }
                             }
                         },

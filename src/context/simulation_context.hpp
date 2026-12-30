@@ -588,6 +588,26 @@ class Simulation_context : public Simulation_parameters
         return gvec_phase_factor(gvec().gvec(gvec_index_t::global(ig__)), ia__);
     }
 
+    /// Phase factors \f$ e^{i {\bf G} {\bf r}_{\alpha}} \f$ of one atom for a list of local G-vectors.
+    inline void
+    gvec_phase_factors(int ia__, int n__, int const* igloc__, double* re__, double* im__) const
+    {
+        auto const& gv = gvec();
+        auto const* px = &phase_factors_(0, 0, ia__);
+        auto const* py = &phase_factors_(1, 0, ia__);
+        auto const* pz = &phase_factors_(2, 0, ia__);
+        for (int i = 0; i < n__; i++) {
+            auto G  = gv.gvec(gvec_index_t::local(igloc__[i]));
+            auto x  = px[3 * G[0]];
+            auto y  = py[3 * G[1]];
+            auto z  = pz[3 * G[2]];
+            auto a  = x.real() * y.real() - x.imag() * y.imag();
+            auto b  = x.real() * y.imag() + x.imag() * y.real();
+            re__[i] = a * z.real() - b * z.imag();
+            im__[i] = a * z.imag() + b * z.real();
+        }
+    }
+
     inline auto const&
     gvec_coord() const
     {

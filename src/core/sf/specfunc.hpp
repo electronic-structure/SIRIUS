@@ -545,12 +545,18 @@ dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool di
     r3::vector<double> dtheta_dr({cost * cosp, cost * sinp, -sint});
     r3::vector<double> dphi_dr({-sinp, cosp, 0});
 
-    std::vector<double> dRlm_dt(lmmax);
-    std::vector<double> dRlm_dp_sin_t(lmmax);
+    /* this function is called for each G-vector: do not allocate every time */
+    thread_local std::vector<double> dRlm_dt;
+    thread_local std::vector<double> dRlm_dp_sin_t;
+    thread_local std::vector<double> plm;
+    thread_local std::vector<double> dplm;
+    thread_local std::vector<double> plm_y;
 
-    std::vector<double> plm((lmax__ + 1) * (lmax__ + 2) / 2);
-    std::vector<double> dplm((lmax__ + 1) * (lmax__ + 2) / 2);
-    std::vector<double> plm_y((lmax__ + 1) * (lmax__ + 2) / 2);
+    dRlm_dt.assign(lmmax, 0);
+    dRlm_dp_sin_t.assign(lmmax, 0);
+    plm.assign((lmax__ + 1) * (lmax__ + 2) / 2, 0);
+    dplm.assign((lmax__ + 1) * (lmax__ + 2) / 2, 0);
+    plm_y.assign((lmax__ + 1) * (lmax__ + 2) / 2, 0);
 
     auto ilm = [](int l, int m) { return l * (l + 1) / 2 + m; };
 

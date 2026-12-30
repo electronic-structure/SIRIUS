@@ -1794,15 +1794,27 @@ Density::generate_rho_aug() const
         if (ctx_.processing_unit() == device_t::CPU) {
             int na = atom_type.num_atoms();
             int nv = ctx_.num_mag_dims() + 1;
-            ctx_.augmentation_op(iat).sum().sum_projectors(dm, [&](int igloc, std::complex<double> const* s) {
-                int ig = ctx_.gvec().offset() + igloc;
-                for (int i = 0; i < na; i++) {
-                    auto z = std::conj(ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)));
-                    for (int iv = 0; iv < nv; iv++) {
-                        rho_aug(igloc, iv) += z * s[i + na * iv];
-                    }
-                }
-            });
+            ctx_.augmentation_op(iat).sum().sum_projectors(
+                    dm, [&](int n, int const* igloc, std::complex<double> const* s) {
+                        std::vector<double> phase(2 * n);
+                        double* re = phase.data();
+                        double* im = phase.data() + n;
+                        for (int i = 0; i < na; i++) {
+                            ctx_.gvec_phase_factors(atom_type.atom_id(i), n, igloc, re, im);
+                            for (int iv = 0; iv < nv; iv++) {
+                                auto* rho      = reinterpret_cast<double*>(&rho_aug(0, iv));
+                                auto const* sj = reinterpret_cast<double const*>(s + i + na * iv);
+                        /* the G-vectors are all different; multiply with the conjugated phase factor */
+                        #pragma omp simd
+                                for (int j = 0; j < n; j++) {
+                                    double a = sj[2 * na * nv * j];
+                                    double b = sj[2 * na * nv * j + 1];
+                                    rho[2 * igloc[j]] += re[j] * a + im[j] * b;
+                                    rho[2 * igloc[j] + 1] += re[j] * b - im[j] * a;
+                                }
+                            }
+                        }
+                    });
             continue;
         }
 

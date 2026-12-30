@@ -602,31 +602,39 @@ Stress::calc_stress_us()
             /* contributions of all G-vectors; kept for each thread and added in a fixed order */
             std::vector<r3::matrix<double>> st(omp_get_max_threads());
             ctx_.augmentation_op(iat).sum().sum_projectors_deriv(
-                    *ctx_.ri().aug_djl_, dm, [&](int igloc, std::complex<double> const* s) {
-                        int ig   = ctx_.gvec().offset() + igloc;
-                        auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
-                        double g = gvc.length();
-                        if (ig == 0) {
-                            return;
-                        }
-                        double x[3] = {0, 0, 0};
-                        for (int iv = 0; iv < nv; iv++) {
-                            auto v = potential_.component(iv).rg().f_pw_local(igloc);
-                            if (ctx_.cb().external_xc_) {
-                                v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
-                                             : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(igloc);
-                            }
-                            for (int i = 0; i < na; i++) {
-                                auto z = ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)) * v;
-                                for (int nu : {0, 1, 2}) {
-                                    x[nu] += std::real(std::conj(s[i + na * (iv + nv * nu)]) * z);
+                    *ctx_.ri().aug_djl_, dm, [&](int n, int const* igloc, std::complex<double> const* s) {
+                        std::vector<double> phase(2 * n);
+                        std::vector<double> x(3 * n, 0);
+                        double* re = phase.data();
+                        double* im = phase.data() + n;
+                        for (int i = 0; i < na; i++) {
+                            ctx_.gvec_phase_factors(atom_type.atom_id(i), n, igloc, re, im);
+                            for (int j = 0; j < n; j++) {
+                                for (int iv = 0; iv < nv; iv++) {
+                                    auto v = potential_.component(iv).rg().f_pw_local(igloc[j]);
+                                    if (ctx_.cb().external_xc_) {
+                                        v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc[j])
+                                                     : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(
+                                                               igloc[j]);
+                                    }
+                                    auto z = std::complex<double>(re[j], im[j]) * v;
+                                    for (int nu : {0, 1, 2}) {
+                                        x[3 * j + nu] += std::real(std::conj(s[i + na * (iv + nv * (nu + 3 * j))]) * z);
+                                    }
                                 }
                             }
                         }
                         auto& sth = st[omp_get_thread_num()];
-                        for (int nu : {0, 1, 2}) {
-                            for (int mu : {0, 1, 2}) {
-                                sth(mu, nu) -= x[nu] * gvc[mu] / g;
+                        for (int j = 0; j < n; j++) {
+                            if (ctx_.gvec().offset() + igloc[j] == 0) {
+                                continue;
+                            }
+                            auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc[j]));
+                            double g = gvc.length();
+                            for (int nu : {0, 1, 2}) {
+                                for (int mu : {0, 1, 2}) {
+                                    sth(mu, nu) -= x[3 * j + nu] * gvc[mu] / g;
+                                }
                             }
                         }
                     });
