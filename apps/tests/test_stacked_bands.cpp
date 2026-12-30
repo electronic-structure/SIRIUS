@@ -943,6 +943,62 @@ test_small_basis(std::string const& fname__, Backend& backend__)
     }
 }
 
+/// Print what a crystal stores on the device, check it against real allocations and tell how many crystals fit.
+static void
+test_memory(std::string const& fname__, json const& change__, Backend& backend__, double device_gb__)
+{
+    Crystal c(fname__, change__);
+    c.initial_potential();
+    Hamiltonian0<double> H0(c.dft->potential());
+    auto m = Crystal_bands::device_memory(*c.ctx, *c.kset);
+
+    size_t np{0};
+    size_t ngk{0};
+    size_t start = backend__.stats().bytes_allocated;
+    {
+        Crystal_bands bands(backend__, *c.ctx, *c.kset);
+        bands.set_potential(H0);
+        for (int ik = 0; ik < c.kset->num_kpoints(); ik++) {
+            np += bands.impl().projectors_size(ik) * sizeof(complex_t);
+            ngk += bands.impl().k[ik].ngk;
+        }
+        size_t stored = backend__.stats().bytes_allocated - start;
+        backend__.reset_stats();
+        std::vector<Band_request> req(1);
+        req[0].crystal   = &bands;
+        req[0].tolerance = 1e-6;
+        req[0].num_steps = 3;
+        stacked::initialize_subspace(backend__, req);
+        size_t moved = backend__.stats().bytes_to_device;
+        stacked::diagonalize(backend__, req);
+        moved       = backend__.stats().bytes_to_device - moved;
+        size_t work = backend__.stats().bytes_peak - start - stored;
+
+        auto mb = [](size_t x) { return x / 1048576.0; };
+        std::printf("%i atoms, %i k-points, %i bands, %zu plane-waves, %i projectors made from %i functions\n",
+                    c.ctx->unit_cell().num_atoms(), c.kset->num_kpoints(), c.ctx->num_bands(),
+                    ngk / c.kset->num_kpoints(), bands.impl().num_projectors(), bands.impl().num_beta_type);
+        std::printf("  MB: wave-functions %.1f, for projectors %.1f (complete projectors would be %.1f), other %.1f\n",
+                    mb(m.wave_functions), mb(m.projectors), mb(np), mb(m.other));
+        std::printf("  MB: stored %.1f, measured %.1f; work space %.1f, measured %.1f, for one k-point %.1f\n",
+                    mb(m.stored()), mb(stored), mb(m.work), mb(work), mb(m.largest_work));
+        std::printf("  MB sent to the device in one call of the band solver: %.2f\n", mb(moved));
+        report("stored memory stays below the estimate", stored > m.stored(), 0);
+        report("work space stays below the estimate", work > m.work, 0);
+    }
+    if (device_gb__ > 0) {
+        /* the same rule as in the stream */
+        size_t limit = static_cast<size_t>(device_gb__ * 1e9);
+        size_t n{0};
+        while (m.stored() * (n + 1) + stacked::shared_work_bytes(limit, m.work * (n + 1), m.largest_work) <= limit) {
+            n++;
+        }
+        size_t full = m.stored() - m.projectors + np + m.work;
+        std::printf("  %zu crystals fit into %.1f GB, %zu if each has complete projectors and its own work space\n", n,
+                    device_gb__, limit / full);
+    }
+}
+
 int
 main(int argn, char** argv)
 {
@@ -953,6 +1009,7 @@ main(int argn, char** argv)
                    {"tol=", "{double} tight tolerance of band energies"},
                    {"scf", "run self-consistent loops"},
                    {"hard_cases", "little memory, dependent functions, NaNs, very small basis"},
+                   {"memory=", "{double} print memory of each crystal and how many of them fit into so many GB"},
                    {"skip_normal", "do not run the normal code in self-consistent loops"}});
     auto input  = split(args.value<std::string>("input"), ',');
     auto change = json::parse(args.value<std::string>("change", "{}"));
@@ -961,7 +1018,11 @@ main(int argn, char** argv)
     {
         auto backend_ptr = stacked::make_backend(args.value<std::string>("backend", "cpu"));
         auto backend     = std::make_unique<Test_backend>(*backend_ptr);
-        if (args.exist("hard_cases")) {
+        if (args.exist("memory")) {
+            for (auto& f : input) {
+                test_memory(f, change, *backend, args.value<double>("memory"));
+            }
+        } else if (args.exist("hard_cases")) {
             test_hard_cases(input, change, *backend);
             test_small_basis(input[0], *backend);
         } else if (args.exist("scf")) {
