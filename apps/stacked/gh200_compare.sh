@@ -427,7 +427,7 @@ def copies(a):
         for r in c.results:
             n[r["status"]] = n.get(r["status"], 0) + 1
         print("%.0f s, " % elapsed + ", ".join("%i %s" % (v, k) for k, v in sorted(n.items())))
-        for r in [r for r in c.results if r["status"] in ("failed", "not_converged")][:3]:
+        for r in [r for r in c.results if r["status"] in ("failed", "not_converged")][:20]:
             print("%s: %s %s" % (r["id"], r["status"], r.get("reason", "")))
 
 
@@ -561,7 +561,7 @@ def summary(work, name, processes):
                 bad += 1
         bad += not ids
     for tag, mode, res, elapsed, num, smi in runs:
-        for r in [r for r in res if r["status"] not in ("ok", "stopped")][:3]:
+        for r in [r for r in res if r["status"] not in ("ok", "stopped")][:20]:
             print("%s, %s: %s %s" % (tag, r["id"], r["status"], r.get("reason", "")))
             bad += 1
     return bad > 0

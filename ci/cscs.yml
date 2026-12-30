@@ -51,6 +51,7 @@ stacked engine gh200:
     when: always
     paths:
       - gh200_node.log
+      - gh200_matrices/
   variables:
     # about 32 minutes for the first part and 10 for the second, the rest is for unpacking and compiling the test
     SLURM_TIMELIMIT: '01:00:00'

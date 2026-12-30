@@ -1,5 +1,6 @@
 #!/bin/bash
-# Job on one GH200: apps/stacked/gh200_first_run.sh and, if it has no problems, apps/stacked/gh200_compare.sh.
+# Job on one GH200: apps/stacked/gh200_first_run.sh, gh200_stress.sh and gh200_compare.sh. A problem in one of them makes
+# the job red, but the others are done anyway. Matrices for which the eigen-solver has failed are in gh200_matrices.
 # With GH200_MODULES=4 the job has all modules of a node: apps/stacked/gh200_node.sh runs both scripts side by side.
 # Runs inside the uenv of the build job, SIRIUS is unpacked in $GH200_STAGE.
 
@@ -106,15 +107,19 @@ done
 # ------------------------------------------------------------------------------------------------------------------
 # both scripts print everything that is in their logs
 export OMP_NUM_THREADS=1
+mkdir -p gh200_matrices
+export SIRIUS_STACKED_DUMP="$PWD/gh200_matrices"
 if [ "${GH200_MODULES:-1}" = 4 ]; then
     GH200_WORK="$work/node" ./apps/stacked/gh200_node.sh gh200_node.log
     exit
 fi
 GH200_WORK="$work/first_run" ./apps/stacked/gh200_first_run.sh gh200_first_run.log
 code=$?
+GH200_WORK="$work/stress" STACKED_TEST="$work/first_run/test_stacked_backend" STRESS_MATRICES="$SIRIUS_STACKED_DUMP" \
+    ./apps/stacked/gh200_stress.sh gh200_stress.log || code=1
+GH200_WORK="$work/compare" ./apps/stacked/gh200_compare.sh gh200_compare.log || code=1
 if [ $code != 0 ]; then
     echo
-    echo "gh200_first_run.sh has problems (exit code $code): gh200_compare.sh is not started"
-    exit $code
+    echo "a script has problems, see above"
 fi
-GH200_WORK="$work/compare" ./apps/stacked/gh200_compare.sh gh200_compare.log
+exit $code

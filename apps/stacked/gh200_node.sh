@@ -13,7 +13,7 @@ help_text="All four modules of a node with GH200: a node hour costs the same if 
   LOG           name of the log file (default: gh200_node.log)
 
 First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
-  module 0      gh200_first_run.sh
+  module 0      gh200_first_run.sh, then gh200_stress.sh (3 minutes)
   module 1-3    the runs of gh200_compare.sh, two on each: sirius.stream and 1 process of sirius.scf, 4 and 8, 16 and 32
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
@@ -23,7 +23,8 @@ The speed-up is the sum of the rates of the four over the rate of the one, both 
 Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs visible.
 
 Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the two scripts, and
-  GH200_FIRST_RUN       0: without gh200_first_run.sh, module 0 is not used in the first part (default: 1)
+  GH200_FIRST_RUN       0: without the two scripts, module 0 is not used in the first part (default: 1)
+  SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
   GH200_PART_MINUTES    time for the first part (default: 30)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
@@ -180,7 +181,7 @@ def table(work, num):
         print("the same crystal alone and next to the other modules: %i crystals, largest difference of the energy %.1e Ha" %
               (len(both), max(abs(a[i]["energy"] - b[i]["energy"]) for i in both)))
     for tag, r in runs:
-        for e in r[4][:3]:
+        for e in r[4][:20]:
             print("%s: %s" % (tag, e))
             result = 1
     return result
@@ -211,14 +212,28 @@ for m in 0 1 2 3; do
     # the scripts take the host cores which they are allowed to use
     if [ $m = 0 ]; then
         [ "$first_run" = 1 ] || continue
-        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" \
-            taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
+        # problems of the first script do not stop the second one
+        (
+            export CUDA_VISIBLE_DEVICES="${gpus[m]}"
+            child=""
+            trap '[ -z "$child" ] || { kill $child 2> /dev/null; wait $child; }; exit 130' TERM INT
+            GH200_WORK="$work/part0" taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part0.log" &
+            child=$!
+            wait $child
+            code=$?
+            GH200_WORK="$work/stress" STACKED_TEST="$work/part0/test_stacked_backend" \
+                STRESS_MATRICES="${SIRIUS_STACKED_DUMP:-$work/matrices}" \
+                taskset -c "${cores[m]}" "$root/apps/stacked/gh200_stress.sh" "$work/stress.log" &
+            child=$!
+            wait $child || code=1
+            exit $code
+        ) > "$work/part$m.screen" 2>&1 &
     else
         CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" GH200_PART="${parts[m]}" GH200_MINUTES="$part_minutes" \
             taskset -c "${cores[m]}" "$root/apps/stacked/gh200_compare.sh" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
     fi
     children[m]=$!
-    say "module $m: ${parts[m]:-gh200_first_run.sh}"
+    say "module $m: ${parts[m]:-gh200_first_run.sh and gh200_stress.sh}"
 done
 codes=()
 for m in "${!children[@]}"; do
@@ -228,9 +243,9 @@ done
 children=()
 say "time: $((SECONDS - t0)) s"
 for m in "${!codes[@]}"; do
-    title "module $m: ${parts[m]:-gh200_first_run.sh}, exit code ${codes[m]}"
+    title "module $m: ${parts[m]:-gh200_first_run.sh and gh200_stress.sh}, exit code ${codes[m]}"
     clean < "$work/part$m.screen" | tee -a "$log"
-    [ "${codes[m]}" = 0 ] || problem "module $m (${parts[m]:-gh200_first_run.sh}) has problems, see its log"
+    [ "${codes[m]}" = 0 ] || problem "module $m (${parts[m]:-gh200_first_run.sh and gh200_stress.sh}) has problems, see its log"
 done
 
 title "sirius.stream and sirius.scf, each on one module"
