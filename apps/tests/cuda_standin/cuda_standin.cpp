@@ -79,6 +79,24 @@ inside(std::map<uintptr_t, size_t> const& map__, void const* ptr__, size_t bytes
     return p < it->first + it->second && p + bytes__ <= it->first + it->second;
 }
 
+uint64_t
+checksum(void const* ptr__, size_t bytes__)
+{
+    uint64_t h{14695981039346656037ull};
+    auto p = static_cast<unsigned char const*>(ptr__);
+    size_t i{0};
+    for (; i + 8 <= bytes__; i += 8) {
+        uint64_t x;
+        std::memcpy(&x, p + i, 8);
+        h = (h ^ x) * 1099511628211ull;
+        h ^= h >> 29;
+    }
+    for (; i < bytes__; i++) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
 /// Run queued work until the condition is met.
 template <typename F>
 void
@@ -104,6 +122,21 @@ void
 run_all(Stream* s__)
 {
     run_until(s__, []() { return false; });
+}
+
+/// The device goes on by itself: at random moments a random part of the queue is done.
+void
+random_progress(Stream* s__)
+{
+    static long const seed = env("CUDA_STANDIN_PROGRESS", 0);
+    if (!seed || running) {
+        return;
+    }
+    static std::mt19937 rnd(static_cast<unsigned>(seed));
+    if (rnd() % 4 == 0) {
+        size_t n = rnd() % (s__->queue.size() + 1);
+        run_until(s__, [&n]() { return n-- == 0; });
+    }
 }
 
 cudaError_t
@@ -146,6 +179,7 @@ enqueue(cudaStream_t stream__, std::function<void()> f__)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     stream__->queue.push_back(std::move(f__));
+    random_progress(stream__);
 }
 
 void
@@ -155,6 +189,20 @@ fail(cudaError_t err__, std::string const& what__)
     std::fprintf(stderr, "[cuda stand-in] error %i: %s\n", static_cast<int>(err__), what__.c_str());
     last_error   = err__;
     device_error = err__;
+}
+
+bool
+refuse_launch()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    static long const every = env("CUDA_STANDIN_LAUNCH_FAIL", 0);
+    static std::mt19937 rnd(static_cast<unsigned>(every));
+    if (every <= 0 || rnd() % every) {
+        return false;
+    }
+    /* the device itself is fine, the next launch works */
+    last_error = cudaErrorNotReady;
+    return true;
 }
 
 bool
@@ -362,12 +410,21 @@ cudaMemcpyAsync(void* dst, void const* src, size_t bytes, cudaMemcpyKind kind, c
     void const* host   = to_device ? src : dst;
     bool const pinned  = inside(pinned_memory, host, bytes);
     bool const small   = bytes <= (1 << 22);
+    /* host memory must not change as long as the copy is queued, and results must not be read before they are here */
+    uint64_t const sum = to_device && pinned ? checksum(src, bytes) : 0;
+    if (pinned && !to_device) {
+        std::memset(dst, 0xff, bytes);
+    }
     stream->queue.push_back([=]() {
         if (to_device && pinned && small) {
             scan_for_host_pointers(src, bytes, "data sent to the device");
         }
+        if (to_device && pinned && checksum(src, bytes) != sum) {
+            fail(cudaErrorUnknown, "host memory was changed before it was copied");
+        }
         std::memcpy(dst, src, bytes);
     });
+    random_progress(stream);
     if (!pinned && kind != cudaMemcpyDeviceToDevice) {
         /* pageable host memory: the real function also returns only when the host memory is free again */
         run_all(stream);
@@ -851,8 +908,17 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
     if (batched && env("CUDA_STANDIN_SYEV_REFUSE", 0)) {
         return CUSOLVER_STATUS_INTERNAL_ERROR;
     }
-    int const every = batched ? static_cast<int>(env("CUDA_STANDIN_SYEV_FAIL", 0)) : 0;
+    int const every = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
+    static int64_t num_calls{0};
+    int64_t const call = ++num_calls;
+    /* the host work space belongs to this call until it is done: a mark tells if somebody else has used it */
+    if (host_bytes) {
+        std::memcpy(host_work, &call, sizeof(call));
+    }
     enqueue(h->stream, [=]() {
+        if (host_bytes && std::memcmp(host_work, &call, sizeof(call))) {
+            fail(cudaErrorUnknown, "host work space of a queued eigen-value solver was used by somebody else");
+        }
         std::memset(work, 0xff, work_bytes);
         if (host_bytes) {
             std::memset(host_work, 0xff, host_bytes);
@@ -869,7 +935,7 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
                     break;
                 }
             }
-            if (every && i % every == every - 1) {
+            if (every && (batched ? i : call) % every == every - 1) {
                 std::fill(ai, ai + lda * n, complex_t(1e10, 1e10));
                 info[i] = 1;
                 continue;

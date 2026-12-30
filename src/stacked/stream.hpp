@@ -83,6 +83,9 @@ struct Stream_stats
 {
     int num_done{0};
     int num_failed{0};
+    /* crystals with work of the device that was repeated after an error, and the first of these errors */
+    int num_repeated{0};
+    std::string first_repeated;
     /* calls of the device stages and the sum of the number of crystals in them */
     int64_t num_calls{0};
     int64_t num_stacked{0};

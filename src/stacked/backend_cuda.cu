@@ -27,6 +27,7 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <sstream>
 #include <tuple>
 #include <typeinfo>
 #include <unordered_map>
@@ -226,6 +227,8 @@ class Backend_cuda : public Backend
     char* work_{nullptr};
     size_t work_size_{0};
     size_t work_used_{0};
+    /* largest part used since the last check */
+    size_t work_touched_{0};
     /* work space of unusually large jobs is taken from the user part for the time of the call */
     std::vector<void*> work_extra_;
     Arena spheres_memory_;
@@ -297,9 +300,11 @@ class Backend_cuda : public Backend
         ~Entry()
         {
             for (auto* p : b_.work_extra_) {
-                b_.user_.deallocate(p);
+                b_.poison(p, b_.user_.deallocate(p));
             }
             b_.work_extra_.clear();
+            b_.poison(b_.work_, b_.work_touched_);
+            b_.work_touched_ = 0;
             b_.stats_.seconds += seconds_since(start_);
         }
     };
@@ -327,6 +332,15 @@ class Backend_cuda : public Backend
         this->wait();
     }
 
+    /// Only for checks: whoever reads this memory before it is written again gets NaN.
+    void
+    poison(void* ptr__, size_t bytes__) noexcept
+    {
+        if (check_ && bytes__) {
+            cudaMemsetAsync(ptr__, 0xff, bytes__, stream_);
+        }
+    }
+
     size_t
     work_left() const
     {
@@ -340,6 +354,7 @@ class Backend_cuda : public Backend
         if (size <= work_left()) {
             void* p = work_ + work_used_;
             work_used_ += size;
+            work_touched_ = std::max(work_touched_, work_used_);
             return p;
         }
         void* p = user_.allocate(size);
@@ -858,8 +873,8 @@ class Backend_cuda : public Backend
 
             for (int first = 0; first < e.nvec; first += max_bands) {
                 p.nband = std::min(max_bands, e.nvec - first);
-                if (density__ && std::all_of(e.weight + first, e.weight + first + p.nband,
-                                             [](double w) { return w == 0; })) {
+                if (density__ &&
+                    std::all_of(e.weight + first, e.weight + first + p.nband, [](double w) { return w == 0; })) {
                     continue;
                 }
                 p.psi  = dev(e.psi) + p.ld_psi * first;
@@ -1082,8 +1097,8 @@ class Backend_cuda : public Backend
                 CALL_LIB(cufftSetAutoAllocation, (plan.handle, 0));
                 int dims[]   = {box__[2], box__[1], box__[0]};
                 int const nr = box__[0] * box__[1] * box__[2];
-                CALL_LIB(cufftMakePlanMany, (plan.handle, 3, dims, nullptr, 1, nr, nullptr, 1, nr, CUFFT_Z2Z, batch__,
-                                             &plan.work_size));
+                CALL_LIB(cufftMakePlanMany,
+                         (plan.handle, 3, dims, nullptr, 1, nr, nullptr, 1, nr, CUFFT_Z2Z, batch__, &plan.work_size));
                 CALL_LIB(cufftSetStream, (plan.handle, stream_));
             } catch (...) {
                 cufftDestroy(plan.handle);
@@ -1317,12 +1332,12 @@ class Backend_cuda : public Backend
                 w.first = lwork * sizeof(cuDoubleComplex);
             } else if (method__ == eig_batched) {
                 CALL_LIB(cusolverDnXsyevBatched_bufferSize,
-                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__,
-                          CUDA_C_64F, nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second, batch__));
+                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__, CUDA_C_64F,
+                          nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second, batch__));
             } else {
                 CALL_LIB(cusolverDnXsyevd_bufferSize,
-                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__,
-                          CUDA_C_64F, nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second));
+                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__, CUDA_C_64F,
+                          nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second));
             }
             if (eig_work_.size() > 4096) {
                 eig_work_.clear();
@@ -1332,7 +1347,43 @@ class Backend_cuda : public Backend
         return it->second;
     }
 
-    /// Solve the selected jobs. On return status is eig_ok, eig_bad_input or eig_failed.
+    static char const*
+    eig_name(int method__)
+    {
+        return method__ == eig_jacobi ? "zheevjBatched" : (method__ == eig_batched ? "XsyevBatched" : "Xsyevd");
+    }
+
+    /// Append everything that is known about a failure to the message of the job.
+    static void
+    describe_failure(Heevd_job& job__, char const* method__, int size__, int batch__, int stack__, int status__,
+                     int library_error__, int info__, double const* w__, double const* norm__)
+    {
+        std::stringstream s;
+        s << (job__.message.empty() ? "" : "; then ") << method__ << ", n = " << job__.n << ", with padding " << size__
+          << ", batch " << batch__ << ", stack " << stack__ << ": ";
+        if (status__ == eig_bad_input) {
+            s << "the matrix contains infinite numbers or NaNs";
+        } else if (library_error__) {
+            s << "the call was refused with code " << library_error__;
+        } else if (status__ != eig_failed) {
+            s << "wrong status " << status__;
+        } else {
+            double sum{0};
+            int num_bad{0};
+            int num_wrong{0};
+            for (int i = 0; i < job__.n; i++) {
+                sum += w__[i];
+                num_bad += !std::isfinite(w__[i]);
+                num_wrong += (i > 0 && !(w__[i] >= w__[i - 1]));
+            }
+            s << "info " << info__ << ", " << num_bad << " eigen-values are not finite, " << num_wrong
+              << " are not in order, sum - trace = " << sum - norm__[1];
+        }
+        s << ", norm of the matrix " << norm__[0];
+        job__.message += s.str();
+    }
+
+    /// Solve the selected jobs. On return status is eig_ok, eig_bad_input or eig_failed; failures are described in message.
     void
     run_eig(std::vector<Heevd_job>& jobs__, std::vector<int> list__, bool single__, std::vector<int>& status__,
             std::vector<int>& solver_info__)
@@ -1347,20 +1398,33 @@ class Backend_cuda : public Backend
             return std::pair<int, int>(method(i), size(i)) < std::pair<int, int>(method(j), size(j));
         });
 
-        /* results of all jobs are fetched together: eigen-values, status, info of the solver */
+        /* results of all jobs are fetched together: eigen-values, norms and traces, status, info of the solver */
         size_t num_eval{0};
         for (int i : list__) {
             num_eval += size(i);
         }
-        size_t const result_bytes = num_eval * sizeof(double) + 2 * num * sizeof(int);
+        size_t const result_bytes = (num_eval + 2 * num) * sizeof(double) + 2 * num * sizeof(int);
         char* const result        = static_cast<char*>(work_allocate(result_bytes));
         double* const w           = reinterpret_cast<double*>(result);
-        int* const status         = reinterpret_cast<int*>(w + num_eval);
+        double* const norm        = w + num_eval;
+        int* const status         = reinterpret_cast<int*>(norm + 2 * num);
         int* const info           = status + num;
-        double* const norm        = static_cast<double*>(work_allocate(2 * num * sizeof(double)));
-        std::vector<char> library_failed(num, 0);
-        /* host work space must live until the device is done */
-        std::vector<std::unique_ptr<char[]>> host_work;
+        /* error code of the library if it has refused the call; size of the batch */
+        std::vector<int> library_error(num, 0);
+        std::vector<int> batch(num, 0);
+        /* host work space must live until the device is done, also if something below throws */
+        struct Host_work
+        {
+            Backend_cuda& b;
+            std::vector<std::unique_ptr<char[]>> list;
+            bool in_use{true};
+            ~Host_work()
+            {
+                if (in_use && !list.empty()) {
+                    cudaStreamSynchronize(b.stream_);
+                }
+            }
+        } host_work{*this, {}};
 
         size_t const mark = work_used_;
         size_t w_pos{0};
@@ -1388,8 +1452,11 @@ class Backend_cuda : public Backend
             zc* const z          = static_cast<zc*>(work_allocate(matrix_bytes * count));
             auto const lwork     = get_eig_work(mth, n0, mth == eig_single ? 1 : count);
             void* const dev_work = work_allocate(std::max<size_t>(lwork.first, 16));
-            host_work.emplace_back(new char[std::max<size_t>(lwork.second, 16)]);
-            void* const hst_work = host_work.back().get();
+            /* the library may use it when the device comes to this call, therefore each call gets its own */
+            auto new_host_work = [&]() {
+                host_work.list.emplace_back(new char[std::max<size_t>(lwork.second, 16)]);
+                return host_work.list.back().get();
+            };
 
             Descriptors descr(*this, Descriptors::bytes<Eig_item>(count) + Descriptors::bytes<int>(count + 1));
             auto items  = descr.get<Eig_item>(count);
@@ -1430,7 +1497,7 @@ class Backend_cuda : public Backend
                 timed("cusolverDnXsyevBatched", count, [&]() {
                     err = cusolverDnXsyevBatched(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR,
                                                  CUBLAS_FILL_MODE_LOWER, n0, CUDA_C_64F, z, n0, CUDA_R_64F, e,
-                                                 CUDA_C_64F, dev_work, lwork.first, hst_work, lwork.second,
+                                                 CUDA_C_64F, dev_work, lwork.first, new_host_work(), lwork.second,
                                                  info + first, count);
                 });
             } else {
@@ -1440,7 +1507,7 @@ class Backend_cuda : public Backend
                                                CUBLAS_FILL_MODE_LOWER, n0, CUDA_C_64F,
                                                z + static_cast<size_t>(n0) * n0 * i, n0, CUDA_R_64F,
                                                e + static_cast<size_t>(n0) * i, CUDA_C_64F, dev_work, lwork.first,
-                                               hst_work, lwork.second, info + first + i);
+                                               new_host_work(), lwork.second, info + first + i);
                     });
                 }
             }
@@ -1449,24 +1516,30 @@ class Backend_cuda : public Backend
                 run(Eig_unpack_kernel{items.second, prefix.second, count}, num_col);
             } else {
                 /* the call was refused: the matrices of these jobs are still intact */
-                std::fill(library_failed.begin() + first, library_failed.begin() + first + count, 1);
+                std::fill(library_error.begin() + first, library_error.begin() + first + count, err);
             }
+            std::fill(batch.begin() + first, batch.begin() + first + count, mth == eig_single ? 1 : count);
             w_pos += static_cast<size_t>(n0) * count;
             first += count;
             work_used_ = mark;
         }
 
         char const* h       = this->fetch(result, result_bytes);
+        host_work.in_use    = false;
         double const* h_w   = reinterpret_cast<double const*>(h);
-        int const* h_status = reinterpret_cast<int const*>(h_w + num_eval);
+        double const* h_nrm = h_w + num_eval;
+        int const* h_status = reinterpret_cast<int const*>(h_nrm + 2 * num);
         w_pos               = 0;
         for (int k = 0; k < num; k++) {
             int const i      = list__[k];
             auto& job        = jobs__[i];
-            status__[i]      = h_status[k] == eig_ok && library_failed[k] ? static_cast<int>(eig_failed) : h_status[k];
-            solver_info__[i] = library_failed[k] ? 0 : h_status[num + k];
+            status__[i]      = h_status[k] == eig_ok && library_error[k] ? static_cast<int>(eig_failed) : h_status[k];
+            solver_info__[i] = library_error[k] ? 0 : h_status[num + k];
             if (status__[i] == eig_ok) {
                 job.eval.assign(h_w + w_pos, h_w + w_pos + job.n);
+            } else {
+                describe_failure(job, eig_name(method(i)), size(i), batch[k], num, status__[i], library_error[k],
+                                 h_status[num + k], h_w + w_pos, h_nrm + 2 * k);
             }
             w_pos += size(i);
         }
@@ -1613,7 +1686,7 @@ class Backend_cuda : public Backend
         profile_   = env_choice("SIRIUS_STACKED_PROFILE", {"0", "1"}) == 1;
         /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on */
         gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", 100);
-        fft_chunk_ = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
+        fft_chunk_  = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
 
         if (!have_cuda_device()) {
             throw std::runtime_error("stacked engine: no CUDA device");
@@ -1718,6 +1791,8 @@ class Backend_cuda : public Backend
         size_t const size = user_.deallocate(ptr__);
         if (size) {
             drop_spheres(ptr__, size);
+            cudaSetDevice(device_);
+            poison(ptr__, size);
         }
         stats_.bytes_allocated = user_.used();
     }
@@ -1777,6 +1852,17 @@ class Backend_cuda : public Backend
     }
 
     void
+    discard(void* ptr__, size_t bytes__) override
+    {
+        if (check_ && bytes__) {
+            Entry entry(*this);
+            check_pointer(ptr__, bytes__, "array");
+            drop_spheres(ptr__, bytes__);
+            poison(ptr__, bytes__);
+        }
+    }
+
+    void
     apply_local(std::vector<Local_job> const& jobs__) override
     {
         Entry entry(*this);
@@ -1784,8 +1870,19 @@ class Backend_cuda : public Backend
         std::vector<Band_job> jobs;
         jobs.reserve(jobs__.size());
         for (auto const& e : jobs__) {
-            jobs.push_back({e.box, e.ngk, e.nvec, e.nspin, e.box_index, e.ekin, e.v, e.psi, e.ld_psi, e.hpsi, e.ld_hpsi,
-                            nullptr, {nullptr, nullptr, nullptr, nullptr}});
+            jobs.push_back({e.box,
+                            e.ngk,
+                            e.nvec,
+                            e.nspin,
+                            e.box_index,
+                            e.ekin,
+                            e.v,
+                            e.psi,
+                            e.ld_psi,
+                            e.hpsi,
+                            e.ld_hpsi,
+                            nullptr,
+                            {nullptr, nullptr, nullptr, nullptr}});
         }
         run_bands(jobs, false);
     }
@@ -1801,8 +1898,19 @@ class Backend_cuda : public Backend
             if (static_cast<int>(e.weight.size()) < e.nvec) {
                 throw std::invalid_argument("stacked engine: not enough weights for the density");
             }
-            jobs.push_back({e.box, e.ngk, e.nvec, e.nspin, e.box_index, nullptr, {nullptr, nullptr, nullptr, nullptr},
-                            e.psi, e.ld_psi, nullptr, 0, e.weight.data(), e.rho});
+            jobs.push_back({e.box,
+                            e.ngk,
+                            e.nvec,
+                            e.nspin,
+                            e.box_index,
+                            nullptr,
+                            {nullptr, nullptr, nullptr, nullptr},
+                            e.psi,
+                            e.ld_psi,
+                            nullptr,
+                            0,
+                            e.weight.data(),
+                            e.rho});
         }
         run_bands(jobs, true);
     }
@@ -2060,6 +2168,7 @@ class Backend_cuda : public Backend
             auto& e = jobs__[i];
             check_matrix(e.a, e.lda, e.n, e.n, "matrix of heevd");
             e.info = 0;
+            e.message.clear();
             e.eval.assign(e.n, 0.0);
             if (e.n > 0) {
                 list.push_back(static_cast<int>(i));
@@ -2076,12 +2185,20 @@ class Backend_cuda : public Backend
             }
         }
         work_used_ = 0;
+        stats_.num_eig_repeated += again.size();
+        if (!again.empty() && stats_.first_eig_repeated.empty()) {
+            stats_.first_eig_repeated = jobs__[again[0]].message;
+        }
         run_eig(jobs__, again, true, status, info);
         for (int i : list) {
-            if (status[i] == eig_bad_input) {
+            if (status[i] == eig_ok) {
+                jobs__[i].message.clear();
+            } else if (status[i] == eig_bad_input) {
                 jobs__[i].info = -1;
-            } else if (status[i] == eig_failed) {
+                stats_.num_eig_bad_input++;
+            } else {
                 jobs__[i].info = info[i] != 0 ? info[i] : jobs__[i].n + 1;
+                stats_.num_eig_failed++;
             }
         }
     }

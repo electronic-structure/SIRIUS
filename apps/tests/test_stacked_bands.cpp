@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <random>
 #include "sirius.hpp"
 #include "beta_projectors/beta_projectors.hpp"
 #include "density/occupation_matrix.hpp"
@@ -129,6 +130,11 @@ class Test_backend : public Backend
     zero(void* ptr__, size_t bytes__) override
     {
         measure("zero", [&]() { b_.zero(ptr__, bytes__); });
+    }
+    void
+    discard(void* ptr__, size_t bytes__) override
+    {
+        b_.discard(ptr__, bytes__);
     }
     void
     apply_local(std::vector<stacked::Local_job> const& jobs__) override
@@ -943,6 +949,167 @@ test_small_basis(std::string const& fname__, Backend& backend__)
     }
 }
 
+/// Large stacks of random size and order: every number must be the same as for the crystal alone.
+/** Several slightly different copies of each input are used. Crystals leave the device and come back to other addresses,
+ *  the memory of the solver is sometimes too small for all of them. */
+static void
+test_stress(std::vector<std::string> const& fname__, json const& change__, Backend& backend__, int num_copies__,
+            double max_seconds__, int seed__)
+{
+    struct Answer
+    {
+        std::vector<std::vector<double>> energies;
+        std::vector<complex_t> psi;
+        std::vector<double> rho;
+        std::vector<complex_t> becp;
+    };
+    struct Member
+    {
+        std::unique_ptr<Crystal> c;
+        std::unique_ptr<Hamiltonian0<double>> H0;
+        std::unique_ptr<Crystal_bands> bands;
+        Answer alone;
+    };
+    std::mt19937 rnd(seed__);
+    std::vector<Member> list;
+    for (int i = 0; i < num_copies__; i++) {
+        for (auto& f : fname__) {
+            auto change = change__;
+            auto dict   = read_json_from_file(f);
+            /* another cell for each copy: numbers of plane-waves are different */
+            change["unit_cell"]["lattice_vectors_scale"] =
+                    dict["unit_cell"].value("lattice_vectors_scale", 1.0) * (1 + 0.002 * i);
+            Member m;
+            m.c = std::make_unique<Crystal>(f, change);
+            m.c->initial_potential();
+            m.H0    = std::make_unique<Hamiltonian0<double>>(m.c->dft->potential());
+            m.bands = std::make_unique<Crystal_bands>(*m.c->ctx, *m.c->kset);
+            list.push_back(std::move(m));
+        }
+    }
+
+    /* three solutions one after another like in a self-consistent loop, then the density */
+    auto solve = [&](std::vector<int> const& set, size_t max_work, std::vector<Answer>& answer) {
+        answer.assign(set.size(), Answer());
+        std::vector<Band_request> req(set.size());
+        std::vector<Density_request> rho(set.size());
+        for (size_t i = 0; i < set.size(); i++) {
+            auto& m = list[set[i]];
+            m.c->occupy_all_bands();
+            m.bands->release_device();
+            m.bands->prepare_geometry();
+            m.bands->prepare_potential(*m.H0);
+            m.bands->to_device(backend__);
+            req[i].crystal = m.bands.get();
+            rho[i].crystal = m.bands.get();
+            rho[i].density = &m.c->dft->density();
+            rho[i].split   = true;
+        }
+        std::string error;
+        auto check = [&](auto const& r) {
+            for (size_t i = 0; i < r.size(); i++) {
+                if (!r[i].error.empty()) {
+                    error = list[set[i]].c->label + ": " + r[i].error;
+                    std::printf("  %s\n", error.c_str());
+                }
+            }
+        };
+        stacked::initialize_subspace(backend__, req, max_work);
+        check(req);
+        for (double tol : {1e-2, 1e-5, 1e-8}) {
+            for (size_t i = 0; i < set.size(); i++) {
+                req[i].tolerance       = tol;
+                req[i].empty_tolerance = tol;
+                req[i].num_steps       = 6 + set[i] % 5;
+            }
+            stacked::diagonalize(backend__, req, max_work);
+            check(req);
+            for (size_t i = 0; i < set.size(); i++) {
+                answer[i].energies.push_back(list[set[i]].c->band_energies());
+            }
+        }
+        stacked::generate_valence(backend__, rho);
+        check(rho);
+        for (size_t i = 0; i < set.size(); i++) {
+            auto& c = list[set[i]].bands->impl();
+            answer[i].psi.resize(c.psi.size());
+            c.psi.download(answer[i].psi.data());
+            answer[i].rho  = c.rho_host;
+            answer[i].becp = c.becp_host;
+        }
+        return error.empty();
+    };
+    auto same = [](auto const& a, auto const& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+
+    std::vector<Answer> answer;
+    int num_problems{0};
+    int num_bad{0};
+    for (int i = 0; i < static_cast<int>(list.size()); i++) {
+        num_bad += !solve({i}, 0, answer);
+        list[i].alone = answer[0];
+        /* the next ones find other addresses */
+        if (rnd() % 2) {
+            list[i].bands->release_device();
+        }
+        num_problems += list[i].c->kset->num_kpoints() * list[i].c->ctx->num_spinors();
+    }
+    std::printf("%zu crystals, %i band problems\n", list.size(), num_problems);
+    report("each crystal alone", num_bad, 0);
+
+    double const start = now();
+    int num_stacks{0};
+    int64_t num_solved{0};
+    int num_different{0};
+    while (now() - start < max_seconds__) {
+        std::vector<int> set(list.size());
+        std::iota(set.begin(), set.end(), 0);
+        std::shuffle(set.begin(), set.end(), rnd);
+        /* large groups more often than small ones */
+        set.resize(rnd() % 3 ? set.size() : 1 + rnd() % set.size());
+        for (auto& m : list) {
+            if (rnd() % 3 == 0) {
+                m.bands->release_device();
+            }
+        }
+        size_t max_work{0};
+        if (rnd() % 3 == 0) {
+            size_t total{0};
+            size_t largest{0};
+            for (int i : set) {
+                auto m  = Crystal_bands::device_memory(*list[i].c->ctx, *list[i].c->kset);
+                largest = std::max(largest, m.largest_work);
+                total += m.work;
+            }
+            max_work = std::max(2 * largest + (size_t(8) << 20), total / (2 + rnd() % 6));
+        }
+        num_bad += !solve(set, max_work, answer);
+        for (size_t i = 0; i < set.size(); i++) {
+            auto& a = list[set[i]].alone;
+            bool ok = same(a.psi, answer[i].psi) && same(a.rho, answer[i].rho) && same(a.becp, answer[i].becp);
+            for (size_t j = 0; j < a.energies.size(); j++) {
+                ok = ok && same(a.energies[j], answer[i].energies[j]);
+            }
+            if (!ok) {
+                num_different++;
+                std::printf("  stack %i of %zu crystals: %s (%i) is different, energies %.2e\n", num_stacks, set.size(),
+                            list[set[i]].c->label.c_str(), set[i],
+                            max_diff(a.energies.back(), answer[i].energies.back()));
+            }
+            num_solved++;
+        }
+        num_stacks++;
+    }
+    std::printf("  %i stacks, %li crystals\n", num_stacks, static_cast<long>(num_solved));
+    report("number of errors", num_bad, 0);
+    report("number of different answers", num_different, 0);
+    auto st = backend__.stats();
+    std::printf("  eigen-solver: %li bad matrices, %li repeated, %li failed %s\n",
+                static_cast<long>(st.num_eig_bad_input), static_cast<long>(st.num_eig_repeated),
+                static_cast<long>(st.num_eig_failed), st.first_eig_repeated.c_str());
+}
+
 /// Print what a crystal stores on the device, check it against real allocations and tell how many crystals fit.
 static void
 test_memory(std::string const& fname__, json const& change__, Backend& backend__, double device_gb__)
@@ -1010,6 +1177,9 @@ main(int argn, char** argv)
                    {"scf", "run self-consistent loops"},
                    {"hard_cases", "little memory, dependent functions, NaNs, very small basis"},
                    {"memory=", "{double} print memory of each crystal and how many of them fit into so many GB"},
+                   {"stress=", "{double} seconds of large random stacks, compared bit by bit with each crystal alone"},
+                   {"copies=", "{int} number of different copies of each input in the stress test"},
+                   {"seed=", "{int} random numbers of the stress test"},
                    {"skip_normal", "do not run the normal code in self-consistent loops"}});
     auto input  = split(args.value<std::string>("input"), ',');
     auto change = json::parse(args.value<std::string>("change", "{}"));
@@ -1022,6 +1192,9 @@ main(int argn, char** argv)
             for (auto& f : input) {
                 test_memory(f, change, *backend, args.value<double>("memory"));
             }
+        } else if (args.exist("stress")) {
+            test_stress(input, change, *backend, args.value<int>("copies", 8), args.value<double>("stress"),
+                        args.value<int>("seed", 1));
         } else if (args.exist("hard_cases")) {
             test_hard_cases(input, change, *backend);
             test_small_basis(input[0], *backend);

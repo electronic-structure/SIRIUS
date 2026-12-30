@@ -209,6 +209,9 @@ class Crystal
     set_geometry(Geometry const& g__);
     void
     fail(std::string const& reason__);
+    /// Count work of the device which was repeated after an error; the first error is written into the result.
+    void
+    count_repeat(std::string const& name__, std::string const& reason__);
     void
     next(stage_t stage__, phase_t phase__);
 

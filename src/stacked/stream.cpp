@@ -160,7 +160,7 @@ class Stream
 
     /// Count time which ends now; what was before a change of the phase belongs to the phases before.
     void
-    count_locked(double Stream_phase::* what__, double seconds__)
+    count_locked(double Stream_phase::*what__, double seconds__)
     {
         double length = seconds_since(phase_start_);
         for (int i = phase_; i >= 0; i--) {
@@ -359,7 +359,13 @@ class Stream
         if (e__.crystal->stage() == stage_t::done) {
             std::lock_guard<std::mutex> lock(mutex_done_);
             stats_.num_done++;
-            stats_.num_failed += e__.crystal->result()["status"] == "failed";
+            auto const& r = e__.crystal->result();
+            stats_.num_failed += r["status"] == "failed";
+            if (r.contains("repeated")) {
+                if (!stats_.num_repeated++) {
+                    stats_.first_repeated = e__.crystal->id() + ": " + r["repeated"].get<std::string>();
+                }
+            }
             done_(*e__.crystal);
         }
     }
