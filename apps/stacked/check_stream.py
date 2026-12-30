@@ -23,6 +23,7 @@ Inputs are folders with sirius.json.
 import argparse
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -171,7 +172,12 @@ def mixed(args):
 
 
 def relax(args):
-    jobs = [dict(j, task=args.task) for j in jobs_of(args)]
+    jobs = []
+    for x in args.scale or [1.0]:
+        for j in jobs_of(args):
+            uc = j["unit_cell"]
+            uc["lattice_vectors_scale"] = uc.get("lattice_vectors_scale", 1.0) * x
+            jobs.append(dict(j, task=args.task, id=j["id"] + ("" if x == 1.0 else "_x%g" % x)))
     res = run_stream(args, "relax", jobs, args.options)
     ok = True
     for j in jobs:
@@ -190,6 +196,9 @@ def relax(args):
         pos = iter(r["positions"])
         for label in uc["atom_types"]:
             uc["atoms"][label] = [next(pos) + a[3:] for a in uc["atoms"][label]]
+        # The solver ignores residuals below this value, by default 1e-6. This leaves an error of the same size in the
+        # forces of a calculation from scratch (1.7e-6 for TiS2), the relaxation uses a smaller value at its last point.
+        d.setdefault("iterative_solver", {})["residual_tolerance"] = 1e-9
         json.dump(d, open(os.path.join(folder, "sirius.json"), "w"), indent=1)
         ok = compare(j["id"], run_scf(args, folder, "final_ref"), r, args.tol) and ok
         same = r["num_symmetry"] >= r["num_symmetry_start"]
@@ -326,6 +335,12 @@ def memory(args):
     return peaks[4] < peaks[1] * 1.1 + 20
 
 
+def cpu_time():
+    # processor time of all finished child processes; it depends less on other users of the machine than wall time
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
+
+
 def throughput(args):
     jobs = []
     for i in range(args.repeat):
@@ -334,6 +349,7 @@ def throughput(args):
     print("load before:", os.getloadavg())
     # several copies of the old program take inputs from the same list
     base = os.path.join(args.work, "old")
+    cpu0 = cpu_time()
     t0 = time.time()
     todo = list(jobs)
     running = {}
@@ -353,16 +369,20 @@ def throughput(args):
                                               env=dict(os.environ, OMP_NUM_THREADS="1"))
         time.sleep(0.05)
     t_old = time.time() - t0
+    cpu1 = cpu_time()
     print("load between:", os.getloadavg())
     t0 = time.time()
     res = run_stream(args, "throughput", [j for _, j in jobs], args.options)
     t_new = time.time() - t0
+    cpu2 = cpu_time()
     print("load after:", os.getloadavg())
     n_ok = sum(r["status"] == "ok" for r in res.values())
     print("%i crystals (%i ok): %i copies of the old program %.1f s, stream with %i threads %.1f s" %
           (len(jobs), n_ok, args.threads, t_old, args.threads, t_new))
     print("crystals per hour: old %.0f, stream %.0f, ratio %.2f" %
           (3600 * len(jobs) / t_old, 3600 * n_ok / t_new, t_old / t_new))
+    print("processor time: old %.1f s, stream %.1f s, ratio %.2f" %
+          (cpu1 - cpu0, cpu2 - cpu1, (cpu1 - cpu0) / (cpu2 - cpu1)))
     return n_ok == len(jobs)
 
 
@@ -374,6 +394,8 @@ def main():
     p.add_argument("--stream", required=True, help="sirius.stream")
     p.add_argument("--work", required=True, help="folder for inputs and results")
     p.add_argument("--task", default="relax_cell", help="for relax: relax_cell or relax_atoms")
+    p.add_argument("--scale", type=float, action="append",
+                   help="for relax: start from a cell scaled by this number (tests of large strains); can be repeated")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--tol", type=float, default=1e-6)
     p.add_argument("--density_tol", type=float, default=1e-9, help="0: as in the input")

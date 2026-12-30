@@ -45,9 +45,12 @@ struct Stream_options
     size_t device_memory{0};
     /// Limit of the (estimated) host memory, 0: 80% of the memory of the machine.
     size_t host_memory{0};
-    /// The device waits this long (seconds) for more crystals if less than min_stack of the active ones are ready.
-    double max_wait{0.002};
-    double min_stack{0.25};
+    /// Policy of the stacks: bands are computed when this part of the active crystals is ready. With one half the host
+    /// works on one half of the crystals while the device works on the other one.
+    double min_stack{0.5};
+    /// The device does not wait longer than this (seconds) if there are idle host threads. If all host threads are busy
+    /// a wait costs nothing, then it can be 10 times longer.
+    double max_wait{1.0};
     /// Threads per worker in OpenMP regions.
     int omp_threads{1};
     /// Collect timers of the profiler from all threads and print them at the end.
@@ -61,6 +64,11 @@ struct Stream_stats
     /* calls of the device stages and the sum of the number of crystals in them */
     int64_t num_calls{0};
     int64_t num_stacked{0};
+    /* the same for the band stage, and the sum of the number of eigenvalue problems (k-points times spins) */
+    int64_t num_band_calls{0};
+    int64_t num_band_crystals{0};
+    int64_t num_band_problems{0};
+    int max_band_problems{0};
     /* seconds in which the device thread was waiting for work or working */
     double device_idle{0};
     double device_busy{0};

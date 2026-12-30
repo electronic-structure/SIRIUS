@@ -210,12 +210,12 @@ Geometry_optimizer::init_hessian(std::vector<int> const& zn__)
     h_ = std::vector<double>(n_ * n_, 0);
     /* keeps the matrix positive when there are no close neighbours and for the shift of all atoms */
     for (int i = 0; i < 3 * na_; i++) {
-        h_[i + n_ * i] = 5e-3;
+        h_[i + n_ * i] = 2.5e-3;
     }
     double omega = std::abs(ref_lattice_.det());
     for (int i = 3 * na_; i < n_; i++) {
-        /* about 10 GPa */
-        h_[i + n_ * i] = 3.4e-4 * omega;
+        /* about 5 GPa */
+        h_[i + n_ * i] = 1.7e-4 * omega;
     }
     /* all atoms with their neighbours in the original positions */
     auto g = geometry(x_);
@@ -473,18 +473,25 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
         update_hessian(dx, dg);
         /* the energy can grow a bit because of the noise of SCF */
         double expected = std::abs(dot_product(g_, dx));
-        if (energy__ > e_ + 1e-6 && energy__ > e_ + 0.1 * expected && num_rejected_ < 20) {
+        bool worse      = energy__ > e_ + 1e-6 && energy__ > e_ + 0.1 * expected;
+        if (!same_energy_) {
+            /* behind the minimum and steeper than before */
+            worse = dot_product(g, dx) > expected;
+        }
+        if (worse && num_rejected_ < 20) {
             accepted = false;
             num_rejected_++;
             trust_ = std::max(0.05, 0.4 * trust_);
         } else {
-            trust_ = std::min(1.0, 1.5 * trust_);
+            trust_ = std::min(2.0, 1.5 * trust_);
         }
     }
     if (accepted) {
         x_ = x_trial_;
         g_ = g;
         e_ = energy__;
+
+        same_energy_ = true;
     }
     num_steps_++;
 
@@ -499,9 +506,14 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
             scale = std::min(scale, trust_ * max_displacement_ / d);
         }
     }
-    for (int i = 3 * na_; i < n_; i++) {
-        if (std::abs(p[i]) > trust_ * max_strain_) {
-            scale = std::min(scale, trust_ * max_strain_ / std::abs(p[i]));
+    if (relax_cell_) {
+        /* variables are strains of the first cell, the limit is for the strain of the present one */
+        double size  = std::cbrt(std::abs(strain_matrix(&x_[3 * na_]).det()));
+        double limit = trust_ * max_strain_ * size;
+        for (int i = 3 * na_; i < n_; i++) {
+            if (std::abs(p[i]) > limit) {
+                scale = std::min(scale, limit / std::abs(p[i]));
+            }
         }
     }
     for (int i = 0; i < n_; i++) {
@@ -513,9 +525,9 @@ Geometry_optimizer::step(double energy__, std::vector<r3::vector<double>> const&
 void
 Geometry_optimizer::new_basis(bool use_gradient__)
 {
-    e_ = std::numeric_limits<double>::max();
+    same_energy_ = false;
     if (!use_gradient__) {
-        /* zero displacement leaves the Hessian as it is */
+        /* start again from this point; zero displacement leaves the Hessian as it is */
         x_ = x_trial_;
     }
 }

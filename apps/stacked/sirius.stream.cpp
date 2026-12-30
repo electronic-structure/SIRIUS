@@ -76,6 +76,8 @@ Options:
                         (default auto: yes for a GPU, no for the CPU)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
   --max_active=N        most crystals on the device at once (default 256)
+  --min_stack=X         compute bands when this part of the active crystals is ready (default 0.5)
+  --max_wait=S          but do not let the device wait longer than S seconds while host threads are idle (default 1)
   --device_memory=GB    limit of the device memory (default: all that is free)
   --host_memory=GB      limit of the host memory (default: 80% of the machine)
   --table_dir=FOLDER    keep tables of radial integrals here and use them in the next run
@@ -130,7 +132,7 @@ parse_options(int argn__, char** argv__)
                 bad_usage(key + " needs a value: " + key + "=...");
             }
         };
-        auto number = [&]() {
+        auto number = [&](bool zero_is_good = false) {
             need();
             size_t n{0};
             double x{0};
@@ -138,7 +140,7 @@ parse_options(int argn__, char** argv__)
                 x = std::stod(val, &n);
             } catch (std::exception const&) {
             }
-            if (n != val.size() || !(x > 0)) {
+            if (n != val.size() || !(x > 0 || (zero_is_good && x == 0))) {
                 bad_usage("wrong value of " + key + ": " + val);
             }
             return x;
@@ -176,6 +178,10 @@ parse_options(int argn__, char** argv__)
             o.stream.num_device_threads = std::max(1, static_cast<int>(number()));
         } else if (key == "--max_active") {
             o.stream.max_active = std::max(1, static_cast<int>(number()));
+        } else if (key == "--min_stack") {
+            o.stream.min_stack = std::min(1.0, number(true));
+        } else if (key == "--max_wait") {
+            o.stream.max_wait = number(true);
         } else if (key == "--device_memory") {
             o.stream.device_memory = static_cast<size_t>(number() * (1 << 30));
         } else if (key == "--host_memory") {
@@ -626,8 +632,11 @@ compute(Options const& o__, std::set<std::string> const& only__)
                       << num_ok << " ok, " << num_not_converged << " not converged, " << num_failed << " failed in "
                       << s.wall << " s, " << (num_ok + num_not_converged) * 3600 / s.wall << " crystals per hour\n"
                       << "largest number of crystals at once " << s.max_active;
-            if (s.num_calls) {
-                std::cout << ", average stack " << static_cast<double>(s.num_stacked) / s.num_calls << ", device busy "
+            if (s.num_band_calls) {
+                double n = s.num_band_calls;
+                std::cout << ", average stack " << s.num_band_problems / n << " band problems ("
+                          << s.num_band_crystals / n << " crystals) in " << s.num_band_calls << " calls, largest "
+                          << s.max_band_problems << ", device busy "
                           << 100 * s.device_busy / (s.device_busy + s.device_idle + 1e-10) << "%";
             }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]

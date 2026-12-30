@@ -357,6 +357,56 @@ test_hint(cmd_args const&)
     return err;
 }
 
+/* A cubic cell with one atom starts far from the minimum. Energies of different basis sets have different zeros, the
+ * basis is renewed after each large strain. */
+static int
+test_large_strain(cmd_args const&)
+{
+    double const a0{3};
+    int err{0};
+    for (double a1 : {2.3 * a0, 0.6 * a0}) {
+        Geometry g;
+        double a{a1}, basis{a1}, offset{0}, da{0};
+        for (int x : {0, 1, 2}) {
+            for (int y : {0, 1, 2}) {
+                g.lattice(x, y) = (x == y) ? a : 0;
+            }
+        }
+        g.positions = {r3::vector<double>(0, 0, 0)};
+        Geometry_optimizer opt(g, {1}, true);
+        int n{0};
+        while (n < 40) {
+            double t = std::exp(-1.5 * (a / a0 - 1));
+            double e = 0.1 * (1 - t) * (1 - t);
+            da       = 0.1 * 2 * (1 - t) * t * 1.5 / a0;
+            if (std::abs(da) < 1e-8) {
+                break;
+            }
+            r3::matrix<double> stress;
+            for (int x : {0, 1, 2}) {
+                stress(x, x) = da / a / a / 3;
+            }
+            g        = opt.step(e + offset, {r3::vector<double>(0, 0, 0)}, stress);
+            double b = g.lattice(0, 0);
+            if (std::abs(b / a - 1) > 0.12) {
+                err++;
+            }
+            a = b;
+            n++;
+            if (std::abs(a / basis - 1) > 0.1) {
+                basis = a;
+                offset += 0.05;
+                opt.new_basis(true);
+            }
+        }
+        std::cout << "start " << a1 << ", end " << a << ", number of steps " << n << std::endl;
+        if (std::abs(a - a0) > 1e-5) {
+            err++;
+        }
+    }
+    return err;
+}
+
 int
 main(int argn, char** argv)
 {
@@ -364,6 +414,7 @@ main(int argn, char** argv)
     sirius::initialize(true);
     int result = call_test("symmetry of primitive cells", test_symmetry, args);
     result += call_test("hint", test_hint, args);
+    result += call_test("large strain", test_large_strain, args);
     sirius::finalize();
     return result;
 }

@@ -137,6 +137,10 @@ class Crystal
     bool fresh_{true};
     /* true if the optimizer has to be told that energies are not comparable */
     bool new_basis_{false};
+    /* the crystal was relaxed in some basis, since then each new cell gets its own basis */
+    bool relaxed_once_{false};
+    /* gradients before and after the last change of the basis have the same meaning */
+    bool same_gradient_{false};
     r3::matrix<double> basis_lattice_;
     /* the largest of forces and stress in units of their targets */
     double relax_residual_{0};
@@ -159,6 +163,8 @@ class Crystal
     setup();
     void
     initial_density();
+    double
+    restart_tolerance() const;
     void
     begin_scf(double solver_tol__);
     void
@@ -209,6 +215,14 @@ class Crystal
     {
         return stage_;
     }
+
+    /// Device stage which follows the next piece of host work, stage_t::done if this work is long or the last one.
+    stage_t
+    coming_stage() const;
+
+    /// Number of eigenvalue problems in one band stage: k-points times spins.
+    int
+    num_band_problems() const;
 
     std::string const&
     id() const

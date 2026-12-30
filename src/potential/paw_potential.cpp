@@ -276,29 +276,40 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
 
     auto& rgrid = atom_type.radial_grid();
 
-    for (int imagn = 0; imagn < ctx_.num_mag_dims() + 1; imagn++) {
-        auto& ae_atom_pot = paw_potential_->ae_component(imagn)[ia__];
-        auto& ps_atom_pot = paw_potential_->ps_component(imagn)[ia__];
+    /* the integral of a spline is a sum of its values with fixed weights */
+    int nr       = rgrid.num_points();
+    auto const w = Spline<double>(rgrid).integration_weights();
 
-        for (int irb2 = 0; irb2 < nbrf; irb2++) {
-            for (int irb1 = 0; irb1 <= irb2; irb1++) {
+    int lmax3 = 2 * lmax;
+    std::vector<double> ae_part(nr);
+    std::vector<double> ps_part(nr * (lmax3 + 1));
 
-                /* create array for integration */
-                std::vector<double> intdata(rgrid.num_points());
+    for (int irb2 = 0; irb2 < nbrf; irb2++) {
+        for (int irb1 = 0; irb1 <= irb2; irb1++) {
+            for (int irad = 0; irad < nr; irad++) {
+                ae_part[irad] = w[irad] * paw_ae_wfs(irad, irb1) * paw_ae_wfs(irad, irb2);
+            }
+            for (int l3 = 0; l3 <= lmax3; l3++) {
+                auto& q = atom_type.q_radial_function(irb1, irb2, l3);
+                for (int irad = 0; irad < nr; irad++) {
+                    ps_part[l3 + (lmax3 + 1) * irad] =
+                            w[irad] * (paw_ps_wfs(irad, irb1) * paw_ps_wfs(irad, irb2) + q(irad));
+                }
+            }
 
-                // TODO: precompute radial integrals of paw_ae_wfs and paw_ps_wfs pair products
-                for (int lm3 = 0; lm3 < lmmax; lm3++) {
-                    /* fill array */
-                    for (int irad = 0; irad < rgrid.num_points(); irad++) {
-                        double ae_part = paw_ae_wfs(irad, irb1) * paw_ae_wfs(irad, irb2);
-                        double ps_part = paw_ps_wfs(irad, irb1) * paw_ps_wfs(irad, irb2) +
-                                         atom_type.q_radial_function(irb1, irb2, l_by_lm[lm3])(irad);
+            for (int imagn = 0; imagn < ctx_.num_mag_dims() + 1; imagn++) {
+                auto& ae_atom_pot = paw_potential_->ae_component(imagn)[ia__];
+                auto& ps_atom_pot = paw_potential_->ps_component(imagn)[ia__];
 
-                        intdata[irad] = ae_atom_pot(lm3, irad) * ae_part - ps_atom_pot(lm3, irad) * ps_part;
+                auto* result = &integrals(0, packed_index(irb1, irb2), imagn);
+                std::fill(result, result + lmmax, 0.0);
+                for (int irad = 0; irad < nr; irad++) {
+                    auto const* ae = &ae_atom_pot(0, irad);
+                    auto const* ps = &ps_atom_pot(0, irad);
+                    auto const* pq = &ps_part[(lmax3 + 1) * irad];
+                    for (int lm3 = 0; lm3 < lmmax; lm3++) {
+                        result[lm3] += ae[lm3] * ae_part[irad] - ps[lm3] * pq[l_by_lm[lm3]];
                     }
-
-                    /* integrate */
-                    integrals(lm3, packed_index(irb1, irb2), imagn) = Spline<double>(rgrid, intdata).integrate(0);
                 }
             }
         }

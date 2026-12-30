@@ -16,8 +16,10 @@
 #include <cstring>
 #include <deque>
 #include <list>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <malloc.h>
 #include <unistd.h>
 #include <gsl/gsl_errno.h>
@@ -62,6 +64,9 @@ class Stream
         /* the item belongs to a worker or to the device thread at the moment */
         bool in_work{false};
         int64_t order{0};
+        /* host work: device stage which comes after it and place in the queue; set when the item was put back */
+        stage_t coming{stage_t::open};
+        int64_t queue{0};
     };
 
     Stream_options const& options_;
@@ -83,6 +88,7 @@ class Stream
     bool no_more_jobs_{false};
     int num_reading_{0};
     int num_active_{0};
+    int num_idle_{0};
     size_t device_limit_{0};
     size_t device_used_{0};
     size_t host_limit_{0};
@@ -175,7 +181,9 @@ class Stream
         }
     }
 
-    /// Host work with the highest priority: crystals on the device first, they feed it.
+    /// Host work with the highest priority.
+    /** Crystals on the device go first, they feed it. The short step between bands and density goes before all other work:
+     *  a stack must come back complete. The rest is done in the order of arrival, such that all crystals advance. */
     Item*
     pick_host_locked()
     {
@@ -186,11 +194,59 @@ class Stream
             }
             auto s    = e.crystal->stage();
             bool mine = s == stage_t::host || (!stack_ && on_device(s) && (s != stage_t::open || e.active));
-            if (mine && (!best || (e.active && !best->active) || (e.active == best->active && e.order < best->order))) {
+            auto rank = [](Item const& i) { return std::make_tuple(!i.active, i.coming != stage_t::density, i.queue); };
+            if (mine && (!best || rank(e) < rank(*best))) {
                 best = &e;
             }
         }
         return best;
+    }
+
+    /// Next work of the device or stage_t::done if it has to wait. Argument: how long it waits already.
+    stage_t
+    pick_device_locked(double waited__) const
+    {
+        std::map<stage_t, int> ready;
+        std::map<stage_t, int> coming;
+        int num_long{0};
+        for (auto& e : items_) {
+            auto s = e.in_work ? stage_t::host : e.crystal->stage();
+            if (s == stage_t::host) {
+                if (e.active || e.in_work) {
+                    coming[e.coming]++;
+                    num_long += e.active && e.coming == stage_t::done;
+                }
+            } else if (s != stage_t::done && (s != stage_t::open || e.active)) {
+                ready[s]++;
+            }
+        }
+        /* cheap stages which bring a crystal back to the host */
+        for (auto s : {stage_t::close, stage_t::fetch}) {
+            if (ready[s]) {
+                return s;
+            }
+        }
+        bool late = waited__ > options_.max_wait * (num_idle_ ? 1 : 10);
+        /* density needs all crystals of the last band stage, they arrive soon */
+        if (ready[stage_t::density] && (!coming[stage_t::density] || late)) {
+            return stage_t::density;
+        }
+        /* new and moved crystals enter the device together, just before the bands */
+        int num_ready = ready[stage_t::open] + ready[stage_t::move] + ready[stage_t::bands];
+        /* these will come if we wait */
+        int num_more = coming[stage_t::bands] + coming[stage_t::density] + ready[stage_t::density] + num_long;
+        if (num_active_ < options_.max_active) {
+            num_more += coming[stage_t::open];
+        }
+        if (num_ready && (late || num_ready >= options_.min_stack * (num_ready + num_more))) {
+            for (auto s : {stage_t::open, stage_t::move}) {
+                if (ready[s]) {
+                    return s;
+                }
+            }
+            return stage_t::bands;
+        }
+        return stage_t::done;
     }
 
     /// True if it is worth to prepare one more crystal.
@@ -229,6 +285,8 @@ class Stream
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto e : list__) {
             e->in_work = false;
+            e->coming  = e->crystal->coming_stage();
+            e->queue   = counter_++;
             /* the wave-functions are gone from the device */
             if (!e->crystal->has_bands() && e->crystal->stage() != stage_t::open) {
                 release_locked(*e);
@@ -290,7 +348,10 @@ class Stream
                     if (item) {
                         break;
                     }
+                    num_idle_++;
+                    cv_device_.notify_all();
                     cv_host_.wait_for(lock, std::chrono::milliseconds(200));
+                    num_idle_--;
                 }
                 if (item) {
                     item->in_work = true;
@@ -309,6 +370,7 @@ class Stream
                     items_.emplace_back();
                     items_.back().crystal = std::make_unique<Crystal>(std::move(job));
                     items_.back().order   = counter_++;
+                    items_.back().queue   = items_.back().order;
                 } else {
                     no_more_jobs_ = true;
                 }
@@ -361,11 +423,6 @@ class Stream
         std::stringstream warnings;
         rte::warning_stream() = &warnings;
 
-        /* the first in the list goes first if nothing else matters */
-        std::vector<stage_t> const stages = {stage_t::density, stage_t::bands, stage_t::fetch,
-                                             stage_t::close,   stage_t::move,  stage_t::open};
-        auto wait_start                   = clock_t::now();
-        bool waiting{false};
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
@@ -377,51 +434,18 @@ class Stream
                         cv_host_.notify_all();
                         break;
                     }
-                    std::map<stage_t, std::vector<Item*>> ready;
-                    int num_ready{0};
-                    for (auto& e : items_) {
-                        auto s = e.crystal->stage();
-                        if (!e.in_work && on_device(s) && (s != stage_t::open || e.active)) {
-                            ready[s].push_back(&e);
-                            num_ready++;
-                        }
-                    }
-                    if (num_ready) {
-                        /* cheap stages which bring crystals back to the host go first, then the largest stack */
-                        for (auto s : {stage_t::close, stage_t::fetch, stage_t::move, stage_t::open}) {
-                            if (stage == stage_t::done && ready.count(s)) {
-                                stage = s;
+                    stage = pick_device_locked(std::chrono::duration<double>(clock_t::now() - t0).count());
+                    if (stage != stage_t::done) {
+                        for (auto& e : items_) {
+                            if (!e.in_work && e.crystal->stage() == stage && (stage != stage_t::open || e.active)) {
+                                e.in_work = true;
+                                e.coming  = stage_t::done;
+                                list.push_back(&e);
                             }
-                        }
-                        if (stage == stage_t::done) {
-                            stage = ready[stage_t::density].size() >= ready[stage_t::bands].size() ? stage_t::density
-                                                                                                   : stage_t::bands;
-                            /* wait a moment for the others if the stack is small */
-                            double waited = std::chrono::duration<double>(clock_t::now() - wait_start).count();
-                            bool more     = false;
-                            for (auto& e : items_) {
-                                more = more || (e.active && (e.in_work || e.crystal->stage() == stage_t::host));
-                            }
-                            if (!waiting) {
-                                waiting    = true;
-                                wait_start = clock_t::now();
-                                waited     = 0;
-                            }
-                            if (more && waited < options_.max_wait &&
-                                ready[stage].size() < options_.min_stack * num_active_) {
-                                stage = stage_t::done;
-                                cv_device_.wait_for(lock, std::chrono::duration<double>(options_.max_wait - waited));
-                                continue;
-                            }
-                            waiting = false;
-                        }
-                        list = ready[stage];
-                        for (auto e : list) {
-                            e->in_work = true;
                         }
                         break;
                     }
-                    cv_device_.wait_for(lock, std::chrono::milliseconds(200));
+                    cv_device_.wait_for(lock, std::chrono::milliseconds(20));
                 }
                 stats_.device_idle += std::chrono::duration<double>(clock_t::now() - t0).count();
             }
@@ -431,8 +455,10 @@ class Stream
             t0 = clock_t::now();
             std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
             std::vector<Crystal*> crystals;
+            int num_problems{0};
             for (auto e : list) {
                 crystals.push_back(e->crystal.get());
+                num_problems += e->crystal->num_band_problems();
             }
             {
                 In_work w(crystals.size() == 1 ? crystals[0]->id() : std::string());
@@ -455,6 +481,12 @@ class Stream
             stats_.device_busy += std::chrono::duration<double>(clock_t::now() - t0).count();
             stats_.num_calls++;
             stats_.num_stacked += crystals.size();
+            if (stage == stage_t::bands) {
+                stats_.num_band_calls++;
+                stats_.num_band_crystals += crystals.size();
+                stats_.num_band_problems += num_problems;
+                stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
+            }
             put_back(list);
         }
         backend_.reset();

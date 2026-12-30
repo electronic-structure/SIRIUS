@@ -53,16 +53,21 @@ Augmentation_operator::generate_pw_coeffs()
             for (int igloc = 0; igloc < gvec_count; igloc++) {
                 std::vector<double> rlm(lmmax);
                 sf::spherical_harmonics(2 * lmax_beta, tp(igloc, 0), tp(igloc, 1), rlm.data());
-                std::vector<std::complex<double>> v(lmmax);
+                /* many pairs of beta-projectors have the same pair of radial functions */
+                int nrf12 = static_cast<int>(ri_values_.size(0));
+                std::vector<std::complex<double>> v(lmmax * nrf12);
+                for (int idxrf12 = 0; idxrf12 < nrf12; idxrf12++) {
+                    for (int lm3 = 0; lm3 < lmmax; lm3++) {
+                        v[lm3 + lmmax * idxrf12] =
+                                std::conj(zilm_[lm3]) * rlm[lm3] *
+                                ri_values_(idxrf12, l_by_lm_[lm3], gvec_.gvec_shell_idx_local(igloc));
+                    }
+                }
                 for (int idx12 = 0; idx12 < nqlm; idx12++) {
                     int lm1     = idx_(0, idx12);
                     int lm2     = idx_(1, idx12);
                     int idxrf12 = idx_(2, idx12);
-                    for (int lm3 = 0; lm3 < lmmax; lm3++) {
-                        v[lm3] = std::conj(zilm_[lm3]) * rlm[lm3] *
-                                 ri_values_(idxrf12, l_by_lm_[lm3], gvec_.gvec_shell_idx_local(igloc));
-                    }
-                    std::complex<double> z      = fourpi_omega * gaunt_coefs.sum_L3_gaunt(lm2, lm1, &v[0]);
+                    std::complex<double> z = fourpi_omega * gaunt_coefs.sum_L3_gaunt(lm2, lm1, &v[lmmax * idxrf12]);
                     q_pw_(idx12, 2 * igloc)     = z.real();
                     q_pw_(idx12, 2 * igloc + 1) = z.imag();
                 }
@@ -159,17 +164,21 @@ Augmentation_operator::generate_pw_coeffs_gvec_deriv(int nu__)
                 const bool divide_by_r{false};
                 sf::dRlm_dr(2 * lmax_beta, gvc, rlm_dq, divide_by_r);
 
-                std::vector<std::complex<double>> v(lmmax);
-                for (int idx12 = 0; idx12 < nbf * (nbf + 1) / 2; idx12++) {
-                    int lm1     = idx_(0, idx12);
-                    int lm2     = idx_(1, idx12);
-                    int idxrf12 = idx_(2, idx12);
+                int nrf12 = static_cast<int>(ri_values_.size(0));
+                std::vector<std::complex<double>> v(lmmax * nrf12);
+                for (int idxrf12 = 0; idxrf12 < nrf12; idxrf12++) {
                     for (int lm3 = 0; lm3 < lmmax; lm3++) {
-                        int l  = l_by_lm_[lm3];
-                        v[lm3] = std::conj(zilm_[lm3]) * (rlm_dq(lm3, nu__) * ri_values_(idxrf12, l, igsh) +
-                                                          rlm[lm3] * ri_dq_values_(idxrf12, l, igsh) * gvc_nu);
+                        int l = l_by_lm_[lm3];
+                        v[lm3 + lmmax * idxrf12] =
+                                std::conj(zilm_[lm3]) * (rlm_dq(lm3, nu__) * ri_values_(idxrf12, l, igsh) +
+                                                         rlm[lm3] * ri_dq_values_(idxrf12, l, igsh) * gvc_nu);
                     }
-                    std::complex<double> z      = fourpi * gaunt_coefs.sum_L3_gaunt(lm2, lm1, &v[0]);
+                }
+                for (int idx12 = 0; idx12 < nbf * (nbf + 1) / 2; idx12++) {
+                    int lm1                     = idx_(0, idx12);
+                    int lm2                     = idx_(1, idx12);
+                    int idxrf12                 = idx_(2, idx12);
+                    std::complex<double> z      = fourpi * gaunt_coefs.sum_L3_gaunt(lm2, lm1, &v[lmmax * idxrf12]);
                     q_pw_(idx12, 2 * igloc)     = z.real();
                     q_pw_(idx12, 2 * igloc + 1) = z.imag();
                 }
