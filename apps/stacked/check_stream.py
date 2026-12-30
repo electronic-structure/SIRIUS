@@ -301,7 +301,14 @@ def resume(args):
     lines = [json.loads(s)["id"] for s in open(out) if s.strip()]
     print("results %i, different %i, expected %i" % (len(lines), len(set(lines)), len(jobs)))
     res = read_results(out)
-    ok = [compare(j["id"], ref.get(j["id"]), res.get(j["id"]), args.tol) for j in jobs]
+    ok = []
+    for j in jobs:
+        tol = args.tol
+        if "num_relax_steps" in ref.get(j["id"], {}):
+            # A stopped relaxation continues from its last geometry with a new Hessian. It ends in the same minimum, but
+            # only as exactly as asked for: both results have forces below the target, they are not identical.
+            tol = max(tol, j.get("vcsqnm", {}).get("forces_tol", 1e-4))
+        ok.append(compare(j["id"], ref.get(j["id"]), res.get(j["id"]), tol))
     return all(ok) and len(lines) == len(jobs)
 
 
