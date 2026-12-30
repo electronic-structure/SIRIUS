@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include <cmath>
 #include <sirius_init.hpp>
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/diagonalize.hpp"
@@ -10,6 +11,23 @@
 #include "core/json.hpp"
 
 using namespace sirius;
+
+// Only the part of the Li 1s density inside the muffin-tin enters the cell integral.
+// Check the integral itself as well as the balance with the independently integrated tail.
+void
+check_li_charge(Density const& density)
+{
+    constexpr double charge_tol = 1e-5; // Same limit as Density::check_num_electrons().
+    double electrons            = density.rho().integrate().total;
+    double leakage              = density.core_leakage();
+    double deficit              = 3.0 - electrons;
+    double residual             = deficit - leakage;
+    std::cout << "Li charge deficit: " << deficit << ", core leakage: " << leakage << ", residual: " << residual
+              << '\n';
+    if (!(std::abs(deficit) <= charge_tol && leakage >= 0 && leakage <= charge_tol && std::abs(residual) <= 1e-6)) {
+        RTE_THROW("Li 1s charge balance failed");
+    }
+}
 
 int
 test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_energy)
@@ -23,17 +41,28 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_
     "iterative_solver": {"type": "exact", "min_tolerance": 1e-11},
     "mixer": {"type": "linear", "beta": 0.4, "use_hartree": false}})"_json;
     config["parameters"]["num_mag_dims"] = collinear ? 1 : 0;
+    double rmt{1.8};
+    std::array<double, 3> lengths{6, 7, 8};
+    if (occupied_core) {
+        // Keep the Li 1s density inside the sphere and leave a gap between periodic images.
+        rmt     = 5.0;
+        lengths = {2 * rmt + 0.5, 2 * rmt + 1.0, 2 * rmt + 1.5};
+        config["parameters"]["lmax_apw"] =
+                static_cast<int>(std::ceil(rmt * config["parameters"]["gk_cutoff"].get<double>()));
+        config["mixer"]["type"] = "anderson";
+        config["mixer"]["beta"] = 0.7;
+    }
     config["parameters"]["use_symmetry"] = reduce;
     Simulation_context ctx(config);
     auto& cell = ctx.unit_cell();
-    cell.set_lattice_vectors({{6, 0, 0}, {0, 7, 0}, {0, 0, 8}});
+    cell.set_lattice_vectors({{lengths[0], 0, 0}, {0, lengths[1], 0}, {0, 0, lengths[2]}});
     auto label = occupied_core ? "Li" : (collinear ? "H" : "He");
     auto& type = cell.add_atom_type(label);
     type.zn(occupied_core ? 3 : (collinear ? 1 : 2));
     if (occupied_core) {
         type.set_configuration(1, 0, 1, 2, true);
     }
-    type.set_radial_grid(radial_grid_t::power, 201, 1e-5, 1.8, 2.0);
+    type.set_radial_grid(radial_grid_t::power, 201, 1e-5, rmt, 2.0);
     auto grid = Radial_grid_factory<double>(radial_grid_t::power, 3000, 1e-7, 20.0, 3.0);
     std::vector<double> rho(grid.num_points());
     for (int ir = 0; ir < grid.num_points(); ++ir) {
@@ -44,7 +73,7 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_
     }
     type.free_atom_density(rho);
     type.set_free_atom_radial_grid(std::move(grid));
-    for (int l = 0; l <= 3; ++l) {
+    for (int l = 0; l <= ctx.cfg().parameters().lmax_apw(); ++l) {
         type.add_aw_descriptor(l + 1, l, -0.3, 0, 0);
         type.add_aw_descriptor(l + 1, l, -0.3, 1, 0);
     }
@@ -52,7 +81,7 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_
     type.add_lo_descriptor(0, 1, 0, -0.7, 1, 0);
     cell.add_atom(label, {0.5, 0.5, 0.5}, {0, 0, collinear ? 0.5 : 0.0});
     auto points = std::make_shared<xc_point_set_t>(ctx);
-    std::array<double, 3> centre{3, 3.5, 4};
+    std::array<double, 3> centre{lengths[0] / 2, lengths[1] / 2, lengths[2] / 2};
     auto add = [&](std::array<double, 3> xyz, double weight) {
         if (ctx.comm().rank() == 0) {
             points->coordinates.push_back(xyz);
@@ -64,9 +93,10 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_
     for (int z = 0; z < n; ++z) {
         for (int y = 0; y < n; ++y) {
             for (int x = 0; x < n; ++x) {
-                std::array<double, 3> xyz{6 * (x + 0.5) / n, 7 * (y + 0.5) / n, 8 * (z + 0.5) / n};
+                std::array<double, 3> xyz{lengths[0] * (x + 0.5) / n, lengths[1] * (y + 0.5) / n,
+                                          lengths[2] * (z + 0.5) / n};
                 if (std::hypot(xyz[0] - centre[0], xyz[1] - centre[1], xyz[2] - centre[2]) > type.mt_radius()) {
-                    add(xyz, 336.0 / (n * n * n));
+                    add(xyz, cell.omega() / (n * n * n));
                 }
             }
         }
@@ -122,7 +152,10 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool reduce, double& total_
     }
     DFT_ground_state gs(ks);
     gs.initial_state();
-    auto const result     = gs.find(1e-9, 1e-10, 1e-11, 120, false);
+    auto const result = gs.find(1e-9, 1e-10, 1e-11, 120, false);
+    if (occupied_core && result.at("converged").get<bool>()) {
+        check_li_charge(gs.density());
+    }
     auto const& potential = gs.potential();
     auto c                = potential.lapw_xc_contractions(gs.density());
     auto energy           = potential.energy_exc(gs.density());
