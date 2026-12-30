@@ -57,6 +57,29 @@ class Spherical_Bessel_functions
     deriv_q(int l__);
 };
 
+/// Values of spherical Bessel functions \f$ j_{\ell}(q x) \f$ at the points of a radial grid.
+class Spherical_Bessel_values
+{
+  private:
+    double q_;
+
+    Radial_grid<double> const& rgrid_;
+
+    /// Values for l up to lmax + 1.
+    mdarray<double, 2> jl_;
+
+  public:
+    Spherical_Bessel_values(int lmax__, Radial_grid<double> const& rgrid__, double q__);
+
+    /// Sum of values of j_l with the given weights.
+    double
+    dot(int l__, std::vector<double> const& w__) const;
+
+    /// The same for the derivative of j_l over q; see Spherical_Bessel_functions::deriv_q().
+    double
+    dot_deriv_q(int l__, std::vector<double> const& w__) const;
+};
+
 } // namespace sf
 
 }; // namespace sirius

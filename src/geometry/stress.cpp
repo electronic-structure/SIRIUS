@@ -593,6 +593,47 @@ Stress::calc_stress_us()
             continue;
         }
 
+        if (ctx_.processing_unit() == device_t::CPU) {
+            auto dm = density_.density_matrix_aux(atom_type);
+            int na  = atom_type.num_atoms();
+            int nv  = ctx_.num_mag_dims() + 1;
+            /* contributions of all G-vectors; kept for each thread and added in a fixed order */
+            std::vector<r3::matrix<double>> st(omp_get_max_threads());
+            ctx_.augmentation_op(iat).sum().sum_projectors_deriv(
+                    *ctx_.ri().aug_djl_, dm, [&](int igloc, std::complex<double> const* s) {
+                        int ig   = ctx_.gvec().offset() + igloc;
+                        auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
+                        double g = gvc.length();
+                        if (ig == 0) {
+                            return;
+                        }
+                        double x[3] = {0, 0, 0};
+                        for (int iv = 0; iv < nv; iv++) {
+                            auto v = potential_.component(iv).rg().f_pw_local(igloc);
+                            if (ctx_.cb().external_xc_) {
+                                v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
+                                             : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(igloc);
+                            }
+                            for (int i = 0; i < na; i++) {
+                                auto z = ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)) * v;
+                                for (int nu : {0, 1, 2}) {
+                                    x[nu] += std::real(std::conj(s[i + na * (iv + nv * nu)]) * z);
+                                }
+                            }
+                        }
+                        auto& sth = st[omp_get_thread_num()];
+                        for (int nu : {0, 1, 2}) {
+                            for (int mu : {0, 1, 2}) {
+                                sth(mu, nu) -= x[nu] * gvc[mu] / g;
+                            }
+                        }
+                    });
+            for (auto& e : st) {
+                stress_us_ += e;
+            }
+            continue;
+        }
+
         Augmentation_operator q_deriv(ctx_.unit_cell().atom_type(iat), ctx_.gvec(), *ctx_.ri().aug_,
                                       *ctx_.ri().aug_djl_);
 

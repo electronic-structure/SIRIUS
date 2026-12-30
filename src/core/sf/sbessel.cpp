@@ -17,8 +17,7 @@ namespace sirius {
 namespace sf {
 
 // compute the spherical bessel functions.
-// This implementation is faster than the one provided by GSL, but not necessarily as accurate. For small input, GSL is
-// used as a fallback.
+// This implementation is faster than the one provided by GSL, but not necessarily as accurate.
 static void
 custom_bessel(int lmax, double x, double* result)
 {
@@ -28,8 +27,20 @@ custom_bessel(int lmax, double x, double* result)
             result[l] = 0.0;
         }
     } else if (x < 0.1) {
-        /* gsl is more accurate for small inputs */
-        gsl_sf_bessel_jl_array(lmax, x, result);
+        /* the recursion loses digits for small arguments: use the power series
+           j_l(x) = x^l / (2l + 1)!! * (1 - x^2/2/(2l+3) * (1 - x^2/4/(2l+5) * (1 - ...))) */
+        double const x2 = x * x;
+        double p{1};
+        for (int l = 0; l <= lmax; ++l) {
+            if (l > 0) {
+                p *= x / (2 * l + 1);
+            }
+            double s{1};
+            for (int k = 6; k > 0; --k) {
+                s = 1 - s * x2 / (2 * k) / (2 * l + 2 * k + 1);
+            }
+            result[l] = p * s;
+        }
     } else {
         const double x_inv = 1.0 / x;
         const double sin_x = std::sin(x);
@@ -129,6 +140,54 @@ Spherical_Bessel_functions::deriv_q(int l__)
     }
     s.interpolate();
     return s;
+}
+
+Spherical_Bessel_values::Spherical_Bessel_values(int lmax__, Radial_grid<double> const& rgrid__, double q__)
+    : q_(q__)
+    , rgrid_(rgrid__)
+    , jl_({rgrid__.num_points(), lmax__ + 2})
+{
+    std::vector<double> jl(lmax__ + 2);
+    for (int ir = 0; ir < rgrid__.num_points(); ir++) {
+        custom_bessel(lmax__ + 1, rgrid__[ir] * q__, jl.data());
+        for (int l = 0; l <= lmax__ + 1; l++) {
+            jl_(ir, l) = jl[l];
+        }
+    }
+}
+
+double
+Spherical_Bessel_values::dot(int l__, std::vector<double> const& w__) const
+{
+    double const* j = &jl_(0, l__);
+    double sum{0};
+    #pragma omp simd reduction(+ : sum)
+    for (size_t ir = 0; ir < w__.size(); ir++) {
+        sum += w__[ir] * j[ir];
+    }
+    return sum;
+}
+
+double
+Spherical_Bessel_values::dot_deriv_q(int l__, std::vector<double> const& w__) const
+{
+    double const* r = &rgrid_.x()(0);
+    double sum{0};
+    if (q_ != 0) {
+        double const* j0 = &jl_(0, l__);
+        double const* j1 = &jl_(0, l__ + 1);
+        double c         = l__ / q_;
+        #pragma omp simd reduction(+ : sum)
+        for (size_t ir = 0; ir < w__.size(); ir++) {
+            sum += w__[ir] * (c * j0[ir] - r[ir] * j1[ir]);
+        }
+    } else if (l__ == 1) {
+        #pragma omp simd reduction(+ : sum)
+        for (size_t ir = 0; ir < w__.size(); ir++) {
+            sum += w__[ir] * r[ir] / 3;
+        }
+    }
+    return sum;
 }
 
 } // namespace sf

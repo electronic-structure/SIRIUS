@@ -1,0 +1,97 @@
+# Stacked engine
+
+Solves many small crystals together. Bands, k-points and crystals are packed into the same device calls.
+
+- `backend.hpp`: the batched kernels. `cpu` is the reference and also a fast engine for many-core CPUs; `cuda` runs
+  on GPUs.
+- `crystal_bands.hpp`: band problem of one crystal on the device, and the block Davidson solver and valence density
+  that advance all crystals together.
+- Everything else of an SCF step (potential, XC, PAW, augmentation, symmetry, mixing) runs on the host, one crystal
+  per thread, with the normal SIRIUS classes on serial CPU contexts.
+- `stream`: takes crystals from a queue, admits as many as fit into the device memory, relaxes them, lets finished
+  ones leave and new ones enter. A failing crystal is reported and removed; the others never notice.
+
+Rules: a crystal gives the same answer alone, in any batch and in any order; energies, forces and stresses agree with
+`sirius.scf` to 1e-6 at tight convergence.
+
+## Band solver
+
+`band_solver.cpp` is a block Davidson method with the same convergence criteria and the same parameters
+(`iterative_solver`) as the normal solver; it needs the same number of applications of H, so self-consistent loops
+behave in the same way. `S|phi>` is never computed: `H` and `S` are written with one set of projectors, and only
+`phi`, the local part of `H|phi>` and `<p|phi>` are stored.
+
+- Problems (crystal, k-point, spin) which do not fit into the device memory wait until others are finished. The result
+  does not depend on it. `Crystal_bands::device_memory()` tells what a crystal stores between two calls (wave-functions,
+  parts of the projectors) and the work space for all its problems. The stream lets all active crystals share one work
+  space of a quarter of the device memory. `test_stacked_bands --memory=GB` prints these numbers for an input, checks them
+  against real allocations and tells how many such crystals fit.
+- Errors (NaN, S-operator which is not positive definite, too few plane-waves, not enough memory for one k-point) are
+  returned in `Band_request::error` and `Density_request::error` of that crystal only.
+- After `diagonalize()` the wave-functions are on the device. Call `wave_functions_to_host()` before forces and
+  stress, and `wave_functions_to_device()` if they were changed on the host. `update_geometry()` and then
+  `set_potential()` must be called when atoms or the lattice have moved; wave-functions are kept.
+- These functions have two halves: `prepare_...()`, `unpack_...()` and `finish_valence()` work on the host only and may
+  run in any thread; `upload()`, `fetch_wave_functions()` and `to_device()` use the backend. The stream calls the first
+  ones in the worker threads, so that the thread of the device does not compute anything.
+- Projectors are not stored: the device keeps the functions of each atom type and the phase factors of each atom, and
+  `make_projectors()` multiplies them for the k-points which are in work.
+- Not supported: full potential, meta-GGA, the "exact" solver, `gamma_point = true` (set it to false: the results are
+  the same), Hubbard correction with non-collinear magnetism.
+
+`test_stacked_bands --input=a.json,b.json` compares with the normal code, `--scf` runs self-consistent loops alone and
+in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a very small basis.
+
+## Stream
+
+`apps/stacked/sirius.stream` is the program (`--help` describes input and output), `stream.hpp` the queue,
+`crystal.hpp` the state machine of one crystal: host stages run in worker threads, device stages in one thread.
+
+- Physics and tolerances of the SCF loop are those of `DFT_ground_state::find()`.
+- Stacks: bands are computed when half of the active crystals is ready (`--min_stack`), density when all crystals of the
+  last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
+  nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more
+  active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.
+- Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
+  The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
+  always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
+- A `relax_hint` is not used for metals with more than 0.2 1/bohr between k-points (their energy is not smooth, the
+  curvature of a model tells nothing), and it is replaced by springs if the curvature along the first step differs by
+  more than a factor of 2.5. `"always": true` inside the hint switches these checks off. The result has `relax_hint`
+  ("used", "not used: ...", "dropped ...") and `relax_hint_ratio`, the measured curvature divided by the one of the hint.
+- LAPW, meta-GGA and other cases which the band solver refuses are computed by the normal code in a worker
+  (`"engine": "single"` and `"engine_reason"` in the result).
+- `iterative_solver.residual_tolerance` (default 1e-6) limits the accuracy of forces, here and in `sirius.scf`: errors up
+  to 2e-6 Ha/bohr were seen however small `density_tol` is. Use 1e-8 if forces must be better; it costs about 10-20%
+  more applications of H. The last points of relaxations use a small value always.
+
+Checks: `apps/stacked/check_stream.py --help`.
+
+## CUDA backend
+
+`backend_cuda.cu` with the kernels in `gpu/` needs only cudart, cuBLAS, cuFFT and cuSOLVER. The settings
+(environment variables `SIRIUS_STACKED_*`) are described in `backend_cuda.hpp`.
+
+Without a GPU, `-DSIRIUS_STACKED_CUDA_STANDIN=ON` builds the same source as plain C++ on top of
+`apps/tests/cuda_standin`. It is for finding mistakes only and says nothing about speed.
+
+`test_stacked_backend --backend=cuda` checks the backend, `--bench` prints timings of job lists of crystals with about
+10 atoms. The program can be built on the GPU machine without the rest of SIRIUS:
+
+    nvcc -O3 -std=c++17 -arch=sm_90 -DSTACKED_STANDALONE -I src src/stacked/backend_cuda.cu \
+         apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp -lcublas -lcufft -lcusolver -o test_stacked_backend
+    ./test_stacked_backend --bench
+    SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas ./test_stacked_backend --no_tests --bench
+
+The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DSIRIUS_USE_FP32=OFF`, target
+`sirius.stream`; SpFFT and SPLA must have been built with CUDA, but the engine does not use them on the device.
+
+`apps/stacked/gh200_first_run.sh` does all of this on a machine with a GPU: test, benchmark, comparison with the CPU and
+the stream with 64 and 256 crystals and 1, 18 and 72 host threads. It writes one log file (`--help`).
+
+`apps/stacked/gh200_compare.sh` compares the speed with `sirius.scf` on the same GPU, host cores and list of crystals: 1
+process, and 4, 8, 16 and 32 processes which share the GPU through NVIDIA MPS. For each of them it takes the fastest of
+several settings. The log has the crystals per hour, the use of the GPU and the largest differences of the results.
+`sirius.scf` relaxes a cell with the plane waves of the first cell; the script starts it again until the cell does not
+change, otherwise the volumes differ by some percent.

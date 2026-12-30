@@ -34,6 +34,7 @@ set(_SOURCES
   "density/density.cpp"
   "density/kinetic_density.cpp"
   "density/augmentation_operator.cpp"
+  "density/augmentation_sum.cpp"
   "density/occupation_matrix.cpp"
   "dft/dft_ground_state.cpp"
   "dft/energy.cpp"
@@ -53,6 +54,7 @@ set(_SOURCES
   "potential/meta_gga.cpp"
   "potential/external_xc.cpp"
   "potential/xc_mt.cpp"
+  "potential/xc_pbe.cpp"
   "potential/potential.cpp"
   "potential/check_xc_potential.cpp"
   "unit_cell/unit_cell.cpp"
@@ -69,6 +71,7 @@ set(_SOURCES
   "radial/radial_integrals.cpp"
   "radial/radial_solver.cpp"
   "radial/radial_grid.cpp"
+  "radial/radial_table_cache.cpp"
   "mixer/mixer_functions.cpp"
   "nlcglib/adaptor.cpp"
   "context/config.cpp"
@@ -98,8 +101,32 @@ set(_SOURCES
   "core/memory.cpp"
   "core/typedefs.cpp"
   "sirius_init.cpp"
+  "stacked/backend.cpp"
+  "stacked/backend_cpu.cpp"
+  "stacked/band_solver.cpp"
+  "stacked/crystal.cpp"
+  "stacked/crystal_bands.cpp"
+  "stacked/geometry_optimizer.cpp"
+  "stacked/stream.cpp"
+  "stacked/valence_density.cpp"
   )
 
+
+# device kernels of the stacked engine; not a part of _CUSOURCES because there is no ROCm version yet
+if(SIRIUS_USE_CUDA)
+  list(APPEND _CUSOURCES "stacked/backend_cuda.cu")
+elseif(SIRIUS_STACKED_CUDA_STANDIN)
+  # test only: the same source as plain C++ on top of a CPU stand-in for CUDA
+  set(_standin "${PROJECT_SOURCE_DIR}/apps/tests/cuda_standin")
+  list(APPEND _SOURCES "${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp")
+  set_source_files_properties("${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${_standin}")
+endif()
+
+# without errno the square root is one instruction and the loops over points are vectorised
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties("potential/xc_pbe.cpp" PROPERTIES COMPILE_OPTIONS "-fno-math-errno")
+endif()
 
   # create library with .cpp, .cu and .f90 sources
 add_library(sirius_cxx "${_SOURCES};${_CUSOURCES};")
@@ -163,6 +190,7 @@ target_compile_definitions(sirius_cxx PUBLIC
   $<$<BOOL:${SIRIUS_USE_ELPA}>:SIRIUS_ELPA>
   $<$<BOOL:${SIRIUS_USE_NLCGLIB}>:SIRIUS_NLCGLIB>
   $<$<BOOL:${SIRIUS_USE_CUDA}>:SIRIUS_GPU SIRIUS_CUDA>
+  $<$<BOOL:${SIRIUS_STACKED_CUDA_STANDIN}>:SIRIUS_STACKED_CUDA_STANDIN>
   $<$<BOOL:${SIRIUS_USE_NVTX}>:SIRIUS_TX>
   $<$<BOOL:${SIRIUS_USE_MAGMA}>:SIRIUS_MAGMA>
   $<$<BOOL:${SIRIUS_USE_ROCM}>:SIRIUS_GPU SIRIUS_ROCM>

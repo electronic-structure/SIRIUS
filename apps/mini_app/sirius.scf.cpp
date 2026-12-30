@@ -286,6 +286,15 @@ ground_state(Simulation_context& ctx, int task_id, cmd_args const& args, int wri
 
     Lattice_relaxation lr(dft);
 
+    /* initial Hessian from apps/prerelax, if the input has it */
+    json relax_hint;
+    if (task_id == task_t::ground_state_new_relax || task_id == task_t::ground_state_new_vcrelax) {
+        auto fname = args.value<std::string>("input", "sirius.json");
+        if (!isHDF5(fname)) {
+            relax_hint = preprocess_json_input(fname).value("relax_hint", json());
+        }
+    }
+
     switch (task_id) {
         case task_t::ground_state_new:
         case task_t::ground_state_restart: {
@@ -310,12 +319,12 @@ ground_state(Simulation_context& ctx, int task_id, cmd_args const& args, int wri
             break;
         }
         case task_t::ground_state_new_relax: {
-            result = lr.find(ctx.cfg().vcsqnm().num_steps(), ctx.cfg().vcsqnm().forces_tol());
+            result = lr.find(ctx.cfg().vcsqnm().num_steps(), ctx.cfg().vcsqnm().forces_tol(), -1, relax_hint);
             break;
         }
         case task_t::ground_state_new_vcrelax: {
             result = lr.find(ctx.cfg().vcsqnm().num_steps(), ctx.cfg().vcsqnm().forces_tol(),
-                             ctx.cfg().vcsqnm().stress_tol());
+                             ctx.cfg().vcsqnm().stress_tol(), relax_hint);
             break;
         }
         default: {

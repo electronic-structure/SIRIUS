@@ -1,0 +1,2076 @@
+/* This file is part of SIRIUS electronic structure library.
+ *
+ * Copyright (c), ETH Zurich.  All rights reserved.
+ *
+ * Please, refer to the LICENSE file in the root directory.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+/** \file backend_cuda.cu
+ *
+ *  \brief CUDA implementation of the batched kernels of the stacked engine.
+ *
+ *  All work goes through one stream. Calls only queue work; the host waits when it needs numbers (potrf, heevd,
+ *  residuals, copy_to_host). Because everything runs in the order of the stream, the work space can be reused by the
+ *  next call at once and released memory can be given out again while the device is still busy.
+ */
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <new>
+#include <numeric>
+#include <tuple>
+#include <unordered_map>
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <cufft.h>
+#include <cusolverDn.h>
+
+#include "stacked/backend_cuda.hpp"
+#include "stacked/gpu/dense.hpp"
+#include "stacked/gpu/fft.hpp"
+#include "stacked/gpu/memory.hpp"
+
+namespace sirius::stacked {
+
+using namespace gpu;
+
+namespace {
+
+void
+check_status(cudaError_t err__, char const* what__)
+{
+    if (err__ != cudaSuccess) {
+        throw std::runtime_error(std::string("stacked engine: ") + what__ + " failed: " + cudaGetErrorString(err__));
+    }
+}
+
+/// cuBLAS, cuFFT and cuSOLVER: zero is success for all of them.
+template <typename T>
+void
+check_library(T err__, char const* what__)
+{
+    if (static_cast<int>(err__) != 0) {
+        throw std::runtime_error(std::string("stacked engine: ") + what__ + " failed with code " +
+                                 std::to_string(static_cast<int>(err__)));
+    }
+}
+
+#define CALL_CUDA(func__, args__) check_status(func__ args__, #func__)
+#define CALL_LIB(func__, args__) check_library(func__ args__, #func__)
+
+size_t
+env_megabytes(char const* name__, size_t default__)
+{
+    char const* str = std::getenv(name__);
+    if (str && std::atoll(str) > 0) {
+        return static_cast<size_t>(std::atoll(str)) << 20;
+    }
+    return default__;
+}
+
+/// Read a choice from the environment; the first option is the default.
+int
+env_choice(char const* name__, std::vector<std::string> const& options__)
+{
+    char const* str = std::getenv(name__);
+    if (!str || !*str) {
+        return 0;
+    }
+    for (size_t i = 0; i < options__.size(); i++) {
+        if (options__[i] == str) {
+            return static_cast<int>(i);
+        }
+    }
+    throw std::runtime_error(std::string("wrong value of ") + name__ + ": " + str);
+}
+
+/// Raised if the tables of all jobs of one call do not fit; the call is split then.
+struct Sphere_memory_full
+{
+};
+
+/// Bands of one job, common part of Local_job and Density_job.
+struct Band_job
+{
+    std::array<int, 3> box;
+    int ngk;
+    int nvec;
+    int nspin;
+    int const* box_index;
+    double const* ekin;
+    std::array<double const*, 4> v;
+    complex_t const* psi;
+    int ld_psi;
+    complex_t* hpsi;
+    int ld_hpsi;
+    double const* weight;
+    std::array<double*, 4> rho;
+
+    size_t
+    num_points() const
+    {
+        return static_cast<size_t>(box[0]) * box[1] * box[2];
+    }
+};
+
+/// Split n into factors not larger than fft_max_radix: fewest stages, then smallest sum.
+std::vector<int>
+find_radices(int n__)
+{
+    std::vector<std::vector<int>> best(n__ + 1);
+    best[1]   = {1};
+    auto cost = [](std::vector<int> const& r) {
+        return std::pair<size_t, int>(r.size(), std::accumulate(r.begin(), r.end(), 0));
+    };
+    for (int m = 2; m <= n__; m++) {
+        for (int r : {10, 9, 8, 6, 5, 4, 3, 2}) {
+            if (m % r == 0 && !best[m / r].empty()) {
+                std::vector<int> t = m == r ? std::vector<int>{} : best[m / r];
+                t.push_back(r);
+                if (best[m].empty() || cost(t) < cost(best[m])) {
+                    best[m] = t;
+                }
+            }
+        }
+    }
+    auto result = best[n__];
+    std::sort(result.begin(), result.end(), std::greater<int>());
+    if (static_cast<int>(result.size()) > fft_max_stages) {
+        result.clear();
+    }
+    return result;
+}
+
+double
+seconds_since(std::chrono::steady_clock::time_point start__)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start__).count();
+}
+
+} // namespace
+
+class Backend_cuda : public Backend
+{
+  private:
+    /* bands of one job are cut into pieces of this size; also the unit in which densities are summed, therefore it
+       must depend on nothing but the job */
+    static constexpr int max_piece_bands_ = 32;
+
+    enum fft_method
+    {
+        fft_native,
+        fft_cufft
+    };
+    enum gemm_method
+    {
+        gemm_auto,
+        gemm_native,
+        gemm_cublas
+    };
+    enum eig_method
+    {
+        eig_auto,
+        eig_jacobi,
+        eig_batched,
+        eig_single
+    };
+
+    mutable std::mutex mutex_;
+    int device_{0};
+    cudaStream_t stream_{nullptr};
+    cublasHandle_t blas_{nullptr};
+    cusolverDnHandle_t solver_{nullptr};
+    cusolverDnParams_t solver_params_{nullptr};
+    syevjInfo_t jacobi_params_{nullptr};
+
+    int fft_{fft_native};
+    int gemm_{gemm_auto};
+    int eig_{eig_auto};
+    bool check_{false};
+    size_t fft_chunk_{0};
+
+    /* device memory: work space, tables of spheres and user arrays share one block */
+    char* block_{nullptr};
+    char* work_{nullptr};
+    size_t work_size_{0};
+    size_t work_used_{0};
+    /* work space of unusually large jobs is taken from the user part for the time of the call */
+    std::vector<void*> work_extra_;
+    Arena spheres_memory_;
+    Arena user_;
+
+    /* tables of one-dimensional transforms */
+    void* tables_{nullptr};
+    Fft_line const* lines_{nullptr};
+    std::vector<int> line_supported_;
+
+    /* pinned memory for descriptors on their way to the device: a ring of segments, each guarded by an event */
+    static constexpr int num_segments_ = 4;
+    char* ring_{nullptr};
+    size_t segment_size_{0};
+    size_t segment_used_{0};
+    int segment_{0};
+    std::array<cudaEvent_t, num_segments_> segment_event_{};
+    std::array<bool, num_segments_> segment_busy_{};
+
+    /* pinned memory for results */
+    char* results_{nullptr};
+    size_t results_size_{0};
+
+    /* tables of G+k spheres; they are dropped when the box_index array is released or changed */
+    using sphere_key = std::tuple<uintptr_t, int, int, int, int>;
+    struct Sphere_entry
+    {
+        Sphere sphere;
+        void* memory;
+        int64_t last_use;
+    };
+    std::map<sphere_key, Sphere_entry> spheres_;
+    size_t longest_index_{0};
+    int64_t call_{0};
+
+    /* plans for library transforms by (n0, n1, n2, batch) */
+    struct Plan
+    {
+        cufftHandle handle{0};
+        size_t work_size{0};
+        int64_t last_use{0};
+    };
+    std::map<std::array<int, 4>, Plan> plans_;
+
+    /* work space of the eigen-solver by (method, size, batch) */
+    std::map<std::array<int, 3>, std::pair<size_t, size_t>> eig_work_;
+
+    Backend_stats stats_;
+
+    /// Every public function starts with this.
+    class Entry
+    {
+      private:
+        Backend_cuda& b_;
+        std::lock_guard<std::mutex> lock_;
+        std::chrono::steady_clock::time_point const start_{std::chrono::steady_clock::now()};
+
+      public:
+        explicit Entry(Backend_cuda& b__)
+            : b_{b__}
+            , lock_{b__.mutex_}
+        {
+            CALL_CUDA(cudaSetDevice, (b_.device_));
+            b_.work_used_ = 0;
+            b_.call_++;
+        }
+        ~Entry()
+        {
+            for (auto* p : b_.work_extra_) {
+                b_.user_.deallocate(p);
+            }
+            b_.work_extra_.clear();
+            b_.stats_.seconds += seconds_since(start_);
+        }
+    };
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* waiting, work space, transfer of descriptors and results */
+
+    void
+    wait()
+    {
+        auto const start = std::chrono::steady_clock::now();
+        CALL_CUDA(cudaStreamSynchronize, (stream_));
+        segment_busy_.fill(false);
+        stats_.num_waits++;
+        stats_.seconds_waiting += seconds_since(start);
+    }
+
+    /// Copy between the device and ordinary memory of the host; the driver may wait already in the first call.
+    void
+    copy_and_wait(void* dst__, void const* src__, size_t bytes__, cudaMemcpyKind kind__)
+    {
+        auto const start = std::chrono::steady_clock::now();
+        CALL_CUDA(cudaMemcpyAsync, (dst__, src__, bytes__, kind__, stream_));
+        stats_.seconds_waiting += seconds_since(start);
+        this->wait();
+    }
+
+    size_t
+    work_left() const
+    {
+        return work_size_ - work_used_;
+    }
+
+    void*
+    work_allocate(size_t bytes__)
+    {
+        size_t const size = aligned(bytes__);
+        if (size <= work_left()) {
+            void* p = work_ + work_used_;
+            work_used_ += size;
+            return p;
+        }
+        void* p = user_.allocate(size);
+        if (!p) {
+            throw std::bad_alloc();
+        }
+        work_extra_.push_back(p);
+        return p;
+    }
+
+    /// Get pinned memory. It is reused only after the copies queued before the next call of this function are done.
+    char*
+    ring_allocate(size_t bytes__)
+    {
+        size_t const size = aligned(bytes__);
+        if (size > segment_size_) {
+            this->wait();
+            if (ring_) {
+                CALL_CUDA(cudaFreeHost, (ring_));
+                ring_ = nullptr;
+            }
+            segment_size_ = 0;
+            void* p;
+            CALL_CUDA(cudaMallocHost, (&p, 2 * size * num_segments_));
+            ring_         = static_cast<char*>(p);
+            segment_size_ = 2 * size;
+            segment_used_ = 0;
+        }
+        if (segment_used_ + size > segment_size_) {
+            CALL_CUDA(cudaEventRecord, (segment_event_[segment_], stream_));
+            segment_busy_[segment_] = true;
+            segment_                = (segment_ + 1) % num_segments_;
+            segment_used_           = 0;
+            if (segment_busy_[segment_]) {
+                if (cudaEventQuery(segment_event_[segment_]) != cudaSuccess) {
+                    auto const start = std::chrono::steady_clock::now();
+                    CALL_CUDA(cudaEventSynchronize, (segment_event_[segment_]));
+                    stats_.num_waits++;
+                    stats_.seconds_waiting += seconds_since(start);
+                }
+                segment_busy_[segment_] = false;
+            }
+        }
+        char* p = ring_ + segment_size_ * segment_ + segment_used_;
+        segment_used_ += size;
+        return p;
+    }
+
+    /// All descriptors of a set of launches: filled on the host, sent with a single copy.
+    class Descriptors
+    {
+      private:
+        Backend_cuda& b_;
+        char* host_{nullptr};
+        char* device_{nullptr};
+        size_t size_{0};
+        size_t used_{0};
+
+      public:
+        Descriptors(Backend_cuda& b__, size_t size__)
+            : b_{b__}
+            , size_{aligned(size__)}
+        {
+            device_ = static_cast<char*>(b_.work_allocate(size_));
+            host_   = b_.ring_allocate(size_);
+        }
+
+        /// Bytes needed for an array.
+        template <typename T>
+        static size_t
+        bytes(size_t count__)
+        {
+            return (count__ * sizeof(T) + 15) / 16 * 16;
+        }
+
+        /// Return an array on the host and the address which it will have on the device.
+        template <typename T>
+        std::pair<T*, T*>
+        get(size_t count__)
+        {
+            size_t const offset = used_;
+            used_ += bytes<T>(count__);
+            if (used_ > size_) {
+                throw std::logic_error("stacked engine: wrong estimate of the size of descriptors");
+            }
+            return {reinterpret_cast<T*>(host_ + offset), reinterpret_cast<T*>(device_ + offset)};
+        }
+
+        void
+        send()
+        {
+            if (used_) {
+                CALL_CUDA(cudaMemcpyAsync, (device_, host_, used_, cudaMemcpyHostToDevice, b_.stream_));
+            }
+        }
+    };
+
+    /// Pinned memory for results.
+    char*
+    results(size_t bytes__)
+    {
+        if (bytes__ > results_size_) {
+            if (results_) {
+                this->wait();
+                CALL_CUDA(cudaFreeHost, (results_));
+                results_ = nullptr;
+            }
+            results_size_ = 0;
+            void* p;
+            CALL_CUDA(cudaMallocHost, (&p, 2 * bytes__));
+            results_      = static_cast<char*>(p);
+            results_size_ = 2 * bytes__;
+        }
+        return results_;
+    }
+
+    /// Queue a copy of results to the host and wait for it.
+    char*
+    fetch(void const* device__, size_t bytes__)
+    {
+        char* h = this->results(bytes__);
+        CALL_CUDA(cudaMemcpyAsync, (h, device__, bytes__, cudaMemcpyDeviceToHost, stream_));
+        this->wait();
+        return h;
+    }
+
+    template <typename K>
+    void
+    run(K const& k__, int64_t num_blocks__, int num_shared__ = 0)
+    {
+        if (num_blocks__ > INT_MAX) {
+            throw std::runtime_error("stacked engine: too much work for one launch");
+        }
+        if (num_blocks__ > 0) {
+            launch(stream_, k__, static_cast<int>(num_blocks__), num_shared__);
+            stats_.num_device_calls++;
+        }
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* checks of arguments */
+
+    void
+    check_pointer(void const* ptr__, size_t bytes__, char const* what__) const
+    {
+        bool ok = check_ ? user_.live(ptr__, bytes__) : user_.contains(ptr__, bytes__);
+        if (!ok) {
+            throw std::invalid_argument(std::string("stacked engine: ") + what__ +
+                                        " is not inside the memory given out by Backend::allocate()");
+        }
+    }
+
+    void
+    check_matrix(void const* ptr__, int ld__, int m__, int n__, char const* what__) const
+    {
+        if (m__ < 0 || n__ < 0) {
+            throw std::invalid_argument(std::string("stacked engine: negative size of ") + what__);
+        }
+        if (m__ == 0 || n__ == 0) {
+            return;
+        }
+        if (ld__ < m__) {
+            throw std::invalid_argument(std::string("stacked engine: wrong leading dimension of ") + what__);
+        }
+        check_pointer(ptr__, (static_cast<size_t>(ld__) * (n__ - 1) + m__) * sizeof(complex_t), what__);
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* G+k spheres */
+
+    void
+    drop_spheres(void const* ptr__, size_t bytes__)
+    {
+        if (spheres_.empty()) {
+            return;
+        }
+        auto const lo = reinterpret_cast<uintptr_t>(ptr__);
+        auto const hi = lo + bytes__;
+        auto it       = spheres_.lower_bound(sphere_key(lo > longest_index_ ? lo - longest_index_ : 0, 0, 0, 0, 0));
+        while (it != spheres_.end() && std::get<0>(it->first) < hi) {
+            if (std::get<0>(it->first) + std::get<1>(it->first) * sizeof(int) > lo) {
+                spheres_memory_.deallocate(it->second.memory);
+                it = spheres_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    /// Analyse box_index: find sticks and planes and send the tables to the device.
+    void
+    make_sphere(sphere_key const& key__, int const* box_index__)
+    {
+        int const ngk    = std::get<1>(key__);
+        int const n0     = std::get<2>(key__);
+        int const n1     = std::get<3>(key__);
+        int const n2     = std::get<4>(key__);
+        int64_t const nr = static_cast<int64_t>(n0) * n1 * n2;
+
+        std::vector<int> stick(static_cast<size_t>(n0) * n1, -1);
+        std::vector<int> xmap(n0, -1);
+        for (int ig = 0; ig < ngk; ig++) {
+            if (box_index__[ig] < 0 || box_index__[ig] >= nr) {
+                throw std::invalid_argument("stacked engine: box_index is outside of the FFT box");
+            }
+            int const xy  = box_index__[ig] % (n0 * n1);
+            stick[xy]     = 0;
+            xmap[xy % n0] = 0;
+        }
+        Sphere s{0, 0, nullptr, nullptr, nullptr};
+        for (int x = 0; x < n0; x++) {
+            if (xmap[x] == 0) {
+                xmap[x] = s.num_x++;
+                for (int y = 0; y < n1; y++) {
+                    if (stick[x + n0 * y] == 0) {
+                        stick[x + n0 * y] = s.num_sticks++;
+                    }
+                }
+            }
+        }
+        size_t const size_z = static_cast<size_t>(s.num_sticks) * n2;
+        size_t const size_y = static_cast<size_t>(s.num_x) * n1;
+        size_t const bytes  = (size_z + size_y + n0) * sizeof(int);
+
+        void* memory = spheres_memory_.allocate(bytes);
+        if (!memory) {
+            /* forget what this call does not need; work which is still queued is not disturbed because new tables
+               are written later in the same stream */
+            for (auto it = spheres_.begin(); it != spheres_.end();) {
+                if (it->second.last_use != call_) {
+                    spheres_memory_.deallocate(it->second.memory);
+                    it = spheres_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            memory = spheres_memory_.allocate(bytes);
+            if (!memory) {
+                throw Sphere_memory_full();
+            }
+        }
+        try {
+            int* const h = reinterpret_cast<int*>(ring_allocate(bytes));
+            int* const d = static_cast<int*>(memory);
+            std::fill(h, h + size_z + size_y, -1);
+            for (int ig = 0; ig < ngk; ig++) {
+                int const xy = box_index__[ig] % (n0 * n1);
+                int const z  = box_index__[ig] / (n0 * n1);
+                int& pos     = h[z + static_cast<size_t>(n2) * stick[xy]];
+                if (pos >= 0) {
+                    throw std::invalid_argument("stacked engine: two plane waves with the same box_index");
+                }
+                pos = ig;
+
+                h[size_z + xy / n0 + static_cast<size_t>(n1) * xmap[xy % n0]] = stick[xy];
+            }
+            std::copy(xmap.begin(), xmap.end(), h + size_z + size_y);
+            CALL_CUDA(cudaMemcpyAsync, (d, h, bytes, cudaMemcpyHostToDevice, stream_));
+            s.zmap = d;
+            s.ymap = d + size_z;
+            s.xmap = d + size_z + size_y;
+        } catch (...) {
+            spheres_memory_.deallocate(memory);
+            throw;
+        }
+        longest_index_  = std::max(longest_index_, ngk * sizeof(int));
+        spheres_[key__] = Sphere_entry{s, memory, call_};
+    }
+
+    std::vector<Sphere>
+    get_spheres(std::vector<Band_job> const& jobs__)
+    {
+        std::vector<sphere_key> keys;
+        std::vector<sphere_key> missing;
+        for (auto const& e : jobs__) {
+            keys.emplace_back(reinterpret_cast<uintptr_t>(e.box_index), e.ngk, e.box[0], e.box[1], e.box[2]);
+            if (keys.size() > 1 && keys[keys.size() - 2] == keys.back()) {
+                continue;
+            }
+            auto it = spheres_.find(keys.back());
+            if (it == spheres_.end()) {
+                missing.push_back(keys.back());
+            } else {
+                it->second.last_use = call_;
+            }
+        }
+        std::sort(missing.begin(), missing.end());
+        missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
+        if (!missing.empty()) {
+            size_t bytes{0};
+            for (auto const& k : missing) {
+                bytes += std::get<1>(k) * sizeof(int);
+            }
+            char* const h = this->results(bytes);
+            size_t offset{0};
+            for (auto const& k : missing) {
+                size_t const n = std::get<1>(k) * sizeof(int);
+                CALL_CUDA(cudaMemcpyAsync, (h + offset, reinterpret_cast<void const*>(std::get<0>(k)), n,
+                                            cudaMemcpyDeviceToHost, stream_));
+                offset += n;
+            }
+            this->wait();
+            offset = 0;
+            for (auto const& k : missing) {
+                make_sphere(k, reinterpret_cast<int const*>(h + offset));
+                offset += std::get<1>(k) * sizeof(int);
+            }
+        }
+        std::vector<Sphere> result(jobs__.size());
+        for (size_t i = 0; i < keys.size(); i++) {
+            result[i] = (i > 0 && keys[i] == keys[i - 1]) ? result[i - 1] : spheres_.at(keys[i]).sphere;
+        }
+        return result;
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* local potential and density */
+
+    /// Common entry: check, choose the method.
+    void
+    run_bands(std::vector<Band_job> const& jobs__, bool density__)
+    {
+        std::vector<Band_job> native;
+        std::vector<Band_job> library;
+        for (auto const& e : jobs__) {
+            for (int i = 0; i < 3; i++) {
+                if (e.box[i] <= 0) {
+                    throw std::invalid_argument("stacked engine: wrong FFT box");
+                }
+            }
+            if (e.nspin != 1 && e.nspin != 2) {
+                throw std::invalid_argument("stacked engine: nspin must be 1 or 2");
+            }
+            check_matrix(e.psi, e.ld_psi, e.ngk * e.nspin, e.nvec, "psi");
+            if (e.nvec == 0 || e.ngk == 0) {
+                continue;
+            }
+            if (e.num_points() > INT_MAX) {
+                throw std::invalid_argument("stacked engine: FFT box is too large");
+            }
+            check_pointer(e.box_index, e.ngk * sizeof(int), "box_index");
+            for (int i = 0; i < e.nspin * e.nspin; i++) {
+                check_pointer(density__ ? e.rho[i] : e.v[i], e.num_points() * sizeof(double), density__ ? "rho" : "v");
+            }
+            if (!density__) {
+                check_matrix(e.hpsi, e.ld_hpsi, e.ngk * e.nspin, e.nvec, "hpsi");
+                check_pointer(e.ekin, e.ngk * sizeof(double), "ekin");
+            }
+            stats_.num_fft += static_cast<int64_t>(e.nvec) * e.nspin * (density__ ? 1 : 2);
+            bool ok = (fft_ == fft_native);
+            for (int i = 0; i < 3; i++) {
+                ok = ok && e.box[i] <= fft_max_size && line_supported_[e.box[i]];
+            }
+            (ok ? native : library).push_back(e);
+        }
+        run_native(native, density__);
+        run_library(library, density__);
+    }
+
+    void
+    run_native(std::vector<Band_job> const& jobs__, bool density__)
+    {
+        if (jobs__.empty()) {
+            return;
+        }
+        std::vector<Sphere> spheres;
+        try {
+            spheres = get_spheres(jobs__);
+        } catch (Sphere_memory_full const&) {
+            if (jobs__.size() == 1) {
+                throw std::bad_alloc();
+            }
+            auto const middle = jobs__.begin() + jobs__.size() / 2;
+            call_++;
+            run_native({jobs__.begin(), middle}, density__);
+            call_++;
+            run_native({middle, jobs__.end()}, density__);
+            return;
+        }
+
+        std::vector<Fft_piece> chunk;
+        std::vector<Band_job const*> chunk_jobs;
+        std::vector<int> chunk_first;
+        size_t chunk_bytes{0};
+        /* leave an eighth of the work space for descriptors */
+        size_t const limit = std::min(fft_chunk_, work_size_ / 8 * 7);
+
+        auto flush = [&]() {
+            submit_native(chunk, chunk_jobs, chunk_first, density__);
+            chunk.clear();
+            chunk_jobs.clear();
+            chunk_first.clear();
+            chunk_bytes = 0;
+        };
+
+        /* equal shares of lines for all blocks */
+        auto num_lines = [](int total, int length) {
+            int const most = std::max(1, fft_block_points / length);
+            int const nb   = (total + most - 1) / most;
+            return (total + nb - 1) / nb;
+        };
+
+        for (size_t ijob = 0; ijob < jobs__.size(); ijob++) {
+            auto const& e = jobs__[ijob];
+            auto const& s = spheres[ijob];
+
+            Fft_piece p{};
+            p.n0           = e.box[0];
+            p.n1           = e.box[1];
+            p.n2           = e.box[2];
+            p.nspin        = e.nspin;
+            p.stick_lines  = num_lines(s.num_sticks, p.n2);
+            p.stick_blocks = (s.num_sticks + p.stick_lines - 1) / p.stick_lines;
+            p.plane_lines  = num_lines(p.n2, std::max(p.n0, p.n1));
+            p.plane_blocks = (p.n2 + p.plane_lines - 1) / p.plane_lines;
+            p.ngk          = e.ngk;
+            p.ld_psi       = e.ld_psi;
+            p.ld_hpsi      = e.ld_hpsi;
+            p.line0        = lines_ + p.n0;
+            p.line1        = lines_ + p.n1;
+            p.line2        = lines_ + p.n2;
+            p.sphere       = s;
+            p.ekin         = e.ekin;
+            for (int i = 0; i < 4; i++) {
+                p.v[i] = e.v[i];
+            }
+
+            size_t const band_bytes =
+                    sizeof(zc) * e.nspin * p.n2 * (s.num_sticks + static_cast<size_t>(s.num_x) * p.n1);
+            size_t const rho_bytes = density__ ? sizeof(double) * e.nspin * e.nspin * e.num_points() : 0;
+            auto piece_bytes       = [&](int nband) {
+                return aligned(band_bytes * nband) + 2 * memory_alignment + aligned(rho_bytes);
+            };
+            int max_bands = max_piece_bands_;
+            while (max_bands > 1 && piece_bytes(max_bands) > limit) {
+                max_bands /= 2;
+            }
+            /* a single band larger than this limit still gets its chance in work_allocate() */
+
+            for (int first = 0; first < e.nvec; first += max_bands) {
+                p.nband = std::min(max_bands, e.nvec - first);
+                if (density__ && std::all_of(e.weight + first, e.weight + first + p.nband,
+                                             [](double w) { return w == 0; })) {
+                    continue;
+                }
+                p.psi  = dev(e.psi) + p.ld_psi * first;
+                p.hpsi = e.hpsi ? dev(e.hpsi) + p.ld_hpsi * first : nullptr;
+                if (chunk_bytes + piece_bytes(p.nband) > limit) {
+                    flush();
+                }
+                chunk_bytes += piece_bytes(p.nband);
+                chunk.push_back(p);
+                chunk_jobs.push_back(&e);
+                chunk_first.push_back(first);
+            }
+        }
+        flush();
+    }
+
+    /// Sum up the densities of the pieces in the order of the jobs.
+    struct Rho_terms
+    {
+        struct Target
+        {
+            double* rho;
+            int64_t size;
+            std::vector<double const*> terms;
+        };
+        std::vector<Target> targets;
+        std::unordered_map<double*, size_t> index;
+        size_t num_terms{0};
+
+        void
+        add(Band_job const& job__, double const* rho__)
+        {
+            int64_t const nr = static_cast<int64_t>(job__.num_points());
+            for (int i = 0; i < job__.nspin * job__.nspin; i++) {
+                auto r = index.insert({job__.rho[i], targets.size()});
+                if (r.second) {
+                    targets.push_back({job__.rho[i], nr, {}});
+                }
+                auto& t = targets[r.first->second];
+                if (t.size != nr) {
+                    throw std::invalid_argument("stacked engine: the same density is used with different boxes");
+                }
+                t.terms.push_back(rho__ + nr * i);
+                num_terms++;
+            }
+        }
+
+        size_t
+        bytes() const
+        {
+            return Descriptors::bytes<Rho_task>(targets.size()) + Descriptors::bytes<int>(targets.size() + 1) +
+                   Descriptors::bytes<double const*>(num_terms);
+        }
+
+        /// Fill descriptors, return the kernel and the number of blocks.
+        std::pair<Rho_sum_kernel, int64_t>
+        get(Descriptors& descr__) const
+        {
+            auto tasks  = descr__.get<Rho_task>(targets.size());
+            auto prefix = descr__.get<int>(targets.size() + 1);
+            auto list   = descr__.get<double const*>(num_terms);
+            int64_t nb{0};
+            int pos{0};
+            for (size_t i = 0; i < targets.size(); i++) {
+                auto const& t   = targets[i];
+                tasks.first[i]  = Rho_task{t.rho, t.size, pos, static_cast<int>(t.terms.size())};
+                prefix.first[i] = static_cast<int>(nb);
+                nb += (t.size + Rho_sum_kernel::block_points - 1) / Rho_sum_kernel::block_points;
+                for (auto* p : t.terms) {
+                    list.first[pos++] = p;
+                }
+            }
+            return {Rho_sum_kernel{tasks.second, prefix.second, static_cast<int>(targets.size()), list.second}, nb};
+        }
+    };
+
+    void
+    submit_native(std::vector<Fft_piece>& pieces__, std::vector<Band_job const*> const& jobs__,
+                  std::vector<int> const& first__, bool density__)
+    {
+        if (pieces__.empty()) {
+            return;
+        }
+        size_t const mark = work_used_;
+        int const n       = static_cast<int>(pieces__.size());
+
+        /* buffers */
+        Rho_terms rho;
+        size_t num_weights{0};
+        for (int i = 0; i < n; i++) {
+            auto& p         = pieces__[i];
+            size_t const nt = static_cast<size_t>(p.nspin) * p.nband;
+            p.a             = static_cast<zc*>(work_allocate(sizeof(zc) * nt * p.n2 * p.sphere.num_sticks));
+            p.b             = static_cast<zc*>(work_allocate(sizeof(zc) * nt * p.n2 * p.n1 * p.sphere.num_x));
+            if (density__) {
+                size_t const nr = static_cast<size_t>(p.n0) * p.n1 * p.n2;
+                p.rho           = static_cast<double*>(work_allocate(sizeof(double) * nr * p.nspin * p.nspin));
+                rho.add(*jobs__[i], p.rho);
+                num_weights += p.nband;
+            }
+        }
+
+        /* descriptors: pieces and for each launch the number of the first block of each piece */
+        constexpr int num_prefix = 4;
+        Descriptors descr(*this, Descriptors::bytes<Fft_piece>(n) + num_prefix * Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<double>(num_weights) + rho.bytes());
+        auto pieces = descr.get<Fft_piece>(n);
+        auto weight = descr.get<double>(num_weights);
+        std::array<std::pair<int*, int*>, num_prefix> prefix;
+        std::array<int64_t, num_prefix> num_blocks{};
+        for (auto& e : prefix) {
+            e = descr.get<int>(n + 1);
+        }
+        size_t iw{0};
+        for (int i = 0; i < n; i++) {
+            auto& p = pieces__[i];
+            if (density__) {
+                p.weight = weight.second + iw;
+                for (int k = 0; k < p.nband; k++) {
+                    weight.first[iw++] = jobs__[i]->weight[first__[i] + k];
+                }
+            }
+            for (int k = 0; k < num_prefix; k++) {
+                prefix[k].first[i] = static_cast<int>(num_blocks[k]);
+            }
+            int64_t const nt = static_cast<int64_t>(p.nspin) * p.nband;
+            num_blocks[0] += nt * p.stick_blocks;
+            num_blocks[1] += nt * p.plane_blocks * p.sphere.num_x;
+            /* transforms along x: collinear and spinor wave-functions are launched separately */
+            num_blocks[1 + p.nspin] += static_cast<int64_t>(p.plane_blocks) * p.n1 * (density__ ? 1 : p.nband);
+            pieces.first[i] = p;
+            if (*std::max_element(num_blocks.begin(), num_blocks.end()) > INT_MAX) {
+                throw std::runtime_error("stacked engine: too much work for one launch");
+            }
+        }
+        std::pair<Rho_sum_kernel, int64_t> sum{};
+        if (density__) {
+            sum = rho.get(descr);
+        }
+        descr.send();
+
+        auto const* pd = pieces.second;
+        run(Fft_yz_kernel<fft_step::z_to_real>{pd, prefix[0].second, n}, num_blocks[0], fft_block_points);
+        run(Fft_yz_kernel<fft_step::y_to_real>{pd, prefix[1].second, n}, num_blocks[1], fft_block_points);
+        if (density__) {
+            run(Fft_x_density_kernel<1>{pd, prefix[2].second, n}, num_blocks[2], fft_density_shared<1>);
+            run(Fft_x_density_kernel<2>{pd, prefix[3].second, n}, num_blocks[3], fft_density_shared<2>);
+            run(sum.first, sum.second);
+            stats_.num_fft_calls += 3;
+        } else {
+            run(Fft_x_local_kernel<1>{pd, prefix[2].second, n}, num_blocks[2], fft_block_points);
+            run(Fft_x_local_kernel<2>{pd, prefix[3].second, n}, num_blocks[3], 2 * fft_block_points);
+            run(Fft_yz_kernel<fft_step::y_to_recip>{pd, prefix[1].second, n}, num_blocks[1], fft_block_points);
+            run(Fft_yz_kernel<fft_step::z_to_recip>{pd, prefix[0].second, n}, num_blocks[0], fft_block_points);
+            stats_.num_fft_calls += 5;
+        }
+        work_used_ = mark;
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* the same with library transforms of full boxes */
+
+    Plan&
+    get_plan(std::array<int, 3> box__, int batch__)
+    {
+        std::array<int, 4> const key{box__[0], box__[1], box__[2], batch__};
+        auto it = plans_.find(key);
+        if (it == plans_.end()) {
+            if (plans_.size() >= 128) {
+                auto oldest = std::min_element(plans_.begin(), plans_.end(), [](auto const& a, auto const& b) {
+                    return a.second.last_use < b.second.last_use;
+                });
+                this->wait();
+                CALL_LIB(cufftDestroy, (oldest->second.handle));
+                plans_.erase(oldest);
+            }
+            Plan plan;
+            CALL_LIB(cufftCreate, (&plan.handle));
+            try {
+                CALL_LIB(cufftSetAutoAllocation, (plan.handle, 0));
+                int dims[]   = {box__[2], box__[1], box__[0]};
+                int const nr = box__[0] * box__[1] * box__[2];
+                CALL_LIB(cufftMakePlanMany, (plan.handle, 3, dims, nullptr, 1, nr, nullptr, 1, nr, CUFFT_Z2Z, batch__,
+                                             &plan.work_size));
+                CALL_LIB(cufftSetStream, (plan.handle, stream_));
+            } catch (...) {
+                cufftDestroy(plan.handle);
+                throw;
+            }
+            it = plans_.emplace(key, plan).first;
+        }
+        it->second.last_use = call_;
+        return it->second;
+    }
+
+    /// Batches which are used for a number of transforms: powers of two; the rest below 16 is padded.
+    static std::vector<int>
+    split_batch(int count__)
+    {
+        std::vector<int> result;
+        while (count__ > 0) {
+            int b = 1;
+            while (2 * b <= count__) {
+                b *= 2;
+            }
+            if (count__ < 16 && b < count__) {
+                b *= 2;
+            }
+            result.push_back(b);
+            count__ -= b;
+        }
+        return result;
+    }
+
+    void
+    run_library(std::vector<Band_job> const& jobs__, bool density__)
+    {
+        /* one box after the other, in the order of jobs */
+        std::map<std::array<int, 3>, std::vector<Band_job const*>> by_box;
+        for (auto const& e : jobs__) {
+            by_box[e.box].push_back(&e);
+        }
+        size_t const limit = std::min(fft_chunk_, work_size_ / 8 * 7);
+        for (auto const& [box, list] : by_box) {
+            size_t const nr = list[0]->num_points();
+            /* buffer and work area of the library */
+            int most{1};
+            while (2 * most * nr * sizeof(zc) * 2 <= limit) {
+                most *= 2;
+            }
+            while (most > 1 && aligned(most * nr * sizeof(zc)) + get_plan(box, most).work_size > limit) {
+                most /= 2;
+            }
+
+            std::vector<Box_piece> chunk;
+            std::vector<Band_job const*> chunk_jobs;
+            std::vector<int> chunk_first;
+            int num{0};
+            size_t rho_bytes{0};
+            for (auto const* e : list) {
+                Box_piece p{};
+                p.nr        = nr;
+                p.nspin     = e->nspin;
+                p.ngk       = e->ngk;
+                p.ld_psi    = e->ld_psi;
+                p.ld_hpsi   = e->ld_hpsi;
+                p.box_index = e->box_index;
+                p.ekin      = e->ekin;
+                for (int i = 0; i < 4; i++) {
+                    p.v[i] = e->v[i];
+                }
+                int const max_bands = std::max(1, std::min(max_piece_bands_, most / p.nspin));
+                for (int first = 0; first < e->nvec; first += max_bands) {
+                    p.nband = std::min(max_bands, e->nvec - first);
+                    p.psi   = dev(e->psi) + p.ld_psi * first;
+                    p.hpsi  = e->hpsi ? dev(e->hpsi) + p.ld_hpsi * first : nullptr;
+                    if (num > 0 && (num + p.nband * p.nspin > most || rho_bytes > limit / 8)) {
+                        submit_library(box, chunk, chunk_jobs, chunk_first, density__);
+                        chunk.clear();
+                        chunk_jobs.clear();
+                        chunk_first.clear();
+                        num       = 0;
+                        rho_bytes = 0;
+                    }
+                    num += p.nband * p.nspin;
+                    rho_bytes += density__ ? nr * sizeof(double) * p.nspin * p.nspin : 0;
+                    chunk.push_back(p);
+                    chunk_jobs.push_back(e);
+                    chunk_first.push_back(first);
+                }
+            }
+            submit_library(box, chunk, chunk_jobs, chunk_first, density__);
+        }
+    }
+
+    void
+    submit_library(std::array<int, 3> box__, std::vector<Box_piece>& pieces__,
+                   std::vector<Band_job const*> const& jobs__, std::vector<int> const& first__, bool density__)
+    {
+        size_t const mark = work_used_;
+        int const n       = static_cast<int>(pieces__.size());
+        size_t const nr   = pieces__[0].nr;
+
+        int num{0};
+        size_t num_weights{0};
+        for (auto const& p : pieces__) {
+            num += p.nband * p.nspin;
+            num_weights += p.nband;
+        }
+        auto const batches = split_batch(num);
+        int const num_box  = std::accumulate(batches.begin(), batches.end(), 0);
+
+        zc* const buffer = static_cast<zc*>(work_allocate(sizeof(zc) * nr * num_box));
+        size_t lib_work{0};
+        for (int b : batches) {
+            lib_work = std::max(lib_work, get_plan(box__, b).work_size);
+        }
+        void* const lib_memory = work_allocate(std::max(lib_work, sizeof(zc)));
+
+        Rho_terms rho;
+        zc* box = buffer;
+        for (int i = 0; i < n; i++) {
+            auto& p = pieces__[i];
+            p.box   = box;
+            box += nr * p.nband * p.nspin;
+            if (density__) {
+                p.rho = static_cast<double*>(work_allocate(sizeof(double) * nr * p.nspin * p.nspin));
+                rho.add(*jobs__[i], p.rho);
+            }
+        }
+
+        Descriptors descr(*this, Descriptors::bytes<Box_piece>(n) + 3 * Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<double>(num_weights) + rho.bytes());
+        auto pieces  = descr.get<Box_piece>(n);
+        auto weight  = descr.get<double>(num_weights);
+        auto sphere  = descr.get<int>(n + 1);
+        auto points  = descr.get<int>(n + 1);
+        auto density = descr.get<int>(n + 1);
+        int64_t num_sphere{0};
+        int64_t num_points{0};
+        int64_t num_density{0};
+        size_t iw{0};
+        auto blocks = [](int64_t size) {
+            constexpr int b = Box_kernel<box_step::scatter>::block_points;
+            return (size + b - 1) / b;
+        };
+        for (int i = 0; i < n; i++) {
+            auto& p = pieces__[i];
+            if (density__) {
+                p.weight = weight.second + iw;
+                for (int k = 0; k < p.nband; k++) {
+                    weight.first[iw++] = jobs__[i]->weight[first__[i] + k];
+                }
+            }
+            sphere.first[i]  = static_cast<int>(num_sphere);
+            points.first[i]  = static_cast<int>(num_points);
+            density.first[i] = static_cast<int>(num_density);
+            num_sphere += p.nband * blocks(p.ngk);
+            num_points += p.nband * blocks(p.nr);
+            num_density += blocks(p.nr);
+            pieces.first[i] = p;
+        }
+        std::pair<Rho_sum_kernel, int64_t> sum{};
+        if (density__) {
+            sum = rho.get(descr);
+        }
+        descr.send();
+
+        auto transform = [&](int direction) {
+            zc* p = buffer;
+            for (int b : batches) {
+                auto& plan = get_plan(box__, b);
+                CALL_LIB(cufftSetWorkArea, (plan.handle, lib_memory));
+                auto* data = reinterpret_cast<cufftDoubleComplex*>(p);
+                CALL_LIB(cufftExecZ2Z, (plan.handle, data, data, direction));
+                stats_.num_fft_calls++;
+                stats_.num_device_calls++;
+                p += nr * b;
+            }
+        };
+
+        CALL_CUDA(cudaMemsetAsync, (buffer, 0, sizeof(zc) * nr * num_box, stream_));
+        run(Box_kernel<box_step::scatter>{pieces.second, sphere.second, n}, num_sphere);
+        transform(CUFFT_INVERSE);
+        if (density__) {
+            run(Box_kernel<box_step::density>{pieces.second, density.second, n}, num_density);
+            run(sum.first, sum.second);
+        } else {
+            run(Box_kernel<box_step::multiply>{pieces.second, points.second, n}, num_points);
+            transform(CUFFT_FORWARD);
+            run(Box_kernel<box_step::gather>{pieces.second, sphere.second, n}, num_sphere);
+        }
+        work_used_ = mark;
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* eigen-value problems */
+
+    int
+    find_eig_method(int n__) const
+    {
+        if (eig_ != eig_auto) {
+            return eig_;
+        }
+        /* the Jacobi solver is made for small sizes; above 512 one matrix gives enough work */
+        return n__ <= 32 ? eig_jacobi : (n__ <= 512 ? eig_batched : eig_single);
+    }
+
+    /// Size to which a matrix is extended. Depends only on n, so that a job does not feel its neighbours.
+    static int
+    eig_size(int n__, int method__)
+    {
+        auto up = [n__](int m) { return (n__ + m - 1) / m * m; };
+        if (method__ == eig_single) {
+            return n__;
+        }
+        if (n__ <= 32) {
+            return up(8);
+        }
+        return n__ <= 128 ? up(16) : up(32);
+    }
+
+    /// Work space on device and host in bytes.
+    std::pair<size_t, size_t>
+    get_eig_work(int method__, int size__, int batch__)
+    {
+        std::array<int, 3> const key{method__, size__, batch__};
+        auto it = eig_work_.find(key);
+        if (it == eig_work_.end()) {
+            std::pair<size_t, size_t> w{0, 0};
+            if (method__ == eig_jacobi) {
+                int lwork{0};
+                CALL_LIB(cusolverDnZheevjBatched_bufferSize,
+                         (solver_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__, nullptr, size__, nullptr,
+                          &lwork, jacobi_params_, batch__));
+                w.first = lwork * sizeof(cuDoubleComplex);
+            } else if (method__ == eig_batched) {
+                CALL_LIB(cusolverDnXsyevBatched_bufferSize,
+                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__,
+                          CUDA_C_64F, nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second, batch__));
+            } else {
+                CALL_LIB(cusolverDnXsyevd_bufferSize,
+                         (solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, size__,
+                          CUDA_C_64F, nullptr, size__, CUDA_R_64F, nullptr, CUDA_C_64F, &w.first, &w.second));
+            }
+            if (eig_work_.size() > 4096) {
+                eig_work_.clear();
+            }
+            it = eig_work_.emplace(key, w).first;
+        }
+        return it->second;
+    }
+
+    /// Solve the selected jobs. On return status is eig_ok, eig_bad_input or eig_failed.
+    void
+    run_eig(std::vector<Heevd_job>& jobs__, std::vector<int> list__, bool single__, std::vector<int>& status__,
+            std::vector<int>& solver_info__)
+    {
+        if (list__.empty()) {
+            return;
+        }
+        int const num = static_cast<int>(list__.size());
+        auto method   = [&](int i) { return single__ ? static_cast<int>(eig_single) : find_eig_method(jobs__[i].n); };
+        auto size     = [&](int i) { return eig_size(jobs__[i].n, method(i)); };
+        std::stable_sort(list__.begin(), list__.end(), [&](int i, int j) {
+            return std::pair<int, int>(method(i), size(i)) < std::pair<int, int>(method(j), size(j));
+        });
+
+        /* results of all jobs are fetched together: eigen-values, status, info of the solver */
+        size_t num_eval{0};
+        for (int i : list__) {
+            num_eval += size(i);
+        }
+        size_t const result_bytes = num_eval * sizeof(double) + 2 * num * sizeof(int);
+        char* const result        = static_cast<char*>(work_allocate(result_bytes));
+        double* const w           = reinterpret_cast<double*>(result);
+        int* const status         = reinterpret_cast<int*>(w + num_eval);
+        int* const info           = status + num;
+        double* const norm        = static_cast<double*>(work_allocate(2 * num * sizeof(double)));
+        std::vector<char> library_failed(num, 0);
+        /* host work space must live until the device is done */
+        std::vector<std::unique_ptr<char[]>> host_work;
+
+        size_t const mark = work_used_;
+        size_t w_pos{0};
+        for (int first = 0; first < num;) {
+            int const n0  = size(list__[first]);
+            int const mth = method(list__[first]);
+            int last      = first;
+            while (last < num && size(list__[last]) == n0 && method(list__[last]) == mth) {
+                last++;
+            }
+            /* a batch must fit into the work space; it is also kept below 2 GB and 32768 matrices as other users of
+               the batched solver do */
+            size_t const matrix_bytes = sizeof(zc) * n0 * n0;
+            size_t const most         = std::max<size_t>(1, std::min<size_t>(INT_MAX / matrix_bytes, 32768));
+            int count                 = static_cast<int>(std::min<size_t>(last - first, most));
+            auto need                 = [&](int c) {
+                size_t const solver = get_eig_work(mth, n0, mth == eig_single ? 1 : c).first;
+                return aligned(matrix_bytes * c) + aligned(solver) +
+                       aligned(Descriptors::bytes<Eig_item>(c) + Descriptors::bytes<int>(c + 1));
+            };
+            while (count > 1 && need(count) > work_left()) {
+                count = (count + 1) / 2;
+            }
+
+            zc* const z          = static_cast<zc*>(work_allocate(matrix_bytes * count));
+            auto const lwork     = get_eig_work(mth, n0, mth == eig_single ? 1 : count);
+            void* const dev_work = work_allocate(std::max<size_t>(lwork.first, 16));
+            host_work.emplace_back(new char[std::max<size_t>(lwork.second, 16)]);
+            void* const hst_work = host_work.back().get();
+
+            Descriptors descr(*this, Descriptors::bytes<Eig_item>(count) + Descriptors::bytes<int>(count + 1));
+            auto items  = descr.get<Eig_item>(count);
+            auto prefix = descr.get<int>(count + 1);
+            int64_t num_col{0};
+            for (int i = 0; i < count; i++) {
+                auto const& job = jobs__[list__[first + i]];
+                Eig_item e;
+                e.n             = job.n;
+                e.size          = n0;
+                e.lda           = job.lda;
+                e.a             = dev(job.a);
+                e.z             = z + static_cast<size_t>(n0) * n0 * i;
+                e.w             = w + w_pos + static_cast<size_t>(n0) * i;
+                e.solver_info   = info + first + i;
+                e.status        = status + first + i;
+                e.norm          = norm + 2 * (first + i);
+                items.first[i]  = e;
+                prefix.first[i] = static_cast<int>(num_col);
+                num_col += job.n;
+            }
+            descr.send();
+
+            run(Eig_scan_kernel{items.second}, count, Eig_scan_kernel::num_shared);
+            run(Eig_pack_kernel{items.second, n0}, static_cast<int64_t>(count) * n0);
+
+            auto* zz        = reinterpret_cast<cuDoubleComplex*>(z);
+            double* const e = w + w_pos;
+            int err{0};
+            if (mth == eig_jacobi) {
+                err = cusolverDnZheevjBatched(solver_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n0, zz, n0, e,
+                                              static_cast<cuDoubleComplex*>(dev_work),
+                                              static_cast<int>(lwork.first / sizeof(cuDoubleComplex)), info + first,
+                                              jacobi_params_, count);
+                stats_.num_device_calls++;
+            } else if (mth == eig_batched) {
+                err = cusolverDnXsyevBatched(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+                                             n0, CUDA_C_64F, z, n0, CUDA_R_64F, e, CUDA_C_64F, dev_work, lwork.first,
+                                             hst_work, lwork.second, info + first, count);
+                stats_.num_device_calls++;
+            } else {
+                for (int i = 0; i < count && err == 0; i++) {
+                    err = cusolverDnXsyevd(solver_, solver_params_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER,
+                                           n0, CUDA_C_64F, z + static_cast<size_t>(n0) * n0 * i, n0, CUDA_R_64F,
+                                           e + static_cast<size_t>(n0) * i, CUDA_C_64F, dev_work, lwork.first, hst_work,
+                                           lwork.second, info + first + i);
+                    stats_.num_device_calls++;
+                }
+            }
+            if (err == 0) {
+                run(Eig_check_kernel{items.second}, count);
+                run(Eig_unpack_kernel{items.second, prefix.second, count}, num_col);
+            } else {
+                /* the call was refused: the matrices of these jobs are still intact */
+                std::fill(library_failed.begin() + first, library_failed.begin() + first + count, 1);
+            }
+            w_pos += static_cast<size_t>(n0) * count;
+            first += count;
+            work_used_ = mark;
+        }
+
+        char const* h       = this->fetch(result, result_bytes);
+        double const* h_w   = reinterpret_cast<double const*>(h);
+        int const* h_status = reinterpret_cast<int const*>(h_w + num_eval);
+        w_pos               = 0;
+        for (int k = 0; k < num; k++) {
+            int const i      = list__[k];
+            auto& job        = jobs__[i];
+            status__[i]      = h_status[k] == eig_ok && library_failed[k] ? static_cast<int>(eig_failed) : h_status[k];
+            solver_info__[i] = library_failed[k] ? 0 : h_status[num + k];
+            if (status__[i] == eig_ok) {
+                job.eval.assign(h_w + w_pos, h_w + w_pos + job.n);
+            }
+            w_pos += size(i);
+        }
+    }
+
+    /* ------------------------------------------------------------------------------------------------------------ */
+    /* setup */
+
+    void
+    release() noexcept
+    {
+        cudaSetDevice(device_);
+        if (stream_) {
+            cudaStreamSynchronize(stream_);
+        }
+        for (auto& e : plans_) {
+            cufftDestroy(e.second.handle);
+        }
+        if (blas_) {
+            cublasDestroy(blas_);
+        }
+        if (jacobi_params_) {
+            cusolverDnDestroySyevjInfo(jacobi_params_);
+        }
+        if (solver_params_) {
+            cusolverDnDestroyParams(solver_params_);
+        }
+        if (solver_) {
+            cusolverDnDestroy(solver_);
+        }
+        for (auto e : segment_event_) {
+            if (e) {
+                cudaEventDestroy(e);
+            }
+        }
+        if (stream_) {
+            cudaStreamDestroy(stream_);
+        }
+        if (ring_) {
+            cudaFreeHost(ring_);
+        }
+        if (results_) {
+            cudaFreeHost(results_);
+        }
+        if (tables_) {
+            cudaFree(tables_);
+        }
+        if (block_) {
+            cudaFree(block_);
+        }
+    }
+
+    /// Tables of all one-dimensional transforms.
+    void
+    make_tables()
+    {
+        /* a line of n points needs n roots and n indices */
+        size_t const num_points = static_cast<size_t>(fft_max_size) * (fft_max_size + 1) / 2;
+        size_t const bytes_line = aligned(sizeof(Fft_line) * (fft_max_size + 1));
+        size_t const bytes_root = aligned(sizeof(zc) * num_points);
+        size_t const bytes      = bytes_line + bytes_root + aligned(sizeof(int) * num_points);
+        CALL_CUDA(cudaMalloc, (&tables_, bytes));
+
+        std::unique_ptr<zc[]> host(new zc[bytes / sizeof(zc)]());
+        char* const h        = reinterpret_cast<char*>(host.get());
+        char* const d        = static_cast<char*>(tables_);
+        auto* const line     = reinterpret_cast<Fft_line*>(h);
+        auto* const root     = reinterpret_cast<zc*>(h + bytes_line);
+        auto* const index    = reinterpret_cast<int*>(h + bytes_line + bytes_root);
+        auto* const dev_root = reinterpret_cast<zc*>(d + bytes_line);
+        auto* const dev_idx  = reinterpret_cast<int*>(d + bytes_line + bytes_root);
+
+        lines_ = static_cast<Fft_line const*>(tables_);
+        line_supported_.assign(fft_max_size + 1, 0);
+        size_t pos{0};
+        for (int n = 1; n <= fft_max_size; n++) {
+            auto const radix = find_radices(n);
+            if (radix.empty()) {
+                continue;
+            }
+            line_supported_[n] = 1;
+            line[n].n          = n;
+            line[n].num_stages = static_cast<int>(radix.size());
+            std::copy(radix.begin(), radix.end(), line[n].radix);
+            line[n].w     = dev_root + pos;
+            line[n].index = dev_idx + pos;
+            for (int k = 0; k < n; k++) {
+                /* measure the angle from the nearest multiple of pi / 2: smallest rounding error */
+                int const quarter = (8 * k / n + 1) / 2;
+                double const a    = 3.14159265358979323846 * (8 * k - 2 * quarter * n) / (4.0 * n);
+                double const c    = std::cos(a);
+                double const s    = std::sin(a);
+                switch (quarter % 4) {
+                    case 0: {
+                        root[pos + k] = zc{c, s};
+                        break;
+                    }
+                    case 1: {
+                        root[pos + k] = zc{-s, c};
+                        break;
+                    }
+                    case 2: {
+                        root[pos + k] = zc{-c, -s};
+                        break;
+                    }
+                    default: {
+                        root[pos + k] = zc{s, -c};
+                        break;
+                    }
+                }
+                /* position -> frequency */
+                int len    = n;
+                int rest   = k;
+                int factor = 1;
+                int freq   = 0;
+                for (int r : radix) {
+                    len /= r;
+                    freq += factor * (rest / len);
+                    rest %= len;
+                    factor *= r;
+                }
+                index[pos + k] = freq;
+            }
+            pos += n;
+        }
+        CALL_CUDA(cudaMemcpyAsync, (tables_, h, bytes, cudaMemcpyHostToDevice, stream_));
+        this->wait();
+    }
+
+    void
+    setup()
+    {
+        fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft"});
+        gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas"});
+        eig_       = env_choice("SIRIUS_STACKED_EIG", {"auto", "jacobi", "batched", "single"});
+        check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
+        fft_chunk_ = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
+
+        if (!have_cuda_device()) {
+            throw std::runtime_error("stacked engine: no CUDA device");
+        }
+        CALL_CUDA(cudaGetDevice, (&device_));
+        CALL_CUDA(cudaSetDevice, (device_));
+        CALL_CUDA(cudaStreamCreateWithFlags, (&stream_, cudaStreamNonBlocking));
+        for (auto& e : segment_event_) {
+            CALL_CUDA(cudaEventCreateWithFlags, (&e, cudaEventDisableTiming));
+        }
+        CALL_LIB(cublasCreate, (&blas_));
+        CALL_LIB(cublasSetStream, (blas_, stream_));
+        CALL_LIB(cusolverDnCreate, (&solver_));
+        CALL_LIB(cusolverDnSetStream, (solver_, stream_));
+        CALL_LIB(cusolverDnCreateParams, (&solver_params_));
+        CALL_LIB(cusolverDnCreateSyevjInfo, (&jacobi_params_));
+        CALL_LIB(cusolverDnXsyevjSetSortEig, (jacobi_params_, 1));
+
+        void* p{nullptr};
+        size_t const segment = size_t(8) << 20;
+        CALL_CUDA(cudaMallocHost, (&p, segment * num_segments_));
+        ring_         = static_cast<char*>(p);
+        segment_size_ = segment;
+        make_tables();
+
+        size_t free{0};
+        size_t total{0};
+        CALL_CUDA(cudaMemGetInfo, (&free, &total));
+        size_t size = env_megabytes("SIRIUS_STACKED_GPU_MEMORY", free / 100 * 85) / memory_alignment * memory_alignment;
+        CALL_CUDA(cudaMalloc, (&p, size));
+        block_ = static_cast<char*>(p);
+        /* cudaMalloc aligns to 256 bytes at least, but this is not promised */
+        size_t const shift = aligned(reinterpret_cast<uintptr_t>(block_)) - reinterpret_cast<uintptr_t>(block_);
+        char* const begin  = block_ + shift;
+        size -= std::min(size, shift);
+
+        size_t const work    = env_megabytes("SIRIUS_STACKED_GPU_WORK", std::min(size / 4, size_t(4096) << 20));
+        size_t const spheres = aligned(size / 64);
+        work_                = begin;
+        work_size_           = aligned(std::min(work, size / 2));
+        spheres_memory_      = Arena(begin + work_size_, spheres);
+        user_                = Arena(begin + work_size_ + spheres, size - work_size_ - spheres);
+        if (check_) {
+            CALL_CUDA(cudaMemsetAsync, (work_, 0xff, work_size_, stream_));
+        }
+    }
+
+  public:
+    Backend_cuda()
+    {
+        try {
+            this->setup();
+        } catch (...) {
+            this->release();
+            throw;
+        }
+    }
+
+    ~Backend_cuda() override
+    {
+        this->release();
+    }
+
+    Backend_cuda(Backend_cuda const&) = delete;
+    Backend_cuda&
+    operator=(Backend_cuda const&) = delete;
+
+    std::string
+    name() const override
+    {
+        return "cuda";
+    }
+
+    void*
+    allocate(size_t bytes__) override
+    {
+        if (bytes__ == 0) {
+            return nullptr;
+        }
+        Entry entry(*this);
+        void* p = user_.allocate(bytes__);
+        if (!p) {
+            throw std::bad_alloc();
+        }
+        if (check_) {
+            CALL_CUDA(cudaMemsetAsync, (p, 0xff, bytes__, stream_));
+        }
+        stats_.bytes_allocated = user_.used();
+        stats_.bytes_peak      = std::max(stats_.bytes_peak, stats_.bytes_allocated);
+        return p;
+    }
+
+    void
+    deallocate(void* ptr__) noexcept override
+    {
+        if (!ptr__) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        size_t const size = user_.deallocate(ptr__);
+        if (size) {
+            drop_spheres(ptr__, size);
+        }
+        stats_.bytes_allocated = user_.used();
+    }
+
+    size_t
+    available() const override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return user_.available();
+    }
+
+    void
+    copy_to_device(void* dst__, void const* src__, size_t bytes__) override
+    {
+        if (bytes__ == 0) {
+            return;
+        }
+        Entry entry(*this);
+        check_pointer(dst__, bytes__, "destination of a copy");
+        drop_spheres(dst__, bytes__);
+        stats_.num_copies++;
+        stats_.bytes_to_device += bytes__;
+        if (bytes__ <= segment_size_ / 4) {
+            /* small arrays do not stop the host */
+            char* h = ring_allocate(bytes__);
+            std::memcpy(h, src__, bytes__);
+            CALL_CUDA(cudaMemcpyAsync, (dst__, h, bytes__, cudaMemcpyHostToDevice, stream_));
+        } else {
+            copy_and_wait(dst__, src__, bytes__, cudaMemcpyHostToDevice);
+        }
+    }
+
+    void
+    copy_to_host(void* dst__, void const* src__, size_t bytes__) override
+    {
+        if (bytes__ == 0) {
+            return;
+        }
+        Entry entry(*this);
+        check_pointer(src__, bytes__, "source of a copy");
+        stats_.num_copies++;
+        stats_.bytes_to_host += bytes__;
+        copy_and_wait(dst__, src__, bytes__, cudaMemcpyDeviceToHost);
+    }
+
+    void
+    zero(void* ptr__, size_t bytes__) override
+    {
+        if (bytes__ == 0) {
+            return;
+        }
+        Entry entry(*this);
+        check_pointer(ptr__, bytes__, "array");
+        drop_spheres(ptr__, bytes__);
+        CALL_CUDA(cudaMemsetAsync, (ptr__, 0, bytes__, stream_));
+        stats_.num_device_calls++;
+    }
+
+    void
+    apply_local(std::vector<Local_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        std::vector<Band_job> jobs;
+        jobs.reserve(jobs__.size());
+        for (auto const& e : jobs__) {
+            jobs.push_back({e.box, e.ngk, e.nvec, e.nspin, e.box_index, e.ekin, e.v, e.psi, e.ld_psi, e.hpsi, e.ld_hpsi,
+                            nullptr, {nullptr, nullptr, nullptr, nullptr}});
+        }
+        run_bands(jobs, false);
+    }
+
+    void
+    add_density(std::vector<Density_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        std::vector<Band_job> jobs;
+        jobs.reserve(jobs__.size());
+        for (auto const& e : jobs__) {
+            if (static_cast<int>(e.weight.size()) < e.nvec) {
+                throw std::invalid_argument("stacked engine: not enough weights for the density");
+            }
+            jobs.push_back({e.box, e.ngk, e.nvec, e.nspin, e.box_index, nullptr, {nullptr, nullptr, nullptr, nullptr},
+                            e.psi, e.ld_psi, nullptr, 0, e.weight.data(), e.rho});
+        }
+        run_bands(jobs, true);
+    }
+
+    void
+    gemm(std::vector<Gemm_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+
+        /* jobs with equal parameters can share a library call */
+        using shape_key = std::tuple<bool, bool, int, int, int, int, int, int, double, double, double, double>;
+        std::map<shape_key, std::vector<Gemm_job const*>> library;
+        std::vector<Gemm_job const*> native;
+
+        for (auto const& e : jobs__) {
+            for (char op : {e.op_a, e.op_b}) {
+                if (op != 'N' && op != 'C') {
+                    throw std::invalid_argument("stacked engine: wrong operation in gemm");
+                }
+            }
+            bool const ca = (e.op_a == 'C');
+            bool const cb = (e.op_b == 'C');
+            check_matrix(e.c, e.ldc, e.m, e.n, "matrix C");
+            if (e.k < 0) {
+                throw std::invalid_argument("stacked engine: negative size of a matrix product");
+            }
+            if (e.m == 0 || e.n == 0) {
+                continue;
+            }
+            bool const empty = (e.k == 0 || e.alpha == complex_t(0, 0));
+            if (!empty) {
+                check_matrix(e.a, e.lda, ca ? e.k : e.m, ca ? e.m : e.k, "matrix A");
+                check_matrix(e.b, e.ldb, cb ? e.n : e.k, cb ? e.k : e.n, "matrix B");
+            }
+            /* a single product fills the device if it takes much longer than a launch (4e9 flops: ~0.2 ms) */
+            bool const large = 8.0 * e.m * e.n * e.k > 4e9;
+            if (!empty && (gemm_ == gemm_cublas || (gemm_ == gemm_auto && large))) {
+                library[shape_key(ca, cb, e.m, e.n, e.k, e.lda, e.ldb, e.ldc, e.alpha.real(), e.alpha.imag(),
+                                  e.beta.real(), e.beta.imag())]
+                        .push_back(&e);
+            } else {
+                native.push_back(&e);
+            }
+        }
+
+        if (!native.empty()) {
+            int const n = static_cast<int>(native.size());
+            Descriptors descr(*this, Descriptors::bytes<Gemm_item>(n) + Descriptors::bytes<int>(n + 1));
+            auto items  = descr.get<Gemm_item>(n);
+            auto prefix = descr.get<int>(n + 1);
+            int64_t num_blocks{0};
+            for (int i = 0; i < n; i++) {
+                auto const& e = *native[i];
+                Gemm_item g;
+                g.m             = e.m;
+                g.n             = e.n;
+                g.k             = e.alpha == complex_t(0, 0) ? 0 : e.k;
+                g.conj_a        = e.op_a == 'C';
+                g.conj_b        = e.op_b == 'C';
+                g.overwrite     = e.beta == complex_t(0, 0);
+                g.lda           = e.lda;
+                g.ldb           = e.ldb;
+                g.ldc           = e.ldc;
+                g.alpha         = zc{e.alpha.real(), e.alpha.imag()};
+                g.beta          = zc{e.beta.real(), e.beta.imag()};
+                g.a             = dev(e.a);
+                g.b             = dev(e.b);
+                g.c             = dev(e.c);
+                items.first[i]  = g;
+                prefix.first[i] = static_cast<int>(num_blocks);
+                num_blocks += static_cast<int64_t>(num_tiles(e.m)) * num_tiles(e.n);
+            }
+            descr.send();
+            run(Gemm_kernel{items.second, prefix.second, n}, num_blocks, tile_shared);
+        }
+
+        for (auto const& kv : library) {
+            auto const& list = kv.second;
+            auto const& e    = *list[0];
+            auto const oa    = e.op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N;
+            auto const ob    = e.op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N;
+            auto const al    = make_cuDoubleComplex(e.alpha.real(), e.alpha.imag());
+            auto const be    = make_cuDoubleComplex(e.beta.real(), e.beta.imag());
+            if (list.size() == 1) {
+                CALL_LIB(cublasZgemm, (blas_, oa, ob, e.m, e.n, e.k, &al, reinterpret_cast<cuDoubleComplex const*>(e.a),
+                                       e.lda, reinterpret_cast<cuDoubleComplex const*>(e.b), e.ldb, &be,
+                                       reinterpret_cast<cuDoubleComplex*>(e.c), e.ldc));
+            } else {
+                size_t const n = list.size();
+                Descriptors descr(*this, 3 * Descriptors::bytes<void*>(n));
+                auto a = descr.get<cuDoubleComplex const*>(n);
+                auto b = descr.get<cuDoubleComplex const*>(n);
+                auto c = descr.get<cuDoubleComplex*>(n);
+                for (size_t i = 0; i < n; i++) {
+                    a.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->a);
+                    b.first[i] = reinterpret_cast<cuDoubleComplex const*>(list[i]->b);
+                    c.first[i] = reinterpret_cast<cuDoubleComplex*>(list[i]->c);
+                }
+                descr.send();
+                CALL_LIB(cublasZgemmBatched, (blas_, oa, ob, e.m, e.n, e.k, &al, a.second, e.lda, b.second, e.ldb, &be,
+                                              c.second, e.ldc, static_cast<int>(n)));
+            }
+            stats_.num_device_calls++;
+        }
+    }
+
+    void
+    potrf(std::vector<Potrf_job>& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        /* largest first: the launch for a panel takes only those that still have it */
+        std::vector<int> list;
+        for (size_t i = 0; i < jobs__.size(); i++) {
+            jobs__[i].info = 0;
+            check_matrix(jobs__[i].a, jobs__[i].lda, jobs__[i].n, jobs__[i].n, "matrix of potrf");
+            if (jobs__[i].n > 0) {
+                list.push_back(static_cast<int>(i));
+            }
+        }
+        if (list.empty()) {
+            return;
+        }
+        std::stable_sort(list.begin(), list.end(), [&](int i, int j) { return jobs__[i].n > jobs__[j].n; });
+        int const n          = static_cast<int>(list.size());
+        int const num_panels = num_tiles(jobs__[list[0]].n);
+
+        Descriptors descr(*this, Descriptors::bytes<Potrf_item>(n) + Descriptors::bytes<int>(n) +
+                                         num_panels * Descriptors::bytes<int>(n + 1));
+        auto items = descr.get<Potrf_item>(n);
+        auto info  = descr.get<int>(n);
+        for (int i = 0; i < n; i++) {
+            auto const& e  = jobs__[list[i]];
+            items.first[i] = Potrf_item{e.n, e.lda, dev(e.a), info.second + i};
+            info.first[i]  = 0;
+        }
+        std::vector<int*> prefix(num_panels);
+        std::vector<int> num_diag(num_panels, 0);
+        std::vector<int64_t> num_row(num_panels, 0);
+        for (int p = 0; p < num_panels; p++) {
+            auto t    = descr.get<int>(n + 1);
+            prefix[p] = t.second;
+            for (int i = 0; i < n; i++) {
+                int const nt = num_tiles(jobs__[list[i]].n);
+                t.first[i]   = static_cast<int>(num_row[p]);
+                num_diag[p] += nt > p;
+                num_row[p] += std::max(0, nt - p - 1);
+            }
+        }
+        descr.send();
+        for (int p = 0; p < num_panels; p++) {
+            run(Potrf_diag_kernel{items.second, p}, num_diag[p], tile_shared);
+            run(Potrf_row_kernel{items.second, prefix[p], n, p}, num_row[p], tile_shared);
+        }
+        int const* h = reinterpret_cast<int const*>(this->fetch(info.second, n * sizeof(int)));
+        for (int i = 0; i < n; i++) {
+            jobs__[list[i]].info = h[i];
+        }
+    }
+
+    void
+    trsm(std::vector<Trsm_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        int n{0};
+        for (auto const& e : jobs__) {
+            check_matrix(e.b, e.ldb, e.m, e.n, "matrix B of trsm");
+            if (e.m && e.n) {
+                check_matrix(e.u, e.ldu, e.n, e.n, "matrix U of trsm");
+                n++;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        Descriptors descr(*this, Descriptors::bytes<Trsm_item>(n) + Descriptors::bytes<int>(n + 1));
+        auto items  = descr.get<Trsm_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        int64_t num_blocks{0};
+        int i{0};
+        for (auto const& e : jobs__) {
+            if (e.m && e.n) {
+                items.first[i]  = Trsm_item{e.m, e.n, e.ldu, e.ldb, dev(e.u), dev(e.b)};
+                prefix.first[i] = static_cast<int>(num_blocks);
+                num_blocks += num_tiles(e.m);
+                i++;
+            }
+        }
+        descr.send();
+        run(Trsm_kernel{items.second, prefix.second, n}, num_blocks, tile_shared);
+    }
+
+    void
+    heevd(std::vector<Heevd_job>& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        std::vector<int> list;
+        for (size_t i = 0; i < jobs__.size(); i++) {
+            auto& e = jobs__[i];
+            check_matrix(e.a, e.lda, e.n, e.n, "matrix of heevd");
+            e.info = 0;
+            e.eval.assign(e.n, 0.0);
+            if (e.n > 0) {
+                list.push_back(static_cast<int>(i));
+            }
+        }
+        std::vector<int> status(jobs__.size(), eig_ok);
+        std::vector<int> info(jobs__.size(), 0);
+        run_eig(jobs__, list, false, status, info);
+        /* second chance for jobs which the batched solver could not do: one by one with the standard solver */
+        std::vector<int> again;
+        for (int i : list) {
+            if (status[i] == eig_failed) {
+                again.push_back(i);
+            }
+        }
+        work_used_ = 0;
+        run_eig(jobs__, again, true, status, info);
+        for (int i : list) {
+            if (status[i] == eig_bad_input) {
+                jobs__[i].info = -1;
+            } else if (status[i] == eig_failed) {
+                jobs__[i].info = info[i] != 0 ? info[i] : jobs__[i].n + 1;
+            }
+        }
+    }
+
+    void
+    residuals(std::vector<Residual_job>& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        int n{0};
+        int64_t num_col{0};
+        for (auto& e : jobs__) {
+            check_matrix(e.hpsi, e.ld_hpsi, e.m, e.n, "hpsi");
+            check_matrix(e.spsi, e.ld_spsi, e.m, e.n, "spsi");
+            check_matrix(e.res, e.ld_res, e.m, e.n, "residuals");
+            e.norm.assign(e.n, 0.0);
+            if (static_cast<int>(e.eval.size()) < e.n) {
+                throw std::invalid_argument("stacked engine: not enough band energies for the residuals");
+            }
+            if (e.m && e.n) {
+                check_pointer(e.h_diag, e.m * sizeof(double), "h_diag");
+                check_pointer(e.o_diag, e.m * sizeof(double), "o_diag");
+                n++;
+                num_col += e.n;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        if (num_col > INT_MAX) {
+            throw std::runtime_error("stacked engine: too much work for one launch");
+        }
+        double* const norm = static_cast<double*>(work_allocate(num_col * sizeof(double)));
+        Descriptors descr(*this, Descriptors::bytes<Residual_item>(n) + Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<double>(num_col));
+        auto items  = descr.get<Residual_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        auto eval   = descr.get<double>(num_col);
+        int i{0};
+        int col{0};
+        for (auto const& e : jobs__) {
+            if (e.m && e.n) {
+                Residual_item r;
+                r.m             = e.m;
+                r.n             = e.n;
+                r.ld_hpsi       = e.ld_hpsi;
+                r.ld_spsi       = e.ld_spsi;
+                r.ld_res        = e.ld_res;
+                r.hpsi          = dev(e.hpsi);
+                r.spsi          = dev(e.spsi);
+                r.res           = dev(e.res);
+                r.h_diag        = e.h_diag;
+                r.o_diag        = e.o_diag;
+                r.eval          = eval.second + col;
+                r.norm          = norm + col;
+                items.first[i]  = r;
+                prefix.first[i] = col;
+                std::copy(e.eval.begin(), e.eval.begin() + e.n, eval.first + col);
+                col += e.n;
+                i++;
+            }
+        }
+        descr.send();
+        run(Residual_kernel{items.second, prefix.second, n}, num_col, Residual_kernel::num_shared);
+        double const* h = reinterpret_cast<double const*>(this->fetch(norm, num_col * sizeof(double)));
+        for (auto& e : jobs__) {
+            if (e.m && e.n) {
+                std::copy(h, h + e.n, e.norm.begin());
+                h += e.n;
+            }
+        }
+    }
+
+    void
+    copy(std::vector<Copy_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        int n{0};
+        int64_t num_col{0};
+        for (auto const& e : jobs__) {
+            int const nc = static_cast<int>(e.col.size());
+            check_matrix(e.dst, e.ld_dst, e.m, nc, "destination of a copy");
+            if (e.m && nc) {
+                auto range = std::minmax_element(e.col.begin(), e.col.end());
+                if (*range.first < 0) {
+                    throw std::invalid_argument("stacked engine: negative column index");
+                }
+                check_matrix(e.src, e.ld_src, e.m, *range.second + 1, "source of a copy");
+                n++;
+                num_col += nc;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        if (num_col > INT_MAX) {
+            throw std::runtime_error("stacked engine: too much work for one launch");
+        }
+        Descriptors descr(*this, Descriptors::bytes<Copy_item>(n) + Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<int>(num_col));
+        auto items  = descr.get<Copy_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        auto cols   = descr.get<int>(num_col);
+        int i{0};
+        int pos{0};
+        for (auto const& e : jobs__) {
+            if (e.m && !e.col.empty()) {
+                items.first[i]  = Copy_item{e.m, e.ld_src, e.ld_dst, dev(e.src), dev(e.dst), cols.second + pos};
+                prefix.first[i] = pos;
+                std::copy(e.col.begin(), e.col.end(), cols.first + pos);
+                pos += static_cast<int>(e.col.size());
+                i++;
+            }
+        }
+        descr.send();
+        run(Copy_kernel{items.second, prefix.second, n}, num_col);
+    }
+
+    void
+    make_projectors(std::vector<Projector_job> const& jobs__) override
+    {
+        Entry entry(*this);
+        stats_.num_jobs += jobs__.size();
+        int n{0};
+        int64_t num_col{0};
+        for (auto const& e : jobs__) {
+            int const nc = static_cast<int>(e.col.size());
+            if (e.phase_col.size() != e.col.size()) {
+                throw std::invalid_argument("stacked engine: wrong number of phase factors");
+            }
+            check_matrix(e.dst, e.m, e.m, nc, "projectors");
+            if (e.m && nc) {
+                auto r1 = std::minmax_element(e.col.begin(), e.col.end());
+                auto r2 = std::minmax_element(e.phase_col.begin(), e.phase_col.end());
+                if (*r1.first < 0 || *r2.first < 0) {
+                    throw std::invalid_argument("stacked engine: negative column index");
+                }
+                check_matrix(e.src, e.m, e.m, *r1.second + 1, "functions of atom types");
+                check_matrix(e.phase, e.m, e.m, *r2.second + 1, "phase factors");
+                n++;
+                num_col += nc;
+            }
+        }
+        if (n == 0) {
+            return;
+        }
+        if (num_col > INT_MAX / 2) {
+            throw std::runtime_error("stacked engine: too much work for one launch");
+        }
+        Descriptors descr(*this, Descriptors::bytes<Projector_item>(n) + Descriptors::bytes<int>(n + 1) +
+                                         Descriptors::bytes<int>(2 * num_col));
+        auto items  = descr.get<Projector_item>(n);
+        auto prefix = descr.get<int>(n + 1);
+        auto cols   = descr.get<int>(2 * num_col);
+        int i{0};
+        int pos{0};
+        for (auto const& e : jobs__) {
+            if (e.m && !e.col.empty()) {
+                items.first[i]  = Projector_item{e.m, dev(e.src), dev(e.phase), dev(e.dst), cols.second + 2 * pos};
+                prefix.first[i] = pos;
+                for (size_t j = 0; j < e.col.size(); j++, pos++) {
+                    cols.first[2 * pos]     = e.col[j];
+                    cols.first[2 * pos + 1] = e.phase_col[j];
+                }
+                i++;
+            }
+        }
+        descr.send();
+        run(Projector_kernel{items.second, prefix.second, n}, num_col);
+    }
+
+    Backend_stats
+    stats() const override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stats_;
+    }
+
+    void
+    reset_stats() override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_                 = Backend_stats();
+        stats_.bytes_allocated = user_.used();
+        stats_.bytes_peak      = user_.used();
+    }
+};
+
+bool
+have_cuda_device() noexcept
+{
+    int n{0};
+    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
+}
+
+std::unique_ptr<Backend>
+make_backend_cuda()
+{
+    return std::unique_ptr<Backend>(new Backend_cuda());
+}
+
+} // namespace sirius::stacked

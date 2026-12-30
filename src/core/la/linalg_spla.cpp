@@ -16,7 +16,8 @@ namespace splablas {
 std::shared_ptr<::spla::Context>&
 get_handle_ptr()
 {
-    static std::shared_ptr<::spla::Context> handle{new ::spla::Context{SPLA_PU_HOST}};
+    /* the work space of SPLA context can't be shared between threads */
+    static thread_local std::shared_ptr<::spla::Context> handle{new ::spla::Context{SPLA_PU_HOST}};
     return handle;
 }
 

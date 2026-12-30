@@ -85,11 +85,22 @@ class Profile
     Profile(const char* label)
         : label_{label}
     {
-        events_.emplace_back(label_, 1);
+        if (enabled()) {
+            events_.emplace_back(label_, 1);
+        }
     }
     ~Profile()
     {
-        events_.emplace_back(label_, 0);
+        if (enabled()) {
+            events_.emplace_back(label_, 0);
+        }
+    }
+    /// The list of events is not thread-safe: threads that run their own simulation switch the recording off.
+    static bool&
+    enabled()
+    {
+        static thread_local bool enabled_{true};
+        return enabled_;
     }
     static std::vector<Event> events_;
 };

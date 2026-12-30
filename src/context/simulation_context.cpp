@@ -14,11 +14,14 @@
 #if defined(SIRIUS_CPU_INFO)
 #include <sched.h>
 #endif
+#include <atomic>
+#include <mutex>
 #include <gsl/gsl_sf_bessel.h>
 #include <xc.h>
 #include "core/profiler.hpp"
 #include "core/env/env.hpp"
 #include "core/omp.hpp"
+#include "core/omp_exception.hpp"
 #include "core/rte/rte.hpp"
 #include "core/sirius_version.hpp"
 #include "core/ostream_tools.hpp"
@@ -186,7 +189,7 @@ Simulation_context::initialize()
             RTE_THROW("unknown output stream type");
         }
     } else {
-        output_stream_ = &null_stream();
+        output_stream_ = &null_stream_;
     }
 
     electronic_structure_method(cfg().parameters().electronic_structure_method());
@@ -231,8 +234,11 @@ Simulation_context::initialize()
         spla_ctx_.reset(new spla::Context{SPLA_PU_GPU});
         spla_ctx_->set_tile_size_gpu(1688); // limit GPU memory usage to around 500MB
     }
-    // share context for blas operations to reduce memory consumption
-    splablas::get_handle_ptr() = spla_ctx_;
+    /* Share context for blas operations to reduce memory consumption on GPU. Host contexts are not shared: a
+       simulation can move between threads and the handle belongs to a thread. */
+    if (processing_unit() == device_t::GPU || splablas::get_handle_ptr()->processing_unit() == SPLA_PU_GPU) {
+        splablas::get_handle_ptr() = spla_ctx_;
+    }
 
     /* can't use reduced G-vectors in LAPW code */
     if (full_potential()) {
@@ -274,7 +280,8 @@ Simulation_context::initialize()
 
         auto lat_sym = find_lat_sym(lv, cfg().control().spglib_tolerance());
 
-        #pragma omp parallel for
+        bool all_found{true};
+        #pragma omp parallel for reduction(&& : all_found)
         for (int i = 0; i < unit_cell().symmetry().size(); i++) {
             auto& spgR = unit_cell().symmetry()[i].spg_op.R;
             bool found{false};
@@ -290,9 +297,11 @@ Simulation_context::initialize()
                     break;
                 }
             }
-            if (!found) {
-                RTE_THROW("spglib lattice symmetry was not found in the list of SIRIUS generated symmetries");
-            }
+            all_found = all_found && found;
+        }
+        /* an exception must not leave the parallel region */
+        if (!all_found) {
+            RTE_THROW("spglib lattice symmetry was not found in the list of SIRIUS generated symmetries");
         }
     }
 
@@ -635,9 +644,10 @@ Simulation_context::print_info(std::ostream& out__) const
 
     {
         rte::ostream os(out__, "info");
-        tm const* ptm = localtime(&start_time_.tv_sec);
+        tm tm1;
+        localtime_r(&start_time_.tv_sec, &tm1);
         char buf[100];
-        strftime(buf, sizeof(buf), "%a, %e %b %Y %H:%M:%S", ptm);
+        strftime(buf, sizeof(buf), "%a, %e %b %Y %H:%M:%S", &tm1);
 
         os << "SIRIUS version : " << major_version() << "." << minor_version() << "." << revision() << std::endl
            << "git hash       : " << git_hash() << std::endl
@@ -1008,6 +1018,9 @@ Simulation_context::update()
 
         auto spl_z = fft::split_z_dimension(fft_coarse_grid_[2], comm_fft_coarse());
 
+        /* SpFFT duplicates the communicator */
+        std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
+
         /* create spfft buffer for coarse transform */
         spfft_grid_coarse_ = std::make_unique<spfft::Grid>(
                 fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
@@ -1041,6 +1054,9 @@ Simulation_context::update()
         gvec_fft_ = std::make_shared<fft::Gvec_fft>(*gvec_, comm_fft(), comm_ortho_fft());
 
         auto spl_z = fft::split_z_dimension(fft_grid_[2], comm_fft());
+
+        /* SpFFT duplicates the communicator */
+        std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
 
         /* create spfft buffer for fine-grained transform */
         spfft_grid_ = std::unique_ptr<spfft::Grid>(
@@ -1103,27 +1119,32 @@ Simulation_context::update()
 
     /* check if FFT grid is OK; this check is especially needed if the grid is set as external parameter */
     if (cfg().control().verification() >= 0) {
+        Omp_exception eptr;
         #pragma omp parallel for
         for (int igloc = 0; igloc < gvec().count(); igloc++) {
             int ig = gvec().offset() + igloc;
 
-            auto gv = gvec().gvec(gvec_index_t::local(igloc));
-            /* check limits */
-            for (int x : {0, 1, 2}) {
-                auto limits = fft_grid().limits(x);
-                /* check boundaries */
-                if (gv[x] < limits.first || gv[x] > limits.second) {
-                    std::stringstream s;
-                    s << "G-vector is outside of grid limits\n"
-                      << "  G: " << gv << ", length: " << gvec().gvec_cart(gvec_index_t::global(ig)).length() << "\n"
-                      << "  FFT grid limits: " << fft_grid().limits(0).first << " " << fft_grid().limits(0).second
-                      << " " << fft_grid().limits(1).first << " " << fft_grid().limits(1).second << " "
-                      << fft_grid().limits(2).first << " " << fft_grid().limits(2).second << "\n"
-                      << "  FFT grid is not compatible with G-vector cutoff (" << this->pw_cutoff() << ")";
-                    RTE_THROW(s);
+            eptr.run([&]() {
+                auto gv = gvec().gvec(gvec_index_t::local(igloc));
+                /* check limits */
+                for (int x : {0, 1, 2}) {
+                    auto limits = fft_grid().limits(x);
+                    /* check boundaries */
+                    if (gv[x] < limits.first || gv[x] > limits.second) {
+                        std::stringstream s;
+                        s << "G-vector is outside of grid limits\n"
+                          << "  G: " << gv << ", length: " << gvec().gvec_cart(gvec_index_t::global(ig)).length()
+                          << "\n"
+                          << "  FFT grid limits: " << fft_grid().limits(0).first << " " << fft_grid().limits(0).second
+                          << " " << fft_grid().limits(1).first << " " << fft_grid().limits(1).second << " "
+                          << fft_grid().limits(2).first << " " << fft_grid().limits(2).second << "\n"
+                          << "  FFT grid is not compatible with G-vector cutoff (" << this->pw_cutoff() << ")";
+                        RTE_THROW(s);
+                    }
                 }
-            }
+            });
         }
+        eptr.rethrow();
     }
 
     if (unit_cell().num_atoms() && this->num_mag_dims()) {
@@ -1291,11 +1312,10 @@ Simulation_context::update()
     if (save_config.size() && this->comm().rank() == 0) {
         std::string name;
         if (save_config == "all") {
-            static int count{0};
+            static std::atomic<int> count{0};
             std::stringstream s;
-            s << "sirius" << std::setfill('0') << std::setw(6) << count << ".json";
+            s << "sirius" << std::setfill('0') << std::setw(6) << count++ << ".json";
             name = s.str();
-            count++;
         } else {
             name = save_config;
         }

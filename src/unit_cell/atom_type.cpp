@@ -15,7 +15,12 @@
 #include "core/ostream_tools.hpp"
 #include "core/traits.hpp"
 #include "potential/xc_functional_base.hpp"
+#include "radial/radial_table_cache.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include "core/json.hpp"
 
@@ -1120,18 +1125,47 @@ Atom_type::read_input(pugi::xml_node const& upf)
 }
 #endif
 
+/// Parse a species file; the result is kept if the shared tables are switched on.
+static std::shared_ptr<nlohmann::json const>
+read_species(std::string const& str__)
+{
+    if (!Radial_table_cache::enabled() || str__.empty() || str__.find("{") != std::string::npos) {
+        return std::make_shared<nlohmann::json const>(read_json_from_file_or_string(str__));
+    }
+
+    static std::mutex mutex;
+    static std::map<std::string, std::shared_ptr<nlohmann::json const>> parsed;
+
+    /* a file can change during the life time of the process */
+    std::error_code ec;
+    auto path = std::filesystem::canonical(str__, ec).string();
+    if (ec) {
+        path = str__;
+    }
+    std::stringstream key;
+    key << path << "|" << std::filesystem::file_size(path, ec) << "|"
+        << std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = parsed.find(key.str());
+    if (it == parsed.end()) {
+        it = parsed.emplace(key.str(), std::make_shared<nlohmann::json const>(read_json_from_file(str__))).first;
+    }
+    return it->second;
+}
+
 void
 Atom_type::read_input(std::string const& str__)
 {
     // Read from SIRIUS json potential file
     if (!is_upf_file(str__)) {
-        auto parser = read_json_from_file_or_string(str__);
+        auto parser = read_species(str__);
 
-        if (parser.empty()) {
+        if (parser->empty()) {
             return;
         }
 
-        read_input(parser);
+        read_input(*parser);
 
         // Read from standard UPF version 2 xml files
     } else {

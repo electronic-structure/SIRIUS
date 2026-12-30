@@ -329,6 +329,16 @@ class Density : public Field4D
     void
     generate_pseudo_core_charge_density();
 
+    /// Second half of generate_valence(): from the contributions of all k-points to the density on the fine grid.
+    void
+    complete_valence();
+
+    /// Second half of generate(): kinetic density, core contribution, symmetrization and PAW density.
+    template <typename T>
+    void
+    complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
+             bool transform_to_rg__);
+
   public:
     /// Meta-GGA enables tau automatically. Other callers can request its storage explicitly.
     Density(Simulation_context& ctx__, bool kinetic_density__ = false);
@@ -408,6 +418,23 @@ class Density : public Field4D
     {
         generate_valence<T>(ks__, &basis__);
     }
+
+    /// Set to zero everything that generate_valence() accumulates over k-points.
+    void
+    zero_valence();
+
+    /// Smooth valence density (j = 0) and magnetization (j = 1,2,3 for z,x,y) on the coarse FFT grid.
+    auto&
+    rho_mag_coarse(int j__)
+    {
+        return *rho_mag_coarse_[j__];
+    }
+
+    /// Same as generate(), but the k-point sums were done by somebody else.
+    /** The sums over k-points of the smooth density on the coarse grid, of the density matrix and of the occupation
+     *  matrix must be stored in rho_mag_coarse(), density_matrix() and occupation_matrix(). */
+    void
+    generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__);
 
     /// Generate unsymmetrized smooth valence kinetic-energy densities from occupied orbitals.
     /** Returns one total component for a nonmagnetic calculation, or separate
@@ -697,6 +724,8 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
 
     auto& ctx      = const_cast<Simulation_context&>(density__.ctx());
     int num_points = ctx.spfft<double>().local_slice_size();
+    /* a look-up in the input is too slow for the loop over points */
+    int const num_mag_dims = ctx.num_mag_dims();
 
     auto rho_up = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
     auto rho_dn = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
@@ -706,7 +735,7 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
     #pragma omp parallel for reduction(min : rhomin)
     for (int ir = 0; ir < num_points; ir++) {
         r3::vector<double> m;
-        for (int j = 0; j < ctx.num_mag_dims(); j++) {
+        for (int j = 0; j < num_mag_dims; j++) {
             m[j] = density__.mag(j).rg().value(ir) * (1 + add_delta_mag_xc__);
         }
 
@@ -716,7 +745,7 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
         }
         rho *= (1 + add_delta_rho_xc__);
         rhomin   = std::min(rhomin, rho);
-        auto rud = get_rho_up_dn(ctx.num_mag_dims(), rho, m);
+        auto rud = get_rho_up_dn(num_mag_dims, rho, m);
 
         rho_up->value(ir) = rud[0];
         rho_dn->value(ir) = rud[1];

@@ -12,6 +12,7 @@
  */
 
 #include "radial_integrals.hpp"
+#include "radial_table_cache.hpp"
 #include "core/json.hpp"
 
 namespace sirius {
@@ -34,9 +35,6 @@ Radial_integrals_atomic_wf<jl_deriv>::generate(std::function<Spline<double> cons
 {
     PROFILE("sirius::Radial_integrals|atomic_wfs");
 
-    /* spherical Bessel functions jl(qx) */
-    mdarray<sf::Spherical_Bessel_functions, 1> jl({nq()});
-
     for (int iat = 0; iat < unit_cell_.num_atom_types(); iat++) {
 
         auto& atom_type = unit_cell_.atom_type(iat);
@@ -46,31 +44,38 @@ Radial_integrals_atomic_wf<jl_deriv>::generate(std::function<Spline<double> cons
             continue;
         }
 
-        /* create jl(qx) */
-        #pragma omp parallel for
-        for (int iq = 0; iq < nq(); iq++) {
-            jl(iq) = sf::Spherical_Bessel_functions(indexr_(iat).lmax(), atom_type.radial_grid(), grid_q_[iq]);
-        }
-
-        /* loop over all pseudo wave-functions */
+        Radial_table_key key(jl_deriv ? "atomic_wf_djl" : "atomic_wf");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(indexr_(iat).lmax());
+        std::vector<Spline<double>*> tables;
         for (int i = 0; i < nwf; i++) {
             values_(i, iat) = Spline<double>(grid_q_);
+            tables.push_back(&values_(i, iat));
+            key.add(indexr_(iat).am(rf_index(i)).l()).add(fl__(iat, i));
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
+        }
 
-            int l     = indexr_(iat).am(rf_index(i)).l();
+        /* weights of the integrals of jl(qx) with pseudo wave-functions */
+        std::vector<std::vector<double>> w(nwf);
+        for (int i = 0; i < nwf; i++) {
             auto& rwf = fl__(iat, i);
+            w[i]      = inner_weights(rwf, 1, rwf.num_points());
+        }
 
-            #pragma omp parallel for
-            for (int iq = 0; iq < nq(); iq++) {
-                if (jl_deriv) {
-                    auto s              = jl(iq).deriv_q(l);
-                    values_(i, iat)(iq) = sirius::inner(s, rwf, 1);
-                } else {
-                    values_(i, iat)(iq) = sirius::inner(jl(iq)[l], rwf, 1);
-                }
+        #pragma omp parallel for
+        for (int iq = 0; iq < nq(); iq++) {
+            sf::Spherical_Bessel_values jl(indexr_(iat).lmax(), atom_type.radial_grid(), grid_q_[iq]);
+            for (int i = 0; i < nwf; i++) {
+                int l               = indexr_(iat).am(rf_index(i)).l();
+                values_(i, iat)(iq) = jl_deriv ? jl.dot_deriv_q(l, w[i]) : jl.dot(l, w[i]);
             }
-
+        }
+        for (int i = 0; i < nwf; i++) {
             values_(i, iat).interpolate();
         }
+        table.store();
     }
 }
 
@@ -93,9 +98,47 @@ Radial_integrals_aug<jl_deriv>::generate()
         /* maximum l of beta-projectors */
         int lmax_beta = atom_type.indexr().lmax();
 
+        Radial_table_key key(jl_deriv ? "aug_djl" : "aug");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(lmax_beta).add(nbrf);
+        for (int i = 0; i < nbrf; i++) {
+            key.add(atom_type.indexr(i).am.l());
+        }
+        std::vector<Spline<double>*> tables;
         for (int l = 0; l <= 2 * lmax_beta; l++) {
             for (int idx = 0; idx < nbrf * (nbrf + 1) / 2; idx++) {
                 values_(idx, l, iat) = Spline<double>(grid_q_);
+                tables.push_back(&values_(idx, l, iat));
+            }
+            for (int i2 = 0; i2 < nbrf; i2++) {
+                for (int i1 = 0; i1 <= i2; i1++) {
+                    key.add(atom_type.q_radial_function(i1, i2, l));
+                }
+            }
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
+        }
+
+        /* weights of the integrals of jl(qx) with Q(x) */
+        struct integral_t
+        {
+            int idx;
+            int l;
+            std::vector<double> w;
+        };
+        std::vector<integral_t> integrals;
+        for (int l3 = 0; l3 <= 2 * lmax_beta; l3++) {
+            for (int idxrf2 = 0; idxrf2 < nbrf; idxrf2++) {
+                int l2 = atom_type.indexr(idxrf2).am.l();
+                for (int idxrf1 = 0; idxrf1 <= idxrf2; idxrf1++) {
+                    int l1 = atom_type.indexr(idxrf1).am.l();
+                    if (l3 >= std::abs(l1 - l2) && l3 <= (l1 + l2) && (l1 + l2 + l3) % 2 == 0) {
+                        auto& q = atom_type.q_radial_function(idxrf1, idxrf2, l3);
+                        integrals.push_back(
+                                {idxrf2 * (idxrf2 + 1) / 2 + idxrf1, l3, inner_weights(q, 0, q.num_points())});
+                    }
+                }
             }
         }
 
@@ -104,28 +147,10 @@ Radial_integrals_aug<jl_deriv>::generate()
         for (int iqloc = 0; iqloc < nq; iqloc++) {
             int iq = spl_q_.global_index(iqloc);
 
-            sf::Spherical_Bessel_functions jl(2 * lmax_beta, atom_type.radial_grid(), grid_q_[iq]);
+            sf::Spherical_Bessel_values jl(2 * lmax_beta, atom_type.radial_grid(), grid_q_[iq]);
 
-            for (int l3 = 0; l3 <= 2 * lmax_beta; l3++) {
-                for (int idxrf2 = 0; idxrf2 < nbrf; idxrf2++) {
-                    int l2 = atom_type.indexr(idxrf2).am.l();
-                    for (int idxrf1 = 0; idxrf1 <= idxrf2; idxrf1++) {
-                        int l1 = atom_type.indexr(idxrf1).am.l();
-
-                        int idx = idxrf2 * (idxrf2 + 1) / 2 + idxrf1;
-
-                        if (l3 >= std::abs(l1 - l2) && l3 <= (l1 + l2) && (l1 + l2 + l3) % 2 == 0) {
-                            if (jl_deriv) {
-                                auto s = jl.deriv_q(l3);
-                                values_(idx, l3, iat)(iq) =
-                                        sirius::inner(s, atom_type.q_radial_function(idxrf1, idxrf2, l3), 0);
-                            } else {
-                                values_(idx, l3, iat)(iq) =
-                                        sirius::inner(jl[l3], atom_type.q_radial_function(idxrf1, idxrf2, l3), 0);
-                            }
-                        }
-                    }
-                }
+            for (auto& e : integrals) {
+                values_(e.idx, e.l, iat)(iq) = jl_deriv ? jl.dot_deriv_q(e.l, e.w) : jl.dot(e.l, e.w);
             }
         }
         for (int l = 0; l <= 2 * lmax_beta; l++) {
@@ -140,6 +165,7 @@ Radial_integrals_aug<jl_deriv>::generate()
                 values_(idx, l, iat).interpolate();
             }
         }
+        table.store();
     }
 }
 
@@ -157,18 +183,27 @@ Radial_integrals_rho_pseudo::generate()
 
         values_(iat) = Spline<double>(grid_q_);
 
-        Spline<double> rho(atom_type.radial_grid(), atom_type.ps_total_charge_density());
+        Radial_table_key key("rho_pseudo");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(atom_type.ps_total_charge_density());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
+        auto const w = inner_weights(Spline<double>(atom_type.radial_grid(), atom_type.ps_total_charge_density()), 0,
+                                     atom_type.num_mt_points());
 
         int nq = spl_q_.local_size();
         #pragma omp parallel for
         for (int iqloc = 0; iqloc < nq; iqloc++) {
             int iq = spl_q_.global_index(iqloc);
-            sf::Spherical_Bessel_functions jl(0, atom_type.radial_grid(), grid_q_[iq]);
+            sf::Spherical_Bessel_values jl(0, atom_type.radial_grid(), grid_q_[iq]);
 
-            values_(iat)(iq) = sirius::inner(jl[0], rho, 0, atom_type.num_mt_points()) / fourpi;
+            values_(iat)(iq) = jl.dot(0, w) / fourpi;
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 
@@ -187,23 +222,27 @@ Radial_integrals_rho_core_pseudo<jl_deriv>::generate()
 
         values_(iat) = Spline<double>(grid_q_);
 
-        Spline<double> ps_core(atom_type.radial_grid(), atom_type.ps_core_charge_density());
+        Radial_table_key key(jl_deriv ? "rho_core_djl" : "rho_core");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(atom_type.ps_core_charge_density());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
+        auto const w = inner_weights(Spline<double>(atom_type.radial_grid(), atom_type.ps_core_charge_density()), 2,
+                                     atom_type.num_mt_points());
 
         int nq = spl_q_.local_size();
         #pragma omp parallel for
         for (int iqloc = 0; iqloc < nq; iqloc++) {
             int iq = spl_q_.global_index(iqloc);
-            sf::Spherical_Bessel_functions jl(0, atom_type.radial_grid(), grid_q_[iq]);
+            sf::Spherical_Bessel_values jl(0, atom_type.radial_grid(), grid_q_[iq]);
 
-            if (jl_deriv) {
-                auto s           = jl.deriv_q(0);
-                values_(iat)(iq) = sirius::inner(s, ps_core, 2, atom_type.num_mt_points());
-            } else {
-                values_(iat)(iq) = sirius::inner(jl[0], ps_core, 2, atom_type.num_mt_points());
-            }
+            values_(iat)(iq) = jl_deriv ? jl.dot_deriv_q(0, w) : jl.dot(0, w);
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 
@@ -221,27 +260,36 @@ Radial_integrals_beta<jl_deriv>::generate()
             continue;
         }
 
+        /* recursion for the Bessel functions starts from the maximum l, keep it in the key */
+        Radial_table_key key(jl_deriv ? "beta_djl" : "beta");
+        key.add(grid_q_).add(atom_type.radial_grid()).add(unit_cell_.lmax());
+        std::vector<Spline<double>*> tables;
         for (int idxrf = 0; idxrf < nrb; idxrf++) {
             values_(idxrf, iat) = Spline<double>(grid_q_);
+            tables.push_back(&values_(idxrf, iat));
+            key.add(atom_type.indexr(idxrf).am.l()).add(atom_type.beta_radial_function(rf_index(idxrf)).second);
+        }
+        Radial_table_access table(unit_cell_.comm(), key, tables);
+        if (table.load()) {
+            continue;
+        }
+
+        /* compute \int j_l(q * r) beta_l(r) r^2 dr or \int d (j_l(q*r) / dq) beta_l(r) r^2  */
+        /* remember that beta(r) are defined as miltiplied by r */
+        std::vector<std::vector<double>> w(nrb);
+        for (int idxrf = 0; idxrf < nrb; idxrf++) {
+            auto& beta = atom_type.beta_radial_function(rf_index(idxrf)).second;
+            w[idxrf]   = inner_weights(beta, 1, beta.num_points());
         }
 
         int nq = spl_q_.local_size();
         #pragma omp parallel for
         for (int iqloc = 0; iqloc < nq; iqloc++) {
             int iq = spl_q_.global_index(iqloc);
-            sf::Spherical_Bessel_functions jl(unit_cell_.lmax(), atom_type.radial_grid(), grid_q_[iq]);
+            sf::Spherical_Bessel_values jl(unit_cell_.lmax(), atom_type.radial_grid(), grid_q_[iq]);
             for (int idxrf = 0; idxrf < nrb; idxrf++) {
-                int l = atom_type.indexr(idxrf).am.l();
-                /* compute \int j_l(q * r) beta_l(r) r^2 dr or \int d (j_l(q*r) / dq) beta_l(r) r^2  */
-                /* remember that beta(r) are defined as miltiplied by r */
-                if (jl_deriv) {
-                    auto s = jl.deriv_q(l);
-                    values_(idxrf, iat)(iq) =
-                            sirius::inner(s, atom_type.beta_radial_function(rf_index(idxrf)).second, 1);
-                } else {
-                    values_(idxrf, iat)(iq) =
-                            sirius::inner(jl[l], atom_type.beta_radial_function(rf_index(idxrf)).second, 1);
-                }
+                int l                   = atom_type.indexr(idxrf).am.l();
+                values_(idxrf, iat)(iq) = jl_deriv ? jl.dot_deriv_q(l, w[idxrf]) : jl.dot(l, w[idxrf]);
             }
         }
 
@@ -249,6 +297,7 @@ Radial_integrals_beta<jl_deriv>::generate()
             unit_cell_.comm().allgather(&values_(idxrf, iat)(0), spl_q_.local_size(), spl_q_.global_offset());
             values_(idxrf, iat).interpolate();
         }
+        table.store();
     }
 }
 
@@ -286,37 +335,42 @@ Radial_integrals_vloc<jl_deriv>::generate()
 
         auto rg = atom_type.radial_grid().segment(np);
 
+        Radial_table_key key(jl_deriv ? "vloc_djl" : "vloc");
+        key.add(grid_q_).add(rg).add(vloc).add(atom_type.zn());
+        Radial_table_access table(unit_cell_.comm(), key, {&values_(iat)});
+        if (table.load()) {
+            continue;
+        }
+
+        /* parts of the integrand that do not depend on q, multiplied by weights of the points */
+        auto const w = Spline<double>(rg).integration_weights();
+        std::vector<double> f0(rg.num_points());
+        std::vector<double> f(rg.num_points());
+        for (int ir = 0; ir < rg.num_points(); ir++) {
+            double x = rg[ir];
+            f0[ir]   = w[ir] * (x * vloc[ir] + atom_type.zn()) * x;
+            f[ir]    = w[ir] * (x * vloc[ir] + atom_type.zn() * std::erf(x));
+        }
+
         int nq = spl_q_.local_size();
         #pragma omp parallel for
         for (int iqloc = 0; iqloc < nq; iqloc++) {
-            int iq = spl_q_.global_index(iqloc);
-            Spline<double> s(rg);
+            int iq   = spl_q_.global_index(iqloc);
             double g = grid_q_[iq];
-
-            if (jl_deriv) { /* integral with derivative of j0(q*r) over q */
-                for (int ir = 0; ir < rg.num_points(); ir++) {
-                    double x = rg[ir];
-                    s(ir) = (x * vloc[ir] + atom_type.zn() * std::erf(x)) * (std::sin(g * x) - g * x * std::cos(g * x));
-                }
-            } else {           /* integral with j0(q*r) */
-                if (iq == 0) { /* q=0 case */
-                    for (int ir = 0; ir < rg.num_points(); ir++) {
-                        double x = rg[ir];
-
-                        s(ir) = (x * vloc[ir] + atom_type.zn()) * x;
-                    }
-                } else {
-                    for (int ir = 0; ir < rg.num_points(); ir++) {
-                        double x = rg[ir];
-
-                        s(ir) = (x * vloc[ir] + atom_type.zn() * std::erf(x)) * std::sin(g * x);
-                    }
+            double s{0};
+            for (int ir = 0; ir < rg.num_points(); ir++) {
+                double gx = g * rg[ir];
+                if (jl_deriv) { /* integral with derivative of j0(q*r) over q */
+                    s += f[ir] * (std::sin(gx) - gx * std::cos(gx));
+                } else { /* integral with j0(q*r) */
+                    s += (iq == 0) ? f0[ir] : f[ir] * std::sin(gx);
                 }
             }
-            values_(iat)(iq) = s.interpolate().integrate(0);
+            values_(iat)(iq) = s;
         }
         unit_cell_.comm().allgather(&values_(iat)(0), spl_q_.local_size(), spl_q_.global_offset());
         values_(iat).interpolate();
+        table.store();
     }
 }
 

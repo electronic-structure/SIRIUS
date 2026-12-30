@@ -357,16 +357,19 @@ K_point_set::find_efermi_generic(double emin, double emax) const
     /* split number of bands between available ranks */
     splindex_block<> splb(ctx_.num_bands(), n_blocks(ctx_.comm_band().size()), block_id(ctx_.comm_band().rank()));
     double const ne_target = ctx_.unit_cell().num_valence_electrons() - ctx_.cfg().parameters().extra_charge();
+    /* look-ups in the input are too slow for the loop over bands */
+    int const num_spinors      = ctx_.num_spinors();
+    double const max_occupancy = ctx_.max_occupancy();
     /* computes N(ef; f) = \sum_{i,k} f(ef - e_{k,i}) */
     auto compute_ne = [&](double ef, auto&& f) {
         double ne{0};
         for (auto it : spl_num_kpoints_) {
             double tmp{0};
             #pragma omp parallel reduction(+ : tmp)
-            for (int ispn = 0; ispn < ctx_.num_spinors(); ispn++) {
+            for (int ispn = 0; ispn < num_spinors; ispn++) {
                 #pragma omp for
                 for (int j = 0; j < splb.local_size(); j++) {
-                    tmp += f(ef - this->get<T>(it.i)->band_energy(splb.global_index(j), ispn)) * ctx_.max_occupancy();
+                    tmp += f(ef - this->get<T>(it.i)->band_energy(splb.global_index(j), ispn)) * max_occupancy;
                 }
             }
             ne += tmp * kpoints_[it.i]->weight();
@@ -485,12 +488,13 @@ K_point_set::find_band_occupancies()
         ne_diff          = res_efermi.ne_diff;
     }
     /* set band occupancies */
-    auto f = smearing::occupancy(ctx_.smearing(), ctx_.smearing_width());
+    auto f                     = smearing::occupancy(ctx_.smearing(), ctx_.smearing_width());
+    double const max_occupancy = ctx_.max_occupancy();
     for (auto it : spl_num_kpoints_) {
         for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
             #pragma omp parallel for
             for (int j = 0; j < ctx_.num_bands(); j++) {
-                auto o = f(this->energy_fermi_[ispn] - this->get<T>(it.i)->band_energy(j, ispn)) * ctx_.max_occupancy();
+                auto o = f(this->energy_fermi_[ispn] - this->get<T>(it.i)->band_energy(j, ispn)) * max_occupancy;
                 this->get<T>(it.i)->band_occupancy(j, ispn, o);
             }
         }

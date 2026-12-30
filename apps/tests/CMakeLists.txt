@@ -5,7 +5,7 @@ test_mem_pool;test_mem_alloc;test_examples;test_mpi_p2p_cyclic;test_pw_sph_exp;t
 test_wf_ortho;test_mixer;test_davidson;test_lapw_xc;test_phase;test_fp;test_pppw_xc;\
 test_atomic_orbital_index;test_sym;test_blacs;test_reduce;test_mpi_comm_split;test_wf_trans;\
 test_wf_fft;test_potrf;test_lr_solver;test_radial_solver;test_radial_dirac;test_radial_schroed;test_iter_gvec;\
-test_max_mem;test_alm_copy;test_radial_solver_v2;test_bspline")
+test_max_mem;test_alm_copy;test_radial_solver_v2;test_bspline;test_stacked_backend;test_stacked_bands;test_xc_pbe")
 
 foreach(_test ${_tests})
   add_executable(${_test} ${_test}.cpp)
@@ -14,6 +14,27 @@ foreach(_test ${_tests})
 endforeach()
 
 add_test(NAME "test_eigen" COMMAND "test_eigen")
+add_test(NAME "test_xc_pbe" COMMAND "test_xc_pbe")
+add_test(NAME "test_stacked_backend_cpu" COMMAND "test_stacked_backend" "--backend=cpu")
+if(SIRIUS_USE_CUDA)
+  add_test(NAME "test_stacked_backend_cuda" COMMAND "test_stacked_backend" "--backend=cuda")
+endif()
+if(SIRIUS_STACKED_CUDA_STANDIN)
+  # the same program on the CPU stand-in for CUDA: orders of threads, library paths, failures, little memory
+  set(_check "SIRIUS_STACKED_CHECK=1;CUDA_STANDIN_CHECK=1;CUDA_STANDIN_MEMORY=1024;OMP_NUM_THREADS=1")
+  set(_variant_default "")
+  set(_variant_reverse "CUDA_STANDIN_ORDER=reverse")
+  set(_variant_shuffle "CUDA_STANDIN_ORDER=shuffle")
+  set(_variant_libraries "SIRIUS_STACKED_FFT=cufft;SIRIUS_STACKED_GEMM=cublas;SIRIUS_STACKED_EIG=single")
+  set(_variant_eig_fails "CUDA_STANDIN_SYEV_FAIL=2")
+  set(_variant_eig_refuses "CUDA_STANDIN_SYEV_REFUSE=1")
+  set(_variant_little_memory
+      "SIRIUS_STACKED_FFT_CHUNK=1;SIRIUS_STACKED_GPU_MEMORY=160;SIRIUS_STACKED_GPU_WORK=30")
+  foreach(_v default reverse shuffle libraries eig_fails eig_refuses little_memory)
+    add_test(NAME "test_stacked_backend_standin_${_v}" COMMAND "test_stacked_backend" "--backend=cuda")
+    set_tests_properties("test_stacked_backend_standin_${_v}" PROPERTIES ENVIRONMENT "${_check};${_variant_${_v}}")
+  endforeach()
+endif()
 
 if(SIRIUS_CREATE_FORTRAN_BINDINGS)
   add_executable(test_fortran_api test_fortran_api.f90)
