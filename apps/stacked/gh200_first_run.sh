@@ -23,7 +23,7 @@ Environment variables:
                   start alone
   GH200_ARCH            architecture for nvcc (default: sm_90)
   GH200_CXX             host compiler for nvcc (default: what nvcc takes)
-  GH200_RUN_SECONDS     time of each run of the stream (default: 120, half of it with one host thread)
+  GH200_RUN_SECONDS     time of each run of the stream (default: 120)
   SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
   GH200_WORK            folder for temporary files (default: gh200_first_run.work next to the log)
 "
