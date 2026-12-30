@@ -38,7 +38,7 @@
             [-3.85500000000000000000, 3.85500000000000000000, 0.0]],
             "atom_types" : [ "Au" ],
             "atom_files" : {
-                "Au" : "Au.rel-pbe-dn-rrkjus_psl.0.1.UPF.json"
+                "Au" : "../pseudos/Au.rel-pbe-dn-rrkjus_psl.0.1.UPF.json"
             },
             "atoms" : {
                 "Au" : [

@@ -57,7 +57,7 @@
 
         "atom_types" : ["H"],
 
-        "atom_files" : {"H" : "H.json"},
+        "atom_files" : {"H" : "../pseudos/H.pz-n-nc.UPF.json"},
 
         "atoms" : {
             "H" : [ [0,    0,    0] ]

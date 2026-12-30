@@ -60,10 +60,10 @@
             "Ga"
         ], 
         "atom_files": {
-          "C" : "C_pbe_v1.2.uspp.F.UPF.json",
-          "Ga" :"Ga.pbe-dn-kjpaw_psl.1.0.0.UPF.json",
-          "H" : "H.pbe-rrkjus_psl.0.1.UPF.json",
-          "O" : "O.pbe-n-kjpaw_psl.0.1.UPF.json"
+          "C" : "../pseudos/C_pbe_v1.2.uspp.F.UPF.json",
+          "Ga" :"../pseudos/Ga.pbe-dn-kjpaw_psl.1.0.0.UPF.json",
+          "H" : "../pseudos/H.pbe-rrkjus_psl.0.1.UPF.json",
+          "O" : "../pseudos/O.pbe-n-kjpaw_psl.0.1.UPF.json"
         }, 
         "atoms": {
             "H": [
