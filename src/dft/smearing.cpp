@@ -148,7 +148,8 @@ methfessel_paxton::occupancy(double x__, double width__, int n__)
         double A = mp_coefficients(i);
         result += A * sf::hermiteh(2 * i - 1, z) * std::exp(-z * z);
     }
-    if (result < 1e-30) {
+    /* occupancies can be negative, truncate only the tiny ones */
+    if (std::abs(result) < 1e-30) {
         return 0;
     }
     return result;
@@ -161,7 +162,7 @@ methfessel_paxton::delta(double x__, double width__, int n__)
     double result = -std::exp(-z * z) / std::sqrt(pi) / width__ * (-1);
     for (int i = 1; i <= n__; ++i) {
         double A = mp_coefficients(i);
-        result += A * sf::hermiteh(2 * i, z) * std::exp(-z * z);
+        result += A * sf::hermiteh(2 * i, z) * std::exp(-z * z) / width__;
     }
     return result;
 }
@@ -173,7 +174,7 @@ methfessel_paxton::dxdelta(double x__, double width__, int n__)
     double result = 2 * std::exp(-z * z) * z / std::sqrt(pi) / (width__ * width__);
     for (int i = 1; i <= n__; ++i) {
         double A = mp_coefficients(i);
-        result += A * sf::hermiteh(2 * i + 1, z) * std::exp(-z * z);
+        result += A * sf::hermiteh(2 * i + 1, z) * std::exp(-z * z) / (width__ * width__);
     }
     return result;
 }
@@ -181,12 +182,12 @@ methfessel_paxton::dxdelta(double x__, double width__, int n__)
 double
 methfessel_paxton::entropy(double x__, double width__, int n__)
 {
-    // see Moodules/w1gauss.f90:74 in function w1gauss (QE code)
+    // see Modules/w1gauss.f90 in QE; w1gauss is dimensionless, QE multiplies it by degauss in the calling code
     double x   = x__ / width__;
     double arg = std::min(200.0, x * x);
     double S   = -0.5 * std::exp(-arg) / std::sqrt(pi);
     if (n__ == 0)
-        return S;
+        return width__ * S;
     double hd{0};
     double hp = std::exp(-arg);
     int ni    = 0;
@@ -197,10 +198,10 @@ methfessel_paxton::entropy(double x__, double width__, int n__)
         double hpm1 = hp;
         hp          = 2 * x * hd - 2 * ni * hp;
         ni += 1;
-        a = -a / (i + 4.0);
+        a = -a / (i * 4.0);
         S = S - a * (0.5 * hp + ni * hpm1);
     }
-    return S;
+    return width__ * S;
 }
 
 } // namespace smearing

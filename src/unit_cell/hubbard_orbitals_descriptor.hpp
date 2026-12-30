@@ -15,6 +15,7 @@
 #define __HUBBARD_ORBITALS_DESCRIPTOR_HPP__
 
 #include "core/sht/sht.hpp"
+#include "radial/spline.hpp"
 #include <vector>
 namespace sirius {
 
@@ -120,14 +121,14 @@ class hubbard_orbital_descriptor
             for (int m2 = -l; m2 <= l; m2++) {
                 for (int m3 = -l; m3 <= l; m3++) {
                     for (int m4 = -l; m4 <= l; m4++) {
-                        for (int k = 0; k < 2 * l; k += 2) {
+                        for (int k = 0; k <= 2 * l; k += 2) {
                             double sum = 0.0;
                             for (int q = -k; q <= k; q++) {
                                 sum += std::real(SHT::gaunt_ryr(l, k, l, m1, q, m2) *
-                                                 SHT::gaunt_ryr(l, k, l, m3, q, m4));
+                                                 std::conj(SHT::gaunt_ryr(l, k, l, m3, q, m4)));
                             }
-                            /* according to PRB 52, R5467 it is 4 \pi/(2 k + 1) -> 4 \pi / (4 * k + 1) because
-                               only a_{k=0} a_{k=2}, a_{k=4} are considered */
+                            /* PRB 52, R5467: a_k = 4 \pi / (2 k + 1) \sum_q <m1|Y_kq|m2> <m3|Y_kq^*|m4>;
+                               only even k = 0, 2, ..., 2l contribute and they are stored at index k / 2 */
                             ak(k / 2, m1 + l, m2 + l, m3 + l, m4 + l) = 4.0 * sum * pi / static_cast<double>(2 * k + 1);
                         }
                     }
@@ -138,42 +139,15 @@ class hubbard_orbital_descriptor
 
     /// this function computes the matrix elements of the orbital part of
     /// the electron-electron interactions. we effectively compute
-
-    /// \f[ u(m,m'',m',m''') = \left<m,m''|V_{e-e}|m',m'''\right> \sum_k
+    ///
+    /// \f[ u(m,m'',m',m''') = \left<m,m''|V_{e-e}|m',m'''\right> = \sum_k
     /// a_k(m,m',m'',m''') F_k \f] where the F_k are calculated for real
     /// spherical harmonics
-
-    inline void
-    compute_hubbard_matrix()
-    {
-        int l                 = this->l();
-        this->hubbard_matrix_ = mdarray<double, 4>({2 * l + 1, 2 * l + 1, 2 * l + 1, 2 * l + 1});
-        mdarray<double, 5> ak({l, 2 * l + 1, 2 * l + 1, 2 * l + 1, 2 * l + 1});
-        auto F = hubbard_F_coefficients();
-        calculate_ak_coefficients(ak);
-
-        // the indices are rotated around
-
-        // <m, m |vee| m'', m'''> = hubbard_matrix(m, m'', m', m''')
-        this->hubbard_matrix_.zero();
-        for (int m1 = 0; m1 < 2 * l + 1; m1++) {
-            for (int m2 = 0; m2 < 2 * l + 1; m2++) {
-                for (int m3 = 0; m3 < 2 * l + 1; m3++) {
-                    for (int m4 = 0; m4 < 2 * l + 1; m4++) {
-                        for (int k = 0; k < l; k++) {
-                            this->hubbard_matrix(m1, m2, m3, m4) += ak(k, m1, m3, m2, m4) * F[k];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     void
     initialize_hubbard_matrix()
     {
         int l = this->l();
-        mdarray<double, 5> ak({l, 2 * l + 1, 2 * l + 1, 2 * l + 1, 2 * l + 1});
+        mdarray<double, 5> ak({l + 1, 2 * l + 1, 2 * l + 1, 2 * l + 1, 2 * l + 1});
         auto F = hubbard_F_coefficients();
         calculate_ak_coefficients(ak);
 
@@ -186,7 +160,7 @@ class hubbard_orbital_descriptor
             for (int m2 = 0; m2 < 2 * l + 1; m2++) {
                 for (int m3 = 0; m3 < 2 * l + 1; m3++) {
                     for (int m4 = 0; m4 < 2 * l + 1; m4++) {
-                        for (int k = 0; k < l; k++) {
+                        for (int k = 0; k <= l; k++) {
                             this->hubbard_matrix(m1, m2, m3, m4) += ak(k, m1, m3, m2, m4) * F[k];
                         }
                     }

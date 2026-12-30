@@ -43,10 +43,38 @@ metric_tensor_error(r3::matrix<double> const& lat_vec__, r3::matrix<int> const& 
     return diff;
 }
 
+/// Check if a set of rotation matrices is closed under multiplication.
+/** A finite closed set of matrices with a determinant of +/-1 is a group. */
+inline bool
+is_group(std::vector<r3::matrix<int>> const& ops__)
+{
+    for (auto& R1 : ops__) {
+        for (auto& R2 : ops__) {
+            if (std::find(ops__.begin(), ops__.end(), r3::dot(R1, R2)) == ops__.end()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Find symmetry operations of the lattice.
+/** Operations are selected by comparing the error of the transformed metric tensor with a tolerance. In a slightly
+ *  distorted lattice (for example, during the variable-cell relaxation) the errors of the operations are different and
+ *  the tolerance can fall in between them. The selected operations then don't form a group. In this case the
+ *  operations with the largest error are removed until the rest is a group, which is the same as finding the largest
+ *  tolerance below the requested one that gives a group. Identity and inversion have zero error and always remain.
+ *
+ *  \param [in]  lat_vec   Lattice vectors in column order.
+ *  \param [in]  tol       Tolerance for the metric tensor error.
+ *  \param [out] mt_error  Maximum metric tensor error of all trial operations.
+ */
 inline auto
 find_lat_sym(r3::matrix<double> const& lat_vec__, double tol__, double* mt_error__ = nullptr)
 {
     std::vector<r3::matrix<int>> lat_sym;
+    /* metric tensor errors of the selected operations */
+    std::vector<double> errors;
 
     auto r = {-1, 0, 1};
 
@@ -70,6 +98,7 @@ find_lat_sym(r3::matrix<double> const& lat_vec__, double tol__, double* mt_error
                                             /* metric tensor should be invariant under symmetry operation */
                                             if (mt_error < tol__) {
                                                 lat_sym.push_back(R);
+                                                errors.push_back(mt_error);
                                             }
                                         }
                                     }
@@ -95,22 +124,13 @@ find_lat_sym(r3::matrix<double> const& lat_vec__, double tol__, double* mt_error
         RTE_THROW(s);
     }
 
-    /* check if the set of symmetry operations is a group */
-    for (auto& R1 : lat_sym) {
-        for (auto& R2 : lat_sym) {
-            auto R3 = r3::dot(R1, R2);
-            if (std::find(lat_sym.begin(), lat_sym.end(), R3) == lat_sym.end()) {
-                std::stringstream s;
-                s << "lattice symmetries do not form a group" << std::endl;
-                for (auto& R : lat_sym) {
-                    s << " sym.op : " << R << ", metric tensor error : " << metric_tensor_error(lat_vec__, R)
-                      << std::endl;
-                }
-                s << "R1 : " << R1 << std::endl;
-                s << "R2 : " << R2 << std::endl;
-                s << "R1 * R2 : " << R3 << " is not in group" << std::endl;
-                s << "metric tensor tolerance : " << tol__;
-                RTE_THROW(s);
+    /* keep only the operations that form a group */
+    while (!is_group(lat_sym)) {
+        auto const max_error = *std::max_element(errors.begin(), errors.end());
+        for (size_t i = lat_sym.size(); i-- > 0;) {
+            if (errors[i] == max_error) {
+                lat_sym.erase(lat_sym.begin() + i);
+                errors.erase(errors.begin() + i);
             }
         }
     }
