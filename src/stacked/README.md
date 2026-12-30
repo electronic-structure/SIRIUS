@@ -99,10 +99,15 @@ At the end `sirius.stream` prints a table for start, steady state and end of the
 as many crystals are finished as were in work at once, the end begins when there is nothing left to replace finished crystals.
 Only the steady state tells the speed for a long list. The table also says why the device had no work.
 
+cuSOLVER does not converge for some matrices of crystals with high symmetry. Such a matrix is solved again alone with
+`Xsyevd` and, if this fails too, with LAPACK on the host (`heevd_host`; the test without SIRIUS has its own solver for this).
+Nothing is wrong with the result then; the line `EIGEN-SOLVER` of `sirius.stream` has the numbers. With
+`SIRIUS_STACKED_DUMP=folder` up to 10 of these matrices are saved.
+
 `apps/stacked/gh200_stress.sh` looks for rare failures: large stacks again and again for 3 minutes, all results are compared.
-If an eigen-value problem of the subspace can not be solved, the message of the crystal tells the method, the size, the
+If the host can not solve an eigen-value problem of the subspace either, the message of the crystal tells the method, the size, the
 batch, what is not finite, and what happens if the matrix is solved again alone, in the same stack and on the host. With
-`SIRIUS_STACKED_DUMP=folder` the matrix is saved; `test_stacked_backend --no_tests --matrix=FILE` repeats it. The bands of
+`SIRIUS_STACKED_DUMP=folder` this matrix is saved, too; `test_stacked_backend --no_tests --matrix=FILE` repeats it. The bands of
 such a crystal are computed once more alone; this is counted, printed and written into its result (`repeated`).
 
 `apps/stacked/gh200_compare.sh` compares the speed with `sirius.scf` on the same GPU, host cores and list of crystals: 1

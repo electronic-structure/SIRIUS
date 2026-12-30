@@ -38,6 +38,7 @@
 #include <cusolverDn.h>
 
 #include "stacked/backend_cuda.hpp"
+#include "stacked/failed_matrix.hpp"
 #include "stacked/gpu/dense.hpp"
 #include "stacked/gpu/fft.hpp"
 #include "stacked/gpu/memory.hpp"
@@ -1548,6 +1549,49 @@ class Backend_cuda : public Backend
         }
     }
 
+    /// Solve a matrix on the host which both solvers of cuSOLVER have refused. Returns false if this fails, too.
+    /** cuSOLVER sometimes does not converge for finite Hermitian matrices of crystals with high symmetry (info > 0), for
+     *  which LAPACK has no difficulty. The matrix of a failed job was not touched, so it is still the original one. */
+    bool
+    solve_on_host(Heevd_job& job__)
+    {
+        size_t const n   = job__.n;
+        size_t const lda = job__.lda;
+        /* rows behind n belong to somebody else, they go back as they came */
+        std::vector<complex_t> a(lda * (n - 1) + n);
+        copy_and_wait(a.data(), job__.a, a.size() * sizeof(complex_t), cudaMemcpyDeviceToHost);
+        std::vector<complex_t> matrix(n * n);
+        double norm[2] = {0, 0};
+        for (size_t j = 0; j < n; j++) {
+            std::copy_n(&a[lda * j], n, &matrix[n * j]);
+            for (size_t i = 0; i < j; i++) {
+                norm[0] += 2 * std::norm(a[i + lda * j]);
+            }
+            double const d = a[j + lda * j].real();
+            norm[0] += d * d;
+            norm[1] += d;
+        }
+        norm[0] = std::sqrt(norm[0]);
+
+        Heevd_job h;
+        h.n   = job__.n;
+        h.lda = job__.lda;
+        h.a   = a.data();
+        heevd_host(h);
+        bool const ok = h.info == 0 && good_eigen_values(h.eval.data(), h.n, norm[0], norm[1]);
+        if (!ok) {
+            describe_failure(job__, "LAPACK on the host", h.n, 1, 1, eig_failed, 0, h.info, h.eval.data(), norm);
+            return false;
+        }
+        /* for a report to the authors of the library; half of the files are left for matrices which nobody can solve */
+        save_failed_matrix(matrix, h.n, "upper triangle is used; solved by LAPACK on the host after: " + job__.message,
+                           10);
+        std::sort(h.eval.begin(), h.eval.end());
+        job__.eval = std::move(h.eval);
+        copy_and_wait(job__.a, a.data(), a.size() * sizeof(complex_t), cudaMemcpyHostToDevice);
+        return true;
+    }
+
     /* ------------------------------------------------------------------------------------------------------------ */
     /* setup */
 
@@ -2193,6 +2237,15 @@ class Backend_cuda : public Backend
             stats_.first_eig_repeated = jobs__[again[0]].message;
         }
         run_eig(jobs__, again, true, status, info);
+        for (int i : again) {
+            if (status[i] == eig_failed) {
+                stats_.num_eig_failed++;
+                if (solve_on_host(jobs__[i])) {
+                    status[i] = eig_ok;
+                    stats_.num_eig_host++;
+                }
+            }
+        }
         for (int i : list) {
             if (status[i] == eig_ok) {
                 jobs__[i].message.clear();
@@ -2201,7 +2254,6 @@ class Backend_cuda : public Backend
                 stats_.num_eig_bad_input++;
             } else {
                 jobs__[i].info = info[i] != 0 ? info[i] : jobs__[i].n + 1;
-                stats_.num_eig_failed++;
             }
         }
     }

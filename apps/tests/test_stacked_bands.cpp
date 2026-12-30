@@ -1105,9 +1105,10 @@ test_stress(std::vector<std::string> const& fname__, json const& change__, Backe
     report("number of errors", num_bad, 0);
     report("number of different answers", num_different, 0);
     auto st = backend__.stats();
-    std::printf("  eigen-solver: %li bad matrices, %li repeated, %li failed %s\n",
+    std::printf("  eigen-solver: %li bad matrices, %li repeated, %li failed again, %li solved on the host %s\n",
                 static_cast<long>(st.num_eig_bad_input), static_cast<long>(st.num_eig_repeated),
-                static_cast<long>(st.num_eig_failed), st.first_eig_repeated.c_str());
+                static_cast<long>(st.num_eig_failed), static_cast<long>(st.num_eig_host),
+                st.first_eig_repeated.c_str());
 }
 
 /// Print what a crystal stores on the device, check it against real allocations and tell how many crystals fit.

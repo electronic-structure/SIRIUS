@@ -128,6 +128,10 @@ struct Heevd_job
     std::string message;
 };
 
+/// Solve one problem with LAPACK; the matrix is in the memory of the host.
+void
+heevd_host(Heevd_job& job__);
+
 /// Preconditioned, normalized residuals.
 /** r_j = hpsi_j - e_j * spsi_j; norm_j = |r_j|; r_j(i) /= p with x = h_diag(i) - o_diag(i) * e_j and
  *  p = 0.5 * (1 + x + sqrt(1 + (x - 1)^2)); r_j /= |r_j| (left as zero if the norm is zero). */
@@ -190,10 +194,11 @@ struct Backend_stats
     size_t bytes_to_device{0};
     size_t bytes_to_host{0};
     /* eigen-value problems: matrices with NaN; solutions of the batched solver which were rejected and computed again
-     * one by one; those which failed again */
+     * one by one; those which failed again; those of them which LAPACK has solved on the host after that */
     int64_t num_eig_bad_input{0};
     int64_t num_eig_repeated{0};
     int64_t num_eig_failed{0};
+    int64_t num_eig_host{0};
     /* why the first solution was rejected */
     std::string first_eig_repeated;
     /* seconds which the host has spent in all calls of the backend and the part of it in which it only waited for the
