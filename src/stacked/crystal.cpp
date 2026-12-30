@@ -755,7 +755,8 @@ Crystal::end_of_scf()
         throw std::runtime_error("forces or stress are not finite numbers");
     }
 
-    double etot = dft_->total_energy();
+    double etot  = dft_->total_energy();
+    double efree = etot + kset_->entropy_sum();
 
     auto done = [&]() {
         if (with_stress && job_.task == job_task_t::relax_atoms) {
@@ -814,6 +815,7 @@ Crystal::end_of_scf()
 
     nlohmann::json h;
     h["energy"]           = etot;
+    h["free_energy"]      = efree;
     h["forces"]           = fsum;
     h["scf_steps"]        = iter_;
     h["density_residual"] = rms_;
@@ -893,7 +895,8 @@ Crystal::end_of_scf()
             }
             optimizer_->set_symmetry(std::move(ops));
         }
-        g = optimizer_->step(etot, forces, stress);
+        /* forces and stress are derivatives of the free energy */
+        g = optimizer_->step(efree, forces, stress);
         int ia{0}, ja{0};
         double d = shortest_distance(g, ia, ja);
         if (d < 0.7) {
