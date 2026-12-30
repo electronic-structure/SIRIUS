@@ -558,8 +558,8 @@ print_phases(Stream_stats const& s__, Stream_options const& options__)
                 "would help\n");
     auto const& p = s__.phase[Stream_stats::steady];
     if (p.num_done < s__.max_active || p.seconds < 5) {
-        std::printf("NO STEADY STATE: the list is too short, it should have at least %i crystals\n",
-                    6 * std::max(1, s__.max_active));
+        std::printf("NO STEADY STATE: the list or the time was too short, at least %i crystals must be finished\n",
+                    3 * std::max(1, s__.max_active));
     } else {
         std::printf("steady state: %.0f crystals per hour\n", p.num_done * 3600 / p.seconds);
     }
