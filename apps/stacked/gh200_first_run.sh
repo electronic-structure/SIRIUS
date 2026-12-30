@@ -210,7 +210,7 @@ if [ $run_stream = 1 ] && [ $kernels_ok != 0 ]; then
     say "The stream is not started because the test of the kernels has failed."
     failures="$failures"$'\n'"  - stream was not started"
 elif [ $run_stream = 1 ]; then
-    # inputs: small.jsonl for the comparison with the CPU, copies_64.jsonl and copies_4096.jsonl for the speed
+    # inputs: small.jsonl for the comparison with the CPU, copies_64.jsonl and copies_8192.jsonl for the speed
     python3 - "$root" "$work" << 'PY' || { say "STOP: can't write the lists of crystals"; exit 1; }
 import json, os, sys
 
@@ -242,7 +242,7 @@ small.append(dict(crystal("test04", "relax_test04", 1.02), task="relax_cell"))
 write("small.jsonl", small)
 # SrVO3, LiF, NiO (magnetic) and LiCoO2 (Hubbard correction), pseudopotentials without UPF files
 kinds = ("test01", "test04", "test05", "test27")
-for n in (64, 4096):
+for n in (64, 8192):
     write("copies_%i.jsonl" % n,
           [crystal(kinds[i % 4], "%s-%i" % (kinds[i % 4], i), 0.995 + 0.01 * i / n) for i in range(n)])
 PY
@@ -289,26 +289,38 @@ sys.exit(bad > 0)
 PY
     if [ "${PIPESTATUS[0]}" != 0 ]; then failures="$failures"$'\n'"  - results of the GPU and the CPU are different"; fi
 
-    # a stopped run prints its summary too, the rates in it are what counts. The long list is never finished: up to 256
+    # a stopped run prints its summary too, the rates in it are what counts. The long list is never finished: up to 1024
     # crystals are in work at once and the speed is only known after they have been replaced by new ones.
     stop_is_good=1
-    for way in 72,0.5,keep 72,0.5,default 72,0.25,keep 36,0.5,keep 18,0.5,keep; do
-        # host threads, --min_stack, SIRIUS_STACKED_MALLOC: default - freed memory goes back to the operating system
-        IFS=, read -r threads min_stack memory <<< "$way"
-        export SIRIUS_STACKED_MALLOC=$memory
+    # host threads, --max_active, --min_stack, --stacks. The first one is the same as in the runs before the free memory was
+    # kept: host seconds per crystal and page faults tell what this has changed. The others look for the best setting.
+    first_way=72,256,0.5,1
+    for way in $first_way 72,512,0.25,1 72,512,0.25,2 72,512,0.125,2 72,1024,0.25,2; do
+        IFS=, read -r threads active min_stack stacks <<< "$way"
         if [ $threads -gt "$cores" ]; then
             say "runs with $threads host threads are skipped: only $cores cores"
             continue
         fi
-        for n in 64 4096; do
-            [ $n = 64 ] && [ "$way" != "72,0.5,keep" ] && continue
-            seconds=$run_seconds
+        more=()
+        if [ $active = 1024 ]; then
+            # they need more memory of the host than one module has, about 0.13 GB each. A quarter of what is free is enough;
+            # the total of a GH200 contains the memory of the GPUs.
+            free=$(awk '/^MemAvailable/ {print int($2 / 4194304)}' /proc/meminfo)
+            more=(--host_memory="${free:-90}")
+        fi
+        for n in 64 8192; do
+            [ $n = 64 ] && [ "$way" != "$first_way" ] && continue
+            # two times as many crystals as are in work at once must be finished before the steady state
+            seconds=$((active > 512 ? run_seconds * 3 / 2 : run_seconds))
             rm -f "$work/copies_$n.out.jsonl"
             nvidia-smi -i "${gpu:-0}" --query-gpu=utilization.gpu,memory.used,power.draw,clocks.sm --format=csv,noheader,nounits -l 2 \
                 > "$work/smi" 2> /dev/null &
             smi=$!
-            run "stream, $n crystals, $threads host threads, min_stack $min_stack, memory: $memory" "$seconds" "$stream" --input="$work/copies_$n.jsonl" \
-                --output="$work/copies_$n.out.jsonl" --backend=cuda --threads=$threads --min_stack=$min_stack --quiet "${options[@]}"
+            name="stream $n, active $active, min_stack $min_stack, stacks $stacks"
+            say "$threads host threads"
+            run "$name" "$seconds" "$stream" --input="$work/copies_$n.jsonl" --output="$work/copies_$n.out.jsonl" \
+                --backend=cuda --threads=$threads --max_active=$active --min_stack=$min_stack --stacks=$stacks --quiet \
+                "${more[@]}" "${options[@]}"
             kill $smi 2> /dev/null
             wait $smi 2> /dev/null
             smi=""
@@ -348,7 +360,7 @@ for i, e in enumerate(sorted(bad, key=lambda e: ": failed" not in e)):
 sys.exit(any(": failed" in e for e in bad) or repeated)
 PY
             if [ "${PIPESTATUS[0]}" != 0 ]; then
-                failures="$failures"$'\n'"  - stream, $n crystals, $threads host threads: some crystals have failed or were repeated"
+                failures="$failures"$'\n'"  - $name: some crystals have failed or were repeated"
             fi
         done
     done

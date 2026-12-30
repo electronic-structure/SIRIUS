@@ -25,6 +25,8 @@ Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs vis
 Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the two scripts, and
   GH200_FIRST_RUN       0: without the two scripts, module 0 is not used in the first part (default: 1)
   SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
+  GH200_STREAM_OPTIONS  more options for sirius.stream in the long runs and in the comparison, for example
+                        \"--stacks=2 --max_active=512\" (default: none)
   GH200_PART_MINUTES    time for the first part (default: 30)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
@@ -337,6 +339,7 @@ start_stream() {
             $LAUNCH timeout --foreground -s TERM -k 60 "$seconds" taskset -c "${cores[m]}" "$stream" \
             --input="$work/long.jsonl.$m" --output="$d/out.jsonl" --table_dir="$d/tables" --backend=cuda \
             --threads="$(echo "${cores[m]}" | tr ',' '\n' | wc -l)" --host_memory="$host_memory" --quiet --overwrite \
+            $GH200_STREAM_OPTIONS \
             > "$d/log" 2>&1 &
         pid=$!
         trap 'kill $pid $smi 2> /dev/null; wait $pid; exit 130' TERM INT

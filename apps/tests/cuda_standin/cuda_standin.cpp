@@ -571,6 +571,24 @@ c(cuDoubleComplex const* p)
     return reinterpret_cast<complex_t const*>(p);
 }
 
+/// True if two matrices have a common element. Blocks of the same array can have different rows of the same columns.
+bool
+common_element(cuDoubleComplex const* a__, int m__, int n__, int lda__, cuDoubleComplex const* b__, int k__, int l__,
+               int ldb__)
+{
+    if (!overlap(a__, matrix_bytes(m__, n__, lda__), b__, matrix_bytes(k__, l__, ldb__))) {
+        return false;
+    }
+    auto const d       = static_cast<int64_t>(reinterpret_cast<intptr_t>(a__) - reinterpret_cast<intptr_t>(b__));
+    int64_t const size = sizeof(cuDoubleComplex);
+    if (lda__ != ldb__ || d % size) {
+        return true;
+    }
+    /* first row of a, counted from the first row of b */
+    int64_t const row = ((d / size) % lda__ + lda__) % lda__;
+    return row < k__ || row + m__ > lda__;
+}
+
 bool
 check_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, int lda, int ldb, int ldc)
 {
@@ -590,9 +608,10 @@ do_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, complex
         fail(cudaErrorInvalidValue, "gemm: pointer is not on the device");
         return;
     }
-    size_t const size = matrix_bytes(m, n, ldc);
-    if (overlap(c__, size, a__, matrix_bytes(oa == CUBLAS_OP_N ? m : k, oa == CUBLAS_OP_N ? k : m, lda)) ||
-        overlap(c__, size, b__, matrix_bytes(ob == CUBLAS_OP_N ? k : n, ob == CUBLAS_OP_N ? n : k, ldb))) {
+    bool const na = oa == CUBLAS_OP_N;
+    bool const nb = ob == CUBLAS_OP_N;
+    if (common_element(c__, m, n, ldc, a__, na ? m : k, na ? k : m, lda) ||
+        common_element(c__, m, n, ldc, b__, nb ? k : n, nb ? n : k, ldb)) {
         fail(cudaErrorInvalidValue, "gemm: the result overlaps with a factor");
         return;
     }

@@ -859,7 +859,8 @@ watch(Options const& o__)
 
 /// Keep freed memory in the program.
 /** By default glibc returns large arrays to the operating system and gets them back again and again. All threads of the
- *  program share one lock for that. SIRIUS_STACKED_MALLOC=default switches this off to measure the difference. */
+ *  program share one lock for that. SIRIUS_STACKED_MALLOC=default switches this off to measure the difference: then free memory is
+ *  also given back after each crystal and not only when the memory of the host gets short. */
 static bool
 keep_memory()
 {

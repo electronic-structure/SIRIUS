@@ -49,14 +49,15 @@ struct Stream_options
     int max_active{256};
     /// Limit of the device memory in bytes, 0: what the backend reports as available.
     size_t device_memory{0};
-    /// Limit of the (estimated) host memory, 0: 80% of the memory of the machine.
+    /// Limit of the (estimated) host memory, 0: 80% of the memory of the NUMA nodes of this process.
     size_t host_memory{0};
     /// Give free memory back to the operating system after each crystal and not only when it becomes short.
     /** This was the rule before. It empties the free memory of all threads, which then have to get it again page by page:
      *  most of the page faults of a long run came from here. */
     bool trim_memory{false};
-    /// Policy of the stacks: bands are computed when this part of the active crystals is ready. With one half the host
-    /// works on one half of the crystals while the device works on the other one.
+    /// Policy of the stacks: bands are computed when this part of the active crystals is ready. A small number
+    /// gives smaller stacks, a large one lets the device wait for the host. One quarter was 8% faster than one half in a
+    /// single comparison on a GH200 (256 crystals, 72 host threads).
     double min_stack{0.25};
     /// The device does not wait longer than this (seconds) if there are idle host threads. If all host threads are busy
     /// a wait costs nothing, then it can be 10 times longer.
