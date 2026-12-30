@@ -25,13 +25,14 @@ namespace sirius::stacked {
 
 /// Write a matrix into the folder SIRIUS_STACKED_DUMP; returns the name of the file or an empty string.
 /** The first line is a comment, the second one the size. Then come real and imaginary parts by columns, written as
- *  hexadecimal numbers without rounding. Nothing is written if the variable is not set or after 20 files. */
+ *  hexadecimal numbers without rounding. Nothing is written if the variable is not set or if this program has already
+ *  written max_files__ files. */
 inline std::string
-save_failed_matrix(std::vector<std::complex<double>> const& a__, int n__, std::string comment__)
+save_failed_matrix(std::vector<std::complex<double>> const& a__, int n__, std::string comment__, int max_files__ = 20)
 {
     static std::atomic<int> num_files{0};
     char const* folder = std::getenv("SIRIUS_STACKED_DUMP");
-    if (!folder || !*folder || num_files >= 20) {
+    if (!folder || !*folder || num_files >= max_files__) {
         return "";
     }
     std::string name;

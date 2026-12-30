@@ -1688,8 +1688,9 @@ benchmark_stacked(Backend& b__, Bench_options o__)
 /* large stacks again and again */
 
 /// Eigen-values of a Hermitian matrix with the Jacobi method: slow, simple and independent of any library.
+/** The columns of z__ are multiplied by the same rotations: a unit matrix becomes the eigen-vectors. Order: as found. */
 static std::vector<double>
-host_eigen_values(std::vector<complex_t> a__, int n__)
+host_jacobi(std::vector<complex_t> a__, int n__, std::vector<complex_t>* z__ = nullptr)
 {
     auto a = [&](int i, int j) -> complex_t& { return a__[i + static_cast<size_t>(n__) * j]; };
     for (int j = 0; j < n__; j++) {
@@ -1722,6 +1723,15 @@ host_eigen_values(std::vector<complex_t> a__, int n__)
                     a(i, p) = c * x - std::conj(s) * y;
                     a(i, q) = s * x + c * y;
                 }
+                if (z__) {
+                    complex_t* zp = z__->data() + static_cast<size_t>(n__) * p;
+                    complex_t* zq = z__->data() + static_cast<size_t>(n__) * q;
+                    for (int i = 0; i < n__; i++) {
+                        complex_t const x = zp[i], y = zq[i];
+                        zp[i] = c * x - std::conj(s) * y;
+                        zq[i] = s * x + c * y;
+                    }
+                }
                 for (int i = 0; i < n__; i++) {
                     complex_t const x = a(p, i), y = a(q, i);
                     a(p, i) = c * x - s * y;
@@ -1737,9 +1747,42 @@ host_eigen_values(std::vector<complex_t> a__, int n__)
     for (int i = 0; i < n__; i++) {
         e[i] = a(i, i).real();
     }
+    return e;
+}
+
+/// The same, ascending.
+static std::vector<double>
+host_eigen_values(std::vector<complex_t> const& a__, int n__)
+{
+    auto e = host_jacobi(a__, n__);
     std::sort(e.begin(), e.end());
     return e;
 }
+
+#if defined(STACKED_STANDALONE)
+/// There is no LAPACK in this program: the CUDA backend gets this solver for matrices which cuSOLVER can not solve.
+void
+sirius::stacked::heevd_host(Heevd_job& job__)
+{
+    int const n = job__.n;
+    std::vector<complex_t> a(static_cast<size_t>(n) * n), z(a.size());
+    for (int j = 0; j < n; j++) {
+        std::copy_n(job__.a + static_cast<size_t>(job__.lda) * j, n, &a[static_cast<size_t>(n) * j]);
+        z[j + static_cast<size_t>(n) * j] = 1;
+    }
+    auto const e = host_jacobi(a, n, &z);
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int i, int j) { return e[i] < e[j]; });
+    job__.info = 0;
+    job__.message.clear();
+    job__.eval.resize(n);
+    for (int j = 0; j < n; j++) {
+        job__.eval[j] = e[order[j]];
+        std::copy_n(&z[static_cast<size_t>(n) * order[j]], n, job__.a + static_cast<size_t>(job__.lda) * j);
+    }
+}
+#endif
 
 /// Solve a matrix alone or in a stack of copies and compare with the host; returns a short text.
 static std::string
@@ -1768,24 +1811,6 @@ solve_alone(Backend& b__, std::vector<complex_t> const& a__, int n__, int num_co
     std::snprintf(s, sizeof(s), "%i of %i fail, largest difference to the host %.1e, eigen-values from %.6f to %.6f ",
                   num, num_copies__, diff, ref.front(), ref.back());
     return s + message;
-}
-
-/// Repeat a matrix from a file: alone and in a large stack of copies.
-static void
-test_matrix(Backend& b__, std::string const& name__, int stack__)
-{
-    std::vector<complex_t> a;
-    int const n = read_matrix(name__, a);
-    if (!n) {
-        std::printf("can't read %s\n", name__.c_str());
-        num_failed++;
-        return;
-    }
-    std::printf("%s, n = %i\n  alone: %s\n", name__.c_str(), n, solve_alone(b__, a, n).c_str());
-    std::printf("  stack: %s\n", solve_alone(b__, a, n, stack__).c_str());
-    auto s = b__.stats();
-    std::printf("  %lld matrices were repeated one by one, %lld failed again. %s\n", (long long)s.num_eig_repeated,
-                (long long)s.num_eig_failed, s.first_eig_repeated.c_str());
 }
 
 /// Matrix like that of a subspace after a restart at a k-point of high symmetry.
@@ -1819,6 +1844,153 @@ random_subspace(int n__)
         a[j + n__ * j] = rnd(0, 3);
     }
     return a;
+}
+
+/// Set variables of the environment as long as this object lives.
+class Environment
+{
+  private:
+    std::vector<std::pair<std::string, std::string>> old_;
+
+  public:
+    explicit Environment(std::vector<std::pair<std::string, std::string>> const& vars__)
+    {
+        for (auto const& e : vars__) {
+            char const* s = std::getenv(e.first.c_str());
+            old_.push_back({e.first, s ? s : ""});
+            setenv(e.first.c_str(), e.second.c_str(), 1);
+        }
+    }
+    ~Environment()
+    {
+        for (auto const& e : old_) {
+            if (e.second.empty()) {
+                unsetenv(e.first.c_str());
+            } else {
+                setenv(e.first.c_str(), e.second.c_str(), 1);
+            }
+        }
+    }
+};
+
+/// Matrices which the solvers of the device refuse are solved on the host.
+/** The host solver is called directly; after that both solvers of the stand-in for CUDA are forced to fail. The lower
+ *  triangle, which is not referenced, and the rows between n and lda contain other numbers. */
+static void
+test_heevd_host(Backend& b__)
+{
+    std::vector<int> const sizes({54, 5, 98, 1, 68, 80, 33, 32, 80, 54, 130, 17});
+    int const gap{3};
+    std::vector<std::vector<complex_t>> a;
+    for (int n : sizes) {
+        auto h = random_subspace(std::max(n, 4));
+        auto v = random_vector<complex_t>((n + gap) * n);
+        for (int j = 0; j < n; j++) {
+            std::copy_n(&h[std::max(n, 4) * j], j + 1, &v[(n + gap) * j]);
+        }
+        a.push_back(v);
+    }
+    /* the same matrices by an independent method */
+    std::vector<std::vector<double>> ref;
+    for (size_t i = 0; i < sizes.size(); i++) {
+        int const n = sizes[i];
+        std::vector<complex_t> h(n * n);
+        for (int j = 0; j < n; j++) {
+            std::copy_n(&a[i][(n + gap) * j], n, &h[n * j]);
+        }
+        ref.push_back(host_eigen_values(h, n));
+    }
+    auto make_job = [&](size_t i, complex_t* a__) {
+        Heevd_job e;
+        e.n   = sizes[i];
+        e.lda = sizes[i] + gap;
+        e.a   = a__;
+        return e;
+    };
+    auto check = [&](std::string label, std::vector<Heevd_job> const& jobs,
+                     std::vector<std::vector<complex_t>> const& z) {
+        double diff{0};
+        int num_bad{0};
+        for (size_t i = 0; i < sizes.size(); i++) {
+            int const n  = sizes[i];
+            int const ld = n + gap;
+            if (jobs[i].info || !jobs[i].message.empty() || !std::is_sorted(jobs[i].eval.begin(), jobs[i].eval.end())) {
+                num_bad++;
+                continue;
+            }
+            diff = std::max(diff, max_diff(jobs[i].eval, ref[i]));
+            for (int j = 0; j < n; j++) {
+                num_bad += std::memcmp(&z[i][n + ld * j], &a[i][n + ld * j], gap * sizeof(complex_t)) != 0;
+                for (int r = 0; r < n; r++) {
+                    complex_t s = -jobs[i].eval[j] * z[i][r + ld * j];
+                    complex_t o = r == j ? -1.0 : 0.0;
+                    for (int k = 0; k < n; k++) {
+                        complex_t const h = k > r   ? a[i][r + ld * k]
+                                            : k < r ? std::conj(a[i][k + ld * r])
+                                                    : a[i][r + ld * r].real();
+                        s += h * z[i][k + ld * j];
+                        o += std::conj(z[i][k + ld * r]) * z[i][k + ld * j];
+                    }
+                    diff = std::max({diff, std::abs(s), std::abs(o)});
+                }
+            }
+        }
+        report(label, diff, 1e-12);
+        report(label + ", info and other rows", num_bad, 0);
+    };
+
+    auto z = a;
+    std::vector<Heevd_job> jobs;
+    for (size_t i = 0; i < sizes.size(); i++) {
+        jobs.push_back(make_job(i, z[i].data()));
+        heevd_host(jobs.back());
+    }
+    check("heevd_host", jobs, z);
+#if defined(SIRIUS_STACKED_CUDA_STANDIN)
+    if (b__.name() == "cpu") {
+        return;
+    }
+    /* all matrices fail twice, or a half of them in the first attempt */
+    for (std::string every : {"1", "2"}) {
+        Environment env({{"CUDA_STANDIN_SYEV_FAIL", every}, {"CUDA_STANDIN_SYEVD_FAIL", "1"}});
+        std::vector<std::unique_ptr<Pair<complex_t>>> h;
+        jobs.clear();
+        for (size_t i = 0; i < sizes.size(); i++) {
+            h.push_back(std::make_unique<Pair<complex_t>>(b__, a[i]));
+            jobs.push_back(make_job(i, h.back()->d.data()));
+        }
+        auto const s0 = b__.stats();
+        b__.heevd(jobs);
+        auto const s1 = b__.stats();
+        for (size_t i = 0; i < sizes.size(); i++) {
+            z[i] = h[i]->get();
+        }
+        check("heevd, both solvers fail (" + every + ")", jobs, z);
+        int64_t const num_host = s1.num_eig_host - s0.num_eig_host;
+        bool const good        = num_host > 0 && num_host == s1.num_eig_failed - s0.num_eig_failed &&
+                          (every != "1" || num_host == static_cast<int64_t>(sizes.size()));
+        report("heevd, both solvers fail (" + every + "), solved on the host", good ? 0 : 1, 0);
+    }
+#endif
+}
+
+/// Repeat a matrix from a file: alone and in a large stack of copies.
+static void
+test_matrix(Backend& b__, std::string const& name__, int stack__)
+{
+    std::vector<complex_t> a;
+    int const n = read_matrix(name__, a);
+    if (!n) {
+        std::printf("can't read %s\n", name__.c_str());
+        num_failed++;
+        return;
+    }
+    std::printf("%s, n = %i\n  alone: %s\n", name__.c_str(), n, solve_alone(b__, a, n).c_str());
+    std::printf("  stack: %s\n", solve_alone(b__, a, n, stack__).c_str());
+    auto s = b__.stats();
+    std::printf("  %lld matrices were repeated one by one, %lld failed again, %lld solved on the host. %s\n",
+                (long long)s.num_eig_repeated, (long long)s.num_eig_failed, (long long)s.num_eig_host,
+                s.first_eig_repeated.c_str());
 }
 
 /// Repeat large stacks of jobs of random size and order; the answer to a job must always be the same.
@@ -2120,8 +2292,10 @@ stress(Backend& b__, double max_seconds__, int stack__)
     auto s = b__.stats();
     std::printf("%lld stacks with up to %i jobs in %.0f s, %lld eigen-value problems\n", (long long)num_calls, largest,
                 seconds(), (long long)eig.num);
-    std::printf("eigen-solver: %lld matrices were repeated one by one, %lld failed again. %s\n",
-                (long long)s.num_eig_repeated, (long long)s.num_eig_failed, s.first_eig_repeated.c_str());
+    std::printf(
+            "eigen-solver: %lld matrices were repeated one by one, %lld failed again, %lld solved on the host. %s\n",
+            (long long)s.num_eig_repeated, (long long)s.num_eig_failed, (long long)s.num_eig_host,
+            s.first_eig_repeated.c_str());
     std::printf("eigen-solver: this happened in %lld of the stacks\n", (long long)num_bad_stacks);
     std::printf("eigen-solver: %lld answers differ from the first one, at most by %.2e\n", (long long)eig.num_different,
                 eig.diff);
@@ -2132,30 +2306,6 @@ stress(Backend& b__, double max_seconds__, int stack__)
     report("stress, orthogonality after potrf and trsm", worst_hpsi, 1e-6);
     report("stress, arrays which nobody may touch", num_guard, 0);
 }
-
-/// Set variables of the environment as long as this object lives.
-class Environment
-{
-  private:
-    std::vector<std::pair<std::string, std::string>> old_;
-
-  public:
-    explicit Environment(std::vector<std::pair<std::string, std::string>> const& vars__)
-    {
-        for (auto const& e : vars__) {
-            char const* s = std::getenv(e.first.c_str());
-            old_.push_back({e.first, s ? s : ""});
-            setenv(e.first.c_str(), e.second.c_str(), 1);
-        }
-    }
-    ~Environment()
-    {
-        /* an empty string means the default */
-        for (auto const& e : old_) {
-            setenv(e.first.c_str(), e.second.c_str(), 1);
-        }
-    }
-};
 
 /// Seconds for a function, the best of several calls. Everything is waited for.
 static double
@@ -2237,9 +2387,9 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                 c.bands     = bands;
                 c.npw       = npw;
                 double work = 8.0 * bands * bands * npw;
-                c.num_jobs = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
-                                                        double(most_input) / (size_t(bands) * npw) / 2,
-                                                        double(most_output) / (size_t(bands) * std::max(bands, npw))}));
+                c.num_jobs  = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
+                                                         double(most_input) / (size_t(bands) * npw) / 2,
+                                                         double(most_output) / (size_t(bands) * std::max(bands, npw))}));
                 cases.push_back(c);
             }
         }
@@ -2512,6 +2662,7 @@ main(int argn, char** argv)
             test_gemm(*backend);
             test_lapack(*backend);
             test_heevd_degenerate(*backend);
+            test_heevd_host(*backend);
             test_projectors(*backend);
             test_residuals(*backend);
             test_independence(*backend);

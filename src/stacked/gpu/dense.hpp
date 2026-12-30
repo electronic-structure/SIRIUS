@@ -338,8 +338,8 @@ struct Trsm_kernel
                     for (int l = 0; l < j; l++) {
                         x = x - sa[tid + tile_size * l] * sb[l + tile_size * j];
                     }
-                    x                       = x * sb[j + tile_size * j];
-                    sa[tid + tile_size * j] = x;
+                    x                         = x * sb[j + tile_size * j];
+                    sa[tid + tile_size * j]   = x;
                     b[tid + t.ldb * (j0 + j)] = x;
                 }
             }
@@ -392,12 +392,12 @@ struct Potrf_diag_kernel
     STACKED_DEVICE void
     phase(int ph, int tid, State& s, void* shm__) const
     {
-        zc* sa             = static_cast<zc*>(shm__);
-        zc* sb             = sa + tile_size * tile_size;
+        zc* sa = static_cast<zc*>(shm__);
+        zc* sb = sa + tile_size * tile_size;
         /* separate copy of the diagonal */
-        double* diag       = reinterpret_cast<double*>(sb);
+        double* diag        = reinterpret_cast<double*>(sb);
         Potrf_item const& t = s.t;
-        int64_t const p0   = static_cast<int64_t>(tile_size) * panel;
+        int64_t const p0    = static_cast<int64_t>(tile_size) * panel;
 
         if (ph < 2 * panel) {
             if (ph % 2 == 0) {
@@ -542,8 +542,8 @@ struct Potrf_row_kernel
                 for (int l = 0; l < i; l++) {
                     x = x - conj(sb[l + tile_size * i]) * sa[l + tile_size * tid];
                 }
-                x                                 = sb[i + tile_size * i].x * x;
-                sa[i + tile_size * tid]           = x;
+                x                                  = sb[i + tile_size * i].x * x;
+                sa[i + tile_size * tid]            = x;
                 t.a[p0 + i + t.lda * (s.j0 + tid)] = x;
             }
         }
@@ -802,8 +802,8 @@ struct Eig_scan_kernel
             for (int i = 1; i < num_threads; i++) {
                 t = t + sum[i];
             }
-            s.e.norm[0]  = sqrt(t.x);
-            s.e.norm[1]  = t.y;
+            s.e.norm[0] = sqrt(t.x);
+            s.e.norm[1] = t.y;
             *s.e.status = is_finite(t.x) && is_finite(t.y) ? eig_ok : eig_bad_input;
         }
     }
@@ -860,9 +860,29 @@ struct Eig_pack_kernel
     }
 };
 
-/// Do not trust the solver blindly: eigen-values must be finite, ascending and add up to the trace.
+/// Do not trust a solver blindly: eigen-values must be finite, ascending and add up to the trace.
 /** cuSOLVER returns degenerate eigen-values in the wrong order by a rounding error (seen: up to 5e-18 * n * norm), with
  *  info = 0 and good eigen-vectors. This is not an error; only a larger disorder is one. */
+STACKED_CONSTEXPR bool
+good_eigen_values(double const* w, int n, double norm, double trace)
+{
+    if (!(norm > 0)) {
+        norm = 1.0;
+    }
+    /* size of the errors which a backward stable solver may have */
+    double const rounding = 1e-15 * n * norm;
+    double sum{0};
+    for (int i = 0; i < n; i++) {
+        sum += w[i];
+        if (i > 0 && !(w[i] >= w[i - 1] - rounding)) {
+            return false;
+        }
+    }
+    double const d = sum - trace;
+    return (d < 0 ? -d : d) <= 1e-11 * n * norm;
+}
+
+/// Check the answers of the solver, see good_eigen_values().
 struct Eig_check_kernel
 {
     static constexpr int num_threads = 1;
@@ -888,22 +908,8 @@ struct Eig_check_kernel
         if (*e.status != eig_ok) {
             return;
         }
-        bool ok           = (*e.solver_info == 0);
-        double const norm = e.norm[0] > 0 ? e.norm[0] : 1.0;
-        /* size of the errors which a backward stable solver may have */
-        double const rounding = 1e-15 * e.n * norm;
-        double sum{0};
-        for (int i = 0; i < e.n; i++) {
-            sum += e.w[i];
-            if (i > 0 && !(e.w[i] >= e.w[i - 1] - rounding)) {
-                ok = false;
-            }
-        }
-        double const d = sum - e.norm[1];
-        if (!((d < 0 ? -d : d) <= 1e-11 * e.n * norm)) {
-            ok = false;
-        }
-        *e.status = ok ? eig_ok : eig_failed;
+        bool const ok = *e.solver_info == 0 && good_eigen_values(e.w, e.n, e.norm[0], e.norm[1]);
+        *e.status     = ok ? eig_ok : eig_failed;
     }
 };
 

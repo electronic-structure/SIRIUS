@@ -695,7 +695,8 @@ compute(Options const& o__, std::set<std::string> const& only__)
             }
             if (s.device.num_eig_repeated || s.device.num_eig_bad_input) {
                 std::cout << "\nEIGEN-SOLVER: " << s.device.num_eig_repeated << " matrices were repeated one by one, "
-                          << s.device.num_eig_failed << " of them failed again, " << s.device.num_eig_bad_input
+                          << s.device.num_eig_failed << " of them failed again, " << s.device.num_eig_host
+                          << " of them solved on the host, " << s.device.num_eig_bad_input
                           << " contained infinite numbers or NaNs; first: " << s.device.first_eig_repeated;
             }
             std::cout << std::flush;

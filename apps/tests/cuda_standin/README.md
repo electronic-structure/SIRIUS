@@ -29,4 +29,5 @@ pointers in kernel arguments and descriptors), `CUDA_STANDIN_SYEV_FAIL=n` (every
 `CUDA_STANDIN_LAUNCH_FAIL=n` (one of n launches fails, at random: the engine then repeats the work for each crystal
 alone), `CUDA_STANDIN_SYEVD_FAIL=n` (every n-th call of the solver for one matrix fails), `CUDA_STANDIN_SYEV_REFUSE=1` (the
 batched solver returns an error code), `CUDA_STANDIN_SYEV_DISORDER=1` (degenerate eigen-values are in the wrong order by a
-rounding error, as cuSOLVER returns them sometimes).
+rounding error, as cuSOLVER returns them sometimes). `CUDA_STANDIN_SYEV_FAIL=2 CUDA_STANDIN_SYEVD_FAIL=1` sends half of the
+matrices to the host.

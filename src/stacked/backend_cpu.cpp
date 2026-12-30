@@ -998,53 +998,7 @@ class Backend_cpu : public Backend
         for (auto& j : jobs__) {
             cost.push_back(std::pow(static_cast<double>(j.n), 3));
         }
-        run_tasks(cost, [&](int i) {
-            auto& j = jobs__[i];
-            j.info  = 0;
-            j.message.clear();
-            j.eval.assign(std::max(j.n, 0), 0.0);
-            if (j.n <= 0) {
-                return;
-            }
-            /* LAPACK can hang on NaNs */
-            double sum{0};
-            for (int c = 0; c < j.n; c++) {
-                for (int r = 0; r <= c; r++) {
-                    auto z = j.a[r + static_cast<size_t>(j.lda) * c];
-                    sum += std::abs(z.real()) + std::abs(z.imag());
-                }
-            }
-            if (!std::isfinite(sum)) {
-                j.info    = -1;
-                j.message = "the matrix contains infinite numbers or NaNs, n = " + std::to_string(j.n);
-                return;
-            }
-            ftn_int n   = j.n;
-            ftn_int lda = j.lda;
-            ftn_int info{0};
-            ftn_int lwork{-1};
-            ftn_int lrwork{-1};
-            ftn_int liwork{-1};
-            complex_t work_size;
-            double rwork_size;
-            ftn_int iwork_size;
-            FORTRAN(zheevd)
-            ("V", "U", &n, j.a, &lda, j.eval.data(), &work_size, &lwork, &rwork_size, &lrwork, &iwork_size, &liwork,
-             &info, (ftn_len)1, (ftn_len)1);
-            lwork  = static_cast<ftn_int>(work_size.real()) + 1;
-            lrwork = static_cast<ftn_int>(rwork_size) + 1;
-            liwork = iwork_size;
-            std::vector<complex_t> work(lwork);
-            std::vector<double> rwork(lrwork);
-            std::vector<ftn_int> iwork(liwork);
-            FORTRAN(zheevd)
-            ("V", "U", &n, j.a, &lda, j.eval.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
-             &info, (ftn_len)1, (ftn_len)1);
-            j.info = info;
-            if (info) {
-                j.message = "zheevd, n = " + std::to_string(j.n) + ": info " + std::to_string(info);
-            }
-        });
+        run_tasks(cost, [&](int i) { heevd_host(jobs__[i]); });
         count(jobs__.size(), jobs__.size());
     }
 
@@ -1158,6 +1112,55 @@ class Backend_cpu : public Backend
 };
 
 } // namespace
+
+void
+heevd_host(Heevd_job& job__)
+{
+    job__.info = 0;
+    job__.message.clear();
+    job__.eval.assign(std::max(job__.n, 0), 0.0);
+    if (job__.n <= 0) {
+        return;
+    }
+    /* LAPACK can hang on NaNs */
+    double sum{0};
+    for (int c = 0; c < job__.n; c++) {
+        for (int r = 0; r <= c; r++) {
+            auto z = job__.a[r + static_cast<size_t>(job__.lda) * c];
+            sum += std::abs(z.real()) + std::abs(z.imag());
+        }
+    }
+    if (!std::isfinite(sum)) {
+        job__.info    = -1;
+        job__.message = "the matrix contains infinite numbers or NaNs, n = " + std::to_string(job__.n);
+        return;
+    }
+    ftn_int n   = job__.n;
+    ftn_int lda = job__.lda;
+    ftn_int info{0};
+    ftn_int lwork{-1};
+    ftn_int lrwork{-1};
+    ftn_int liwork{-1};
+    complex_t work_size;
+    double rwork_size;
+    ftn_int iwork_size;
+    FORTRAN(zheevd)
+    ("V", "U", &n, job__.a, &lda, job__.eval.data(), &work_size, &lwork, &rwork_size, &lrwork, &iwork_size, &liwork,
+     &info, (ftn_len)1, (ftn_len)1);
+    lwork  = static_cast<ftn_int>(work_size.real()) + 1;
+    lrwork = static_cast<ftn_int>(rwork_size) + 1;
+    liwork = iwork_size;
+    std::vector<complex_t> work(lwork);
+    std::vector<double> rwork(lrwork);
+    std::vector<ftn_int> iwork(liwork);
+    FORTRAN(zheevd)
+    ("V", "U", &n, job__.a, &lda, job__.eval.data(), work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork,
+     &info, (ftn_len)1, (ftn_len)1);
+    job__.info = info;
+    if (info) {
+        job__.message = "zheevd, n = " + std::to_string(job__.n) + ": info " + std::to_string(info);
+    }
+}
 
 std::unique_ptr<Backend>
 make_backend_cpu()
