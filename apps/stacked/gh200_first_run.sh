@@ -44,6 +44,8 @@ work="${WORK:-${log%.log}.work}"
 arch="${ARCH:-sm_90}"
 run_seconds="${RUN_SECONDS:-150}"
 gpu_minutes=28
+# the first GPU is used, also if the node has more
+gpu="${CUDA_VISIBLE_DEVICES%%,*}"
 # nproc takes OMP_NUM_THREADS for the number of cores
 cores=$($LAUNCH env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2> /dev/null | tail -1)
 case "$cores" in "" | *[!0-9]*) cores=1 ;; esac
@@ -261,7 +263,7 @@ PY
         fi
         for n in 64 256; do
             rm -f "$work/copies_$n.out.jsonl"
-            nvidia-smi --query-gpu=utilization.gpu,memory.used,power.draw,clocks.sm --format=csv,noheader,nounits -l 2 \
+            nvidia-smi -i "${gpu:-0}" --query-gpu=utilization.gpu,memory.used,power.draw,clocks.sm --format=csv,noheader,nounits -l 2 \
                 > "$work/smi" 2> /dev/null &
             smi=$!
             run "stream, $n crystals, $threads host threads" "$run_seconds" "$stream" --input="$work/copies_$n.jsonl" \

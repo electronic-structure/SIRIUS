@@ -22,7 +22,10 @@ behave in the same way. `S|phi>` is never computed: `H` and `S` are written with
 `phi`, the local part of `H|phi>` and `<p|phi>` are stored.
 
 - Problems (crystal, k-point, spin) which do not fit into the device memory wait until others are finished. The result
-  does not depend on it. `Crystal_bands::device_bytes()` is what a crystal needs if nothing has to wait.
+  does not depend on it. `Crystal_bands::device_memory()` tells what a crystal stores between two calls (wave-functions,
+  parts of the projectors) and the work space for all its problems. The stream lets all active crystals share one work
+  space of a quarter of the device memory. `test_stacked_bands --memory=GB` prints these numbers for an input, checks them
+  against real allocations and tells how many such crystals fit.
 - Errors (NaN, S-operator which is not positive definite, too few plane-waves, not enough memory for one k-point) are
   returned in `Band_request::error` and `Density_request::error` of that crystal only.
 - After `diagonalize()` the wave-functions are on the device. Call `wave_functions_to_host()` before forces and
@@ -31,7 +34,8 @@ behave in the same way. `S|phi>` is never computed: `H` and `S` are written with
 - These functions have two halves: `prepare_...()`, `unpack_...()` and `finish_valence()` work on the host only and may
   run in any thread; `upload()`, `fetch_wave_functions()` and `to_device()` use the backend. The stream calls the first
   ones in the worker threads, so that the thread of the device does not compute anything.
-- Projectors stay on the device if it has enough free memory, otherwise they are sent again in each call.
+- Projectors are not stored: the device keeps the functions of each atom type and the phase factors of each atom, and
+  `make_projectors()` multiplies them for the k-points which are in work.
 - Not supported: full potential, meta-GGA, the "exact" solver, `gamma_point = true` (set it to false: the results are
   the same), Hubbard correction with non-collinear magnetism.
 
@@ -81,3 +85,9 @@ The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHIT
 
 `apps/stacked/gh200_first_run.sh` does all of this on a machine with a GPU: test, benchmark, comparison with the CPU and
 the stream with 64 and 256 crystals and 1, 18 and 72 host threads. It writes one log file (`--help`).
+
+`apps/stacked/gh200_compare.sh` compares the speed with `sirius.scf` on the same GPU, host cores and list of crystals: 1
+process, and 4, 8, 16 and 32 processes which share the GPU through NVIDIA MPS. For each of them it takes the fastest of
+several settings. The log has the crystals per hour, the use of the GPU and the largest differences of the results.
+`sirius.scf` relaxes a cell with the plane waves of the first cell; the script starts it again until the cell does not
+change, otherwise the volumes differ by some percent.

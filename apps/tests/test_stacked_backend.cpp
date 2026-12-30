@@ -565,6 +565,45 @@ test_lapack(Backend& b__)
 }
 
 static void
+test_projectors(Backend& b__)
+{
+    std::vector<Projector_job> jobs;
+    std::vector<std::unique_ptr<Pair<complex_t>>> f, z, p;
+    /* plane waves, functions of atom types, atoms, projectors */
+    std::vector<std::array<int, 4>> sizes({{50, 3, 2, 5}, {0, 2, 1, 2}, {7, 4, 1, 0}, {1001, 21, 5, 90}, {1, 1, 1, 1}});
+    for (auto& sz : sizes) {
+        size_t m = sz[0];
+        f.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(m * sz[1])));
+        z.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(m * sz[2])));
+        p.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(m * sz[3] + 3)));
+        Projector_job j;
+        j.m     = sz[0];
+        j.src   = f.back()->d.data();
+        j.phase = z.back()->d.data();
+        j.dst   = p.back()->d.data();
+        for (int i = 0; i < sz[3]; i++) {
+            j.col.push_back((5 * i + 1) % sz[1]);
+            j.phase_col.push_back((3 * i) % sz[2]);
+        }
+        jobs.push_back(j);
+    }
+    b__.make_projectors(jobs);
+    double diff{0};
+    for (size_t i = 0; i < jobs.size(); i++) {
+        auto& j = jobs[i];
+        /* what is behind the last projector must not change */
+        auto x = p[i]->h;
+        for (size_t l = 0; l < j.col.size(); l++) {
+            for (int ig = 0; ig < j.m; ig++) {
+                x[ig + j.m * l] = f[i]->h[ig + j.m * j.col[l]] * z[i]->h[ig + j.m * j.phase_col[l]];
+            }
+        }
+        diff = std::max(diff, max_diff(x, p[i]->get()));
+    }
+    report("projectors", diff, 1e-15);
+}
+
+static void
 test_residuals(Backend& b__)
 {
     std::vector<Residual_job> jobs;
@@ -1491,6 +1530,20 @@ benchmark_stacked(Backend& b__, Bench_options o__)
                                 [](Kpoint& e) { return e.small.data(); }, [](Kpoint& e) { return e.hpsi.data(); });
     double const t_res   = measure("residuals", 0, num, [&]() { b__.residuals(rjobs); });
     double const t_copy  = measure("copy", 0, num, [&]() { b__.copy(cjobs); });
+    /* done once for each call of the band solver: 10 atoms of 4 types, phase factors are taken from other arrays */
+    std::vector<Projector_job> projectors(num);
+    for (int i = 0; i < num; i++) {
+        auto& j = projectors[i];
+        j.m     = kp[i].ngk;
+        j.src   = kp[i].phi.data();
+        j.phase = kp[i].psi.data();
+        j.dst   = kp[i].beta.data();
+        for (int l = 0; l < nbeta; l++) {
+            j.col.push_back(l % std::min(nbeta * 2 / 5, nsub));
+            j.phase_col.push_back(l * 10 / nbeta);
+        }
+    }
+    measure("projectors", 0, num, [&]() { b__.make_projectors(projectors); });
 
     /* matrices of the subspace: sizes differ a bit between the k-points */
     std::vector<Potrf_job> pjobs(num);
@@ -1596,6 +1649,7 @@ main(int argn, char** argv)
             test_fft_sizes(*backend);
             test_gemm(*backend);
             test_lapack(*backend);
+            test_projectors(*backend);
             test_residuals(*backend);
             test_independence(*backend);
             test_memory(*backend);
