@@ -23,6 +23,7 @@
 #ifndef __STACKED_GPU_PLATFORM_HPP__
 #define __STACKED_GPU_PLATFORM_HPP__
 
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -166,6 +167,21 @@ launch(cudaStream_t stream__, K const& k__, int num_blocks__, int num_shared__)
         return;
     }
     size_t shared_bytes = sizeof(zc) * num_shared__;
+    /* a block gets more than 48 KB only if this was requested for the kernel */
+    static std::atomic<size_t> allowed{48 * 1024};
+    if (shared_bytes > allowed) {
+#if defined(__CUDACC__)
+        cudaError_t err = cudaFuncSetAttribute(run_kernel<K>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(shared_bytes));
+#else
+        cudaError_t err = cuda_standin::allow_shared_memory<K>(shared_bytes);
+#endif
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("stacked engine: a kernel can't get its shared memory: ") +
+                                     cudaGetErrorString(err));
+        }
+        allowed = shared_bytes;
+    }
 #if defined(__CUDACC__)
     run_kernel<K><<<num_blocks__, K::num_threads, shared_bytes, stream__>>>(k__);
 #else

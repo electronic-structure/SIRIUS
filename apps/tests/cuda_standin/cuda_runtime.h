@@ -148,13 +148,34 @@ make_order(std::vector<int>& order__, int n__, unsigned seed__)
     }
 }
 
+/// Shared memory which a block of this kernel may use; more than 48 KB must be requested.
+template <typename K>
+size_t&
+shared_memory_limit()
+{
+    static size_t limit = 48 * 1024;
+    return limit;
+}
+
+/// Like cudaFuncSetAttribute() with cudaFuncAttributeMaxDynamicSharedMemorySize.
+template <typename K>
+cudaError_t
+allow_shared_memory(size_t bytes__)
+{
+    if (bytes__ > 227 * 1024) {
+        return cudaErrorInvalidValue;
+    }
+    shared_memory_limit<K>() = bytes__;
+    return cudaSuccess;
+}
+
 /// Run a kernel made of phases (see src/stacked/gpu/platform.hpp) as loops over blocks, phases and threads.
 template <typename K>
 void
 launch(cudaStream_t stream__, K const& k__, int num_blocks__, size_t shared_bytes__)
 {
     /* limits of H100 */
-    if (num_blocks__ <= 0 || K::num_threads > 1024 || shared_bytes__ > 227 * 1024 || sizeof(K) > 4096) {
+    if (num_blocks__ <= 0 || K::num_threads > 1024 || shared_bytes__ > shared_memory_limit<K>() || sizeof(K) > 4096) {
         fail(cudaErrorInvalidConfiguration, "launch of a kernel");
         return;
     }

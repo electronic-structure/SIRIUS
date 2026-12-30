@@ -168,6 +168,7 @@ run "test, default" 200 env SIRIUS_STACKED_CHECK=1 "$test_bin"
 kernels_ok=$?
 run "test, libraries" 200 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas \
     SIRIUS_STACKED_EIG=batched "$test_bin"
+libraries_ok=$?
 # a benchmark which is stopped has printed its first numbers, this is not a problem
 stop_is_good=1
 run "benchmark, default" 120 "$test_bin" --no_tests --bench
@@ -176,6 +177,12 @@ run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=
 stop_is_good=0
 
 # ---------------------------------------------------------------------------------------------------------- stream
+if [ $kernels_ok != 0 ] && [ $libraries_ok = 0 ]; then
+    say ""
+    say "The test of our kernels has failed, the test of the NVIDIA libraries has passed: the stream uses the libraries."
+    export SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas SIRIUS_STACKED_EIG=batched
+    kernels_ok=0
+fi
 if [ $run_stream = 1 ] && [ $kernels_ok != 0 ]; then
     say ""
     say "The stream is not started because the test of the kernels has failed."
