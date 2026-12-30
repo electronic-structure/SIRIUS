@@ -132,7 +132,7 @@ parse_options(int argn__, char** argv__)
                 bad_usage(key + " needs a value: " + key + "=...");
             }
         };
-        auto number = [&]() {
+        auto number = [&](bool zero_is_good = false) {
             need();
             size_t n{0};
             double x{0};
@@ -140,7 +140,7 @@ parse_options(int argn__, char** argv__)
                 x = std::stod(val, &n);
             } catch (std::exception const&) {
             }
-            if (n != val.size() || !(x > 0)) {
+            if (n != val.size() || !(x > 0 || (zero_is_good && x == 0))) {
                 bad_usage("wrong value of " + key + ": " + val);
             }
             return x;
@@ -179,9 +179,9 @@ parse_options(int argn__, char** argv__)
         } else if (key == "--max_active") {
             o.stream.max_active = std::max(1, static_cast<int>(number()));
         } else if (key == "--min_stack") {
-            o.stream.min_stack = std::min(1.0, std::max(0.0, number()));
+            o.stream.min_stack = std::min(1.0, number(true));
         } else if (key == "--max_wait") {
-            o.stream.max_wait = std::max(0.0, number());
+            o.stream.max_wait = number(true);
         } else if (key == "--device_memory") {
             o.stream.device_memory = static_cast<size_t>(number() * (1 << 30));
         } else if (key == "--host_memory") {
