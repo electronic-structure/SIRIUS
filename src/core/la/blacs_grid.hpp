@@ -33,6 +33,21 @@ class BLACS_grid
 
 #ifdef SIRIUS_SCALAPACK
     int blacs_handler_{-1};
+
+    /// Context of a single rank. It is created once, when it is needed for the first time.
+    /** BLACS keeps contexts in global tables and can't be called by several threads. */
+    static int
+    self_context()
+    {
+        static int const context = []() {
+            std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
+            int c = linalg_base::create_blacs_handler(MPI_COMM_SELF);
+            int map{0};
+            linalg_base::gridmap(&c, &map, 1, 1, 1);
+            return c;
+        }();
+        return context;
+    }
 #endif
 
     int blacs_context_{-1};
@@ -53,6 +68,9 @@ class BLACS_grid
         rank_map_.resize(num_ranks_row__ * num_ranks_col__);
 
 #ifdef SIRIUS_SCALAPACK
+        if (comm_.size() == 1) {
+            return;
+        }
         /* create handler first */
         blacs_handler_ = linalg_base::create_blacs_handler(mpi_grid_->communicator().native());
 
@@ -93,8 +111,10 @@ class BLACS_grid
         MPI_Finalized(&mpi_finalized);
         if (mpi_finalized == 0) {
 #ifdef SIRIUS_SCALAPACK
-            linalg_base::gridexit(blacs_context_);
-            linalg_base::free_blacs_handler(blacs_handler_);
+            if (blacs_handler_ != -1) {
+                linalg_base::gridexit(blacs_context_);
+                linalg_base::free_blacs_handler(blacs_handler_);
+            }
 #endif
         }
     }
@@ -102,6 +122,11 @@ class BLACS_grid
     inline int
     context() const
     {
+#ifdef SIRIUS_SCALAPACK
+        if (mpi_grid_->communicator().size() == 1) {
+            return self_context();
+        }
+#endif
         return blacs_context_;
     }
 

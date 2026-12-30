@@ -36,6 +36,19 @@
 
 namespace sirius {
 
+/// Create a grid of SpFFT. The communicator is duplicated by SpFFT and it is not needed for a single rank.
+template <typename G>
+static std::unique_ptr<G>
+create_spfft_grid(int nx__, int ny__, int nz__, int num_zcol__, int local_nz__, SpfftProcessingUnitType pu__,
+                  int num_threads__, mpi::Communicator const& comm__)
+{
+    if (comm__.size() == 1) {
+        return std::make_unique<G>(nx__, ny__, nz__, num_zcol__, pu__, num_threads__);
+    }
+    return std::make_unique<G>(nx__, ny__, nz__, num_zcol__, local_nz__, pu__, num_threads__, comm__.native(),
+                               SPFFT_EXCH_DEFAULT);
+}
+
 template <>
 spfft::Transform&
 Simulation_context::spfft<double>()
@@ -1022,13 +1035,13 @@ Simulation_context::update()
         std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
 
         /* create spfft buffer for coarse transform */
-        spfft_grid_coarse_ = std::make_unique<spfft::Grid>(
-                fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
-                spl_z.local_size(), spfft_pu, -1, comm_fft_coarse().native(), SPFFT_EXCH_DEFAULT);
+        spfft_grid_coarse_ = create_spfft_grid<spfft::Grid>(fft_coarse_grid_[0], fft_coarse_grid_[1],
+                                                            fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
+                                                            spl_z.local_size(), spfft_pu, -1, comm_fft_coarse());
 #ifdef SIRIUS_USE_FP32
-        spfft_grid_coarse_float_ = std::make_unique<spfft::GridFloat>(
+        spfft_grid_coarse_float_ = create_spfft_grid<spfft::GridFloat>(
                 fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
-                spl_z.local_size(), spfft_pu, -1, comm_fft_coarse().native(), SPFFT_EXCH_DEFAULT);
+                spl_z.local_size(), spfft_pu, -1, comm_fft_coarse());
 #endif
         /* create spfft transformations */
         const auto fft_type_coarse = gvec_coarse().reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
@@ -1059,13 +1072,12 @@ Simulation_context::update()
         std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
 
         /* create spfft buffer for fine-grained transform */
-        spfft_grid_ = std::unique_ptr<spfft::Grid>(
-                new spfft::Grid(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(), spl_z.local_size(),
-                                spfft_pu, -1, comm_fft().native(), SPFFT_EXCH_DEFAULT));
+        spfft_grid_ = create_spfft_grid<spfft::Grid>(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(),
+                                                     spl_z.local_size(), spfft_pu, -1, comm_fft());
 #if defined(SIRIUS_USE_FP32)
-        spfft_grid_float_ = std::unique_ptr<spfft::GridFloat>(
-                new spfft::GridFloat(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(),
-                                     spl_z.local_size(), spfft_pu, -1, comm_fft().native(), SPFFT_EXCH_DEFAULT));
+        spfft_grid_float_ =
+                create_spfft_grid<spfft::GridFloat>(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(),
+                                                    spl_z.local_size(), spfft_pu, -1, comm_fft());
 #endif
         const auto fft_type = gvec().reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
 

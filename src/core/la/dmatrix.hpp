@@ -42,9 +42,24 @@ operator<<(std::ostream& out, std::complex<T> z)
 inline auto
 create_local_spla_distribution()
 {
-    /* SPLA duplicates the communicator */
-    std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
-    return spla::MatrixDistribution::create_mirror(MPI_COMM_SELF);
+    /* SPLA duplicates the communicator; this is done once per thread and not for each matrix */
+    thread_local auto const dist = []() {
+        std::lock_guard<std::recursive_mutex> lock(mpi::comm_mutex());
+        return spla::MatrixDistribution::create_mirror(MPI_COMM_SELF);
+    }();
+    return dist;
+}
+
+/// Matrix distribution for a block-cyclic matrix.
+inline auto
+create_spla_distribution(BLACS_grid const& blacs_grid__, int bs_row__, int bs_col__)
+{
+    if (blacs_grid__.comm().size() == 1) {
+        return create_local_spla_distribution();
+    }
+    return spla::MatrixDistribution::create_blacs_block_cyclic(blacs_grid__.comm().native(), 'R',
+                                                               blacs_grid__.num_ranks_row(),
+                                                               blacs_grid__.num_ranks_col(), bs_row__, bs_col__);
 }
 
 /// Distributed matrix.
