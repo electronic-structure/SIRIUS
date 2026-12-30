@@ -395,6 +395,10 @@ class Communicator
     inline Communicator
     cart_create(int ndims__, int const* dims__, int const* periods__) const
     {
+        /* the number of communicators of a process is limited; a single rank doesn't need new ones */
+        if (this->size() == 1) {
+            return *this;
+        }
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
         std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Cart_create, (this->native(), ndims__, dims__, periods__, 0, comm_sptr.get()));
@@ -404,6 +408,9 @@ class Communicator
     inline Communicator
     cart_sub(int const* remain_dims__) const
     {
+        if (this->size() == 1) {
+            return *this;
+        }
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
         std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Cart_sub, (this->native(), remain_dims__, comm_sptr.get()));
@@ -413,6 +420,9 @@ class Communicator
     inline Communicator
     split(int color__) const
     {
+        if (this->size() == 1 && color__ >= 0) {
+            return *this;
+        }
         auto comm_sptr = std::shared_ptr<MPI_Comm>(new MPI_Comm, mpi_comm_deleter());
         std::lock_guard<std::recursive_mutex> lock(comm_mutex());
         CALL_MPI(MPI_Comm_split, (this->native(), color__, rank(), comm_sptr.get()));
@@ -484,7 +494,7 @@ class Communicator
     inline int
     cart_rank(std::vector<int> const& coords__) const
     {
-        if (this->native() == MPI_COMM_SELF) {
+        if (this->size() == 1) {
             return 0;
         }
 
