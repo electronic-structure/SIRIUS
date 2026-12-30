@@ -95,6 +95,8 @@ class Stream
     size_t host_limit_{0};
     /* largest crystal so far */
     size_t host_largest_{0};
+    /* number of crystals of known size so far */
+    int num_known_{0};
     int64_t counter_{0};
     std::exception_ptr error_;
     std::mutex mutex_timers_;
@@ -249,11 +251,11 @@ class Stream
 
     /// True if the host has memory for one more crystal.
     /** All crystals which were read are counted. The size of a crystal is known only after its setup: until then it is
-     *  taken as large as the largest one, and at the very beginning as 1/8 of the memory. */
+     *  taken as large as the largest one, and as 1/8 of the memory while only a few are known. */
     bool
     host_memory_left_locked() const
     {
-        size_t unknown = host_largest_ ? host_largest_ : host_limit_ / 8;
+        size_t unknown = num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8) : host_largest_;
         size_t used    = (num_reading_ + 1) * unknown;
         for (auto& e : items_) {
             used += e.host_bytes ? e.host_bytes : unknown;
@@ -299,6 +301,7 @@ class Stream
             e->coming  = e->crystal->coming_stage();
             e->queue   = counter_++;
             /* the stage is over, nobody else changes the crystal now */
+            num_known_ += (e->host_bytes == 0 && e->crystal->host_bytes() != 0);
             e->host_bytes = e->crystal->host_bytes();
             host_largest_ = std::max(host_largest_, e->host_bytes);
             /* the wave-functions are gone from the device */
