@@ -53,6 +53,7 @@ set(_SOURCES
   "potential/meta_gga.cpp"
   "potential/external_xc.cpp"
   "potential/xc_mt.cpp"
+  "potential/xc_pbe.cpp"
   "potential/potential.cpp"
   "potential/check_xc_potential.cpp"
   "unit_cell/unit_cell.cpp"
@@ -119,6 +120,11 @@ elseif(SIRIUS_STACKED_CUDA_STANDIN)
   list(APPEND _SOURCES "${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp")
   set_source_files_properties("${_standin}/backend_cuda_standin.cpp" "${_standin}/cuda_standin.cpp"
     PROPERTIES INCLUDE_DIRECTORIES "${_standin}")
+endif()
+
+# without errno the square root is one instruction and the loops over points are vectorised
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties("potential/xc_pbe.cpp" PROPERTIES COMPILE_OPTIONS "-fno-math-errno")
 endif()
 
   # create library with .cpp, .cu and .f90 sources
