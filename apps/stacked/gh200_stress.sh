@@ -1,0 +1,179 @@
+#!/bin/bash
+# This file is part of SIRIUS electronic structure library.
+#
+# Copyright (c), ETH Zurich.  All rights reserved.
+#
+# Please, refer to the LICENSE file in the root directory.
+# SPDX-License-Identifier: BSD-3-Clause
+
+help_text="Large stacks again and again on one GPU: looks for failures which are rare or depend on the grouping. 3 minutes.
+
+  apps/stacked/gh200_stress.sh [LOG]
+
+  LOG           name of the log file (default: gh200_stress.log)
+
+1. test_stacked_backend --stress: stacks of 1500 jobs of random sizes and order, each answer is compared with the first
+2. sirius.stream: 256 crystals at once in a random order, each result is compared bit by bit with the first run
+Both are done with and without SIRIUS_STACKED_CHECK=1, which fills memory with NaN when it is not needed any more.
+The exit code is 1 if a crystal or an eigen-value problem has failed or was repeated, or if a result is wrong. Results
+which differ only in the last digits are counted and printed.
+
+Environment variables:
+  SIRIUS_STREAM         path of sirius.stream (default: searched in PATH and in build folders of this repository)
+  STACKED_TEST          compiled test_stacked_backend, for example that of gh200_first_run.sh (default: compiled here)
+  LAUNCH, GH200_ARCH, GH200_CXX, GH200_WORK    the same as for gh200_first_run.sh
+  STRESS_SECONDS        time for all runs together (default: 170), without the compilation
+  STRESS_CRYSTALS       number of crystals (default: 256)
+  STRESS_THREADS        number of host threads (default: all, but not more than 72)
+  STRESS_BACKEND        backend of both programs (default: cuda)
+"
+log=gh200_stress.log
+for a in "$@"; do
+    case "$a" in
+        -h | --help) echo "$help_text"; exit 0 ;;
+        -*) echo "unknown option $a, try --help"; exit 2 ;;
+        *) log="$a" ;;
+    esac
+done
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
+work="${GH200_WORK:-${log%.log}.work}"
+seconds="${STRESS_SECONDS:-170}"
+crystals="${STRESS_CRYSTALS:-256}"
+backend="${STRESS_BACKEND:-cuda}"
+# nproc takes OMP_NUM_THREADS for the number of cores
+cores=$($LAUNCH env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2> /dev/null | tail -1)
+case "$cores" in "" | *[!0-9]*) cores=1 ;; esac
+threads="${STRESS_THREADS:-$((cores < 72 ? cores : 72))}"
+stream="${SIRIUS_STREAM:-$(command -v sirius.stream || ls -t "$root"/*/apps/stacked/sirius.stream 2> /dev/null | head -1)}"
+
+mkdir -p "$work" && : > "$log" || { echo "can't write $log or $work"; exit 1; }
+# names of the user, of the machine and of the home folder do not belong into a file which is sent around
+clean() {
+    sed -u -e "s#${HOME:-/nonexistent}#~#g" -e "s#$root#SIRIUS#g" \
+        -e "s#\b$(id -un 2> /dev/null || echo nobody)\b#USER#g" -e "s#\b$(uname -n)\b#HOST#g"
+}
+say() { echo "$*" | clean | tee -a "$log"; }
+problems=""
+problem() { problems="$problems"$'\n'"  - $1"; }
+trap 'exit 130' INT TERM
+
+test_bin="${STACKED_TEST:-$work/test_stacked_backend}"
+if [ ! -x "$test_bin" ]; then
+    say "compilation of the test"
+    (cd "$root" && nvcc ${GH200_CXX:+-ccbin "$GH200_CXX"} -O3 -std=c++17 -arch="${GH200_ARCH:-sm_90}" -DSTACKED_STANDALONE \
+        -I src src/stacked/backend_cuda.cu apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp \
+        -lcublas -lcufft -lcusolver -o "$test_bin") 2>&1 | clean | tee -a "$log"
+fi
+
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+start=$SECONDS
+left() { echo $((seconds - (SECONDS - start))); }
+
+# kernels: a third of the time
+for check in 1 0; do
+    say ""
+    say "=================== stress of the kernels, SIRIUS_STACKED_CHECK=$check ==================="
+    t=$((seconds / 6))
+    $LAUNCH timeout --foreground -k 10 $((t + 30)) env SIRIUS_STACKED_CHECK=$check "$test_bin" --backend="$backend" \
+        --no_tests --stress=$t 2>&1 | clean | tee -a "$log"
+    code=${PIPESTATUS[0]}
+    [ "$code" = 0 ] || problem "stress of the kernels with SIRIUS_STACKED_CHECK=$check: exit code $code"
+done
+
+# stream: as many runs as the time allows
+if [ -z "$stream" ]; then
+    say "sirius.stream is not found, set SIRIUS_STREAM"
+    problem "sirius.stream was not tested"
+else
+    longest=0
+    n=0
+    while [ $n = 0 ] || [ "$(left)" -gt $((longest + 3)) ]; do
+        # the same crystals each time, but in another order
+        python3 - "$root" "$work/stress.jsonl" "$crystals" "$n" << 'PY' || { say "STOP: can't write the list"; exit 1; }
+import json, os, random, sys
+
+root, name, num, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+# the crystals of gh200_first_run.sh
+kinds = ("test01", "test04", "test05", "test27")
+jobs = []
+for i in range(num):
+    folder = os.path.join(root, "verification", kinds[i % 4])
+    d = json.load(open(os.path.join(folder, "sirius.json")))
+    uc = d["unit_cell"]
+    for k in uc["atom_files"]:
+        uc["atom_files"][k] = os.path.join(folder, uc["atom_files"][k])
+    uc["lattice_vectors_scale"] = uc.get("lattice_vectors_scale", 1.0) * (0.995 + 0.01 * i / num)
+    d["id"] = "%s-%i" % (kinds[i % 4], i)
+    jobs.append(d)
+if seed:
+    random.Random(seed).shuffle(jobs)
+with open(name, "w") as f:
+    for d in jobs:
+        f.write(json.dumps(d) + "\n")
+PY
+        check=$((n % 2))
+        rm -f "$work/stress.$n.jsonl"*
+        say ""
+        say "=================== stream, run $n, SIRIUS_STACKED_CHECK=$check ==================="
+        t0=$SECONDS
+        limit=$(left)
+        [ "$limit" -gt 20 ] || limit=20
+        $LAUNCH timeout --foreground -s TERM -k 30 "$limit" env SIRIUS_STACKED_CHECK=$check "$stream" \
+            --input="$work/stress.jsonl" --output="$work/stress.$n.jsonl" --backend="$backend" --threads="$threads" --quiet \
+            --table_dir="$work/tables" --overwrite 2>&1 | clean | tee -a "$log"
+        code=${PIPESTATUS[0]}
+        if [ "$code" != 0 ]; then problem "stream, run $n: exit code $code"; fi
+        [ $((SECONDS - t0)) -gt $longest ] && longest=$((SECONDS - t0))
+        n=$((n + 1))
+    done
+    say ""
+    say "=================== comparison of $n runs ==================="
+    python3 - "$work" "$n" "$crystals" << 'PY' 2>&1 | clean | tee -a "$log"
+import json, os, sys
+
+work, num, crystals = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+
+
+def flat(x):
+    return sum((flat(y) for y in x), []) if isinstance(x, list) else [x]
+
+
+first, bad, solved, repeated, different, largest = {}, 0, 0, 0, 0, 0.0
+for n in range(num):
+    name = "%s/stress.%i.jsonl" % (work, n)
+    count = 0
+    for d in map(json.loads, open(name) if os.path.exists(name) else []):
+        count += 1
+        if d["status"] == "failed":
+            bad += 1
+            print("run %i, %s FAILED: %s" % (n, d["id"], d.get("reason", "")))
+            continue
+        if "repeated" in d:
+            repeated += 1
+            print("run %i, %s was repeated: %s" % (n, d["id"], d["repeated"]))
+            continue
+        solved += 1
+        x = [d["num_scf_steps"]] + flat([d.get(k, []) for k in ("energy", "forces", "stress")])
+        y = first.setdefault(d["id"], x)
+        if x != y:
+            different += 1
+            largest = max([largest] + [abs(p - q) for p, q in zip(x[1:], y[1:])])
+            if len(x) != len(y) or x[0] != y[0]:
+                print("run %i, %s: %i SCF steps, before %i" % (n, d["id"], x[0], y[0]))
+    if count != crystals:
+        print("run %i: only %i of %i crystals" % (n, count, crystals))
+print("%i results, %i failed, %i repeated, %i not identical to the first one, largest difference %.1e" %
+      (solved, bad, repeated, different, largest))
+sys.exit(bad + repeated > 0 or largest > 1e-7 or not solved)
+PY
+    [ "${PIPESTATUS[0]}" = 0 ] || problem "some crystals have failed, were repeated or have different results"
+fi
+
+say ""
+say "time: $((SECONDS - start)) s"
+if [ -n "$problems" ]; then
+    say "PROBLEMS:$problems"
+    exit 1
+fi
+say "no problems"

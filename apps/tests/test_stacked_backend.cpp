@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <numeric>
 #if defined(STACKED_STANDALONE)
@@ -1596,6 +1597,324 @@ benchmark_stacked(Backend& b__, Bench_options o__)
     std::printf("device time for 15 SCF iterations with 4.7 steps: %.3f s per crystal\n", total);
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* large stacks again and again */
+
+/// Matrix like that of a subspace after a restart at a k-point of high symmetry.
+/** Ritz values are on the diagonal, many of them are equal; the new functions are coupled to them by numbers between
+ *  1e-2 and 1e-18 or by zeros. The upper triangle is the one which the solver takes. */
+static std::vector<complex_t>
+random_subspace(int n__)
+{
+    std::vector<complex_t> a(n__ * n__, 0.0);
+    int const num_old = irnd(n__ / 3, n__ - 1);
+    double e{-1};
+    for (int i = 0; i < num_old; i++) {
+        /* groups of equal values, some of them differ in the last digits */
+        if (irnd(0, 2) == 0) {
+            e += rnd(0, 0.2);
+        } else if (irnd(0, 3) == 0) {
+            e += 1e-15 * irnd(0, 3);
+        }
+        a[i + n__ * i] = e;
+    }
+    double const scale = std::pow(10.0, -irnd(2, 18));
+    for (int j = num_old; j < n__; j++) {
+        for (int i = 0; i < j; i++) {
+            complex_t const z = (i < num_old ? scale : 0.1) * complex_t(rnd(), rnd());
+            /* symmetry makes many of them zero */
+            if ((i + j) % 3 == 0) {
+                a[i + n__ * j] = z;
+                a[j + n__ * i] = std::conj(z);
+            }
+        }
+        a[j + n__ * j] = rnd(0, 3);
+    }
+    return a;
+}
+
+/// Repeat large stacks of jobs of random size and order; the answer to a job must always be the same.
+/** Jobs are taken from a pool, so the first answer to a member of the pool can be compared with all later ones bit by bit.
+ *  Large arrays stay on the device: they are compared by small matrices <x|x>. Arrays which do not take part must not
+ *  change. If the library behind the eigen-solver does not repeat its results to the last bit, only the accuracy decides
+ *  and the number of different answers is printed. */
+static void
+stress(Backend& b__, double max_seconds__, int stack__)
+{
+    auto const start = std::chrono::steady_clock::now();
+    auto seconds     = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    };
+    using Answer = std::vector<double>;
+    struct Check
+    {
+        std::map<std::pair<int, int>, Answer> first;
+        int64_t num{0};
+        int64_t num_different{0};
+        double diff{0};
+
+        void
+        operator()(int kind, int id, Answer const& a)
+        {
+            num++;
+            auto r = first.insert({{kind, id}, a});
+            if (!r.second && std::memcmp(a.data(), r.first->second.data(), a.size() * sizeof(double))) {
+                num_different++;
+                diff = std::max(diff, max_diff(a, r.first->second));
+            }
+        }
+    };
+    Check eig, solver;
+
+    /* eigen-value problems: sizes of the subspace of 40 bands and around them, two sizes for the Jacobi method */
+    std::vector<int> const sizes({12, 30, 40, 48, 77, 80, 96, 120, 128, 150, 160, 176, 192});
+    int const pool = 12;
+    struct Matrix
+    {
+        int n;
+        double norm;
+        std::unique_ptr<Pair<complex_t>> a;
+    };
+    std::vector<Matrix> matrices;
+    int max_n{0};
+    for (int n0 : sizes) {
+        for (int i = 0; i < pool; i++) {
+            /* a different size with the same padding */
+            int n  = n0 - i % 3;
+            auto h = i % 2 ? random_subspace(n) : random_hpd(n, n, -0.3 * n);
+            double x{0};
+            for (int c = 0; c < n; c++) {
+                for (int r = 0; r < n; r++) {
+                    x += std::norm(h[r + n * c]);
+                }
+            }
+            matrices.push_back({n, std::sqrt(x), std::make_unique<Pair<complex_t>>(b__, h)});
+            max_n = std::max(max_n, n);
+        }
+    }
+
+    /* small k-points: apply_local, products, Cholesky */
+    std::vector<Sphere_data> spheres;
+    std::vector<int> nvec;
+    std::vector<std::unique_ptr<Pair<complex_t>>> psi;
+    std::vector<std::unique_ptr<Pair<double>>> pot;
+    size_t max_ngk{0};
+    int const max_vec{40};
+    for (int i = 0; i < 24; i++) {
+        spheres.emplace_back(std::array<int, 3>{24 + 3 * (i % 2), 24, i % 3 == 2 ? 30 : 20 + 4 * (i % 3)});
+        auto& s = spheres.back();
+        nvec.push_back(irnd(1, max_vec));
+        psi.push_back(std::make_unique<Pair<complex_t>>(b__, random_vector<complex_t>(s.g.size() * nvec[i])));
+        pot.push_back(std::make_unique<Pair<double>>(b__, random_vector<double>(s.box[0] * s.box[1] * s.box[2])));
+        max_ngk = std::max(max_ngk, s.g.size());
+    }
+    std::vector<double> const kinetic(max_ngk, 0.5);
+
+    /* nobody writes here */
+    std::vector<std::unique_ptr<Pair<double>>> guard;
+    size_t const guard_size = size_t(1) << 17;
+
+    int64_t num_calls{0};
+    int64_t num_info{0};
+    double worst{0};
+    double worst_hpsi{0};
+    int num_guard{0};
+    int largest{0};
+    while (seconds() < max_seconds__) {
+        guard.push_back(std::make_unique<Pair<double>>(b__, random_vector<double>(guard_size)));
+        int const num = irnd(0, 3) ? stack__ : irnd(1, stack__);
+        largest       = std::max(largest, num);
+        {
+            /* mostly one size of the matrix as in the first steps of the solver, else a mixture */
+            int const main = irnd(0, static_cast<int>(sizes.size()) - 1);
+            bool const mix = irnd(0, 3) == 0;
+            std::vector<int> id(num);
+            std::vector<size_t> offset(num);
+            size_t total{0};
+            for (int i = 0; i < num; i++) {
+                int k     = mix ? irnd(0, static_cast<int>(sizes.size()) - 1) : main;
+                id[i]     = pool * k + irnd(0, pool - 1);
+                offset[i] = total;
+                size_t n  = matrices[id[i]].n;
+                total += n * n;
+            }
+            /* eigen-vectors, H * eigen-vectors, residuals */
+            if (3 * total * sizeof(complex_t) < b__.available() / 10 * 8) {
+                Device_array<complex_t> z(b__, total), hz(b__, total), res(b__, total);
+                Device_array<double> zero(b__, max_n);
+                b__.zero(zero.data(), max_n * sizeof(double));
+                std::vector<Copy_job> copy;
+                std::vector<Heevd_job> jobs(num);
+                for (int i = 0; i < num; i++) {
+                    auto& m = matrices[id[i]];
+                    Copy_job c;
+                    c.m   = m.n;
+                    c.src = m.a->d.data();
+                    c.dst = z.data() + offset[i];
+                    c.ld_src = c.ld_dst = m.n;
+                    c.col.resize(m.n);
+                    std::iota(c.col.begin(), c.col.end(), 0);
+                    copy.push_back(c);
+                    jobs[i].n = jobs[i].lda = m.n;
+                    jobs[i].a               = z.data() + offset[i];
+                }
+                b__.copy(copy);
+                b__.heevd(jobs);
+                std::vector<Gemm_job> mult;
+                std::vector<Residual_job> check;
+                for (int i = 0; i < num; i++) {
+                    auto& m = matrices[id[i]];
+                    if (jobs[i].info) {
+                        if (num_info++ < 5) {
+                            std::printf("heevd failed: %s\n", jobs[i].message.c_str());
+                        }
+                        continue;
+                    }
+                    Gemm_job g;
+                    g.m = g.n = g.k = g.lda = g.ldb = g.ldc = m.n;
+                    g.a                                     = m.a->d.data();
+                    g.b                                     = z.data() + offset[i];
+                    g.c                                     = hz.data() + offset[i];
+                    mult.push_back(g);
+                    Residual_job r;
+                    r.m = r.n = r.ld_hpsi = r.ld_spsi = r.ld_res = m.n;
+                    r.hpsi                                       = g.c;
+                    r.spsi                                       = g.b;
+                    r.res                                        = res.data() + offset[i];
+                    r.h_diag = r.o_diag = zero.data();
+                    r.eval              = jobs[i].eval;
+                    check.push_back(r);
+                }
+                b__.gemm(mult);
+                b__.residuals(check);
+                for (int i = 0, j = 0; i < num; i++) {
+                    if (jobs[i].info) {
+                        continue;
+                    }
+                    auto a = jobs[i].eval;
+                    for (double e : check[j].norm) {
+                        double const x = e / matrices[id[i]].norm;
+                        worst          = std::isfinite(x) ? std::max(worst, x) : 1e100;
+                        a.push_back(e);
+                    }
+                    j++;
+                    eig(0, id[i], a);
+                }
+                num_calls++;
+            }
+        }
+        {
+            /* the same k-point several times, each time with its own arrays */
+            std::vector<int> id(num);
+            std::vector<size_t> offset(num);
+            size_t total{0};
+            size_t num_gk{0};
+            for (int i = 0; i < num; i++) {
+                id[i]     = irnd(0, static_cast<int>(spheres.size()) - 1);
+                offset[i] = total;
+                total += spheres[id[i]].g.size() * nvec[id[i]];
+                num_gk += spheres[id[i]].g.size();
+            }
+            size_t const small = static_cast<size_t>(max_vec) * max_vec;
+            if ((total + small * num) * sizeof(complex_t) < b__.available() / 10 * 8) {
+                Device_array<complex_t> hpsi(b__, total), gram(b__, small * num);
+                /* new places for the indices: tables of the backend have to be made again */
+                Device_array<int> index(b__, num_gk);
+                Device_array<double> ekin(b__, max_ngk);
+                ekin.upload(kinetic.data());
+                std::vector<int> all;
+                for (int i : id) {
+                    all.insert(all.end(), spheres[i].index.begin(), spheres[i].index.end());
+                }
+                index.upload(all.data());
+                std::vector<Local_job> local;
+                std::vector<Gemm_job> over;
+                std::vector<Potrf_job> chol;
+                std::vector<Trsm_job> solve;
+                size_t pos{0};
+                for (int i = 0; i < num; i++) {
+                    auto& s       = spheres[id[i]];
+                    int const ngk = s.g.size();
+                    Local_job j;
+                    j.box       = s.box;
+                    j.ngk       = ngk;
+                    j.nvec      = nvec[id[i]];
+                    j.box_index = index.data() + pos;
+                    j.ekin      = ekin.data();
+                    j.v[0]      = pot[id[i]]->d.data();
+                    j.psi       = psi[id[i]]->d.data();
+                    j.hpsi      = hpsi.data() + offset[i];
+                    j.ld_psi = j.ld_hpsi = ngk;
+                    local.push_back(j);
+                    pos += ngk;
+                    Gemm_job g;
+                    g.op_a = 'C';
+                    g.m = g.n = g.ldc = j.nvec;
+                    g.k = g.lda = g.ldb = ngk;
+                    g.a = g.b = j.hpsi;
+                    g.c       = gram.data() + small * i;
+                    over.push_back(g);
+                    Potrf_job p;
+                    p.n = p.lda = j.nvec;
+                    p.a         = g.c;
+                    chol.push_back(p);
+                    Trsm_job t;
+                    t.m = t.ldb = ngk;
+                    t.n = t.ldu = j.nvec;
+                    t.u         = g.c;
+                    t.b         = j.hpsi;
+                    solve.push_back(t);
+                }
+                b__.apply_local(local);
+                b__.gemm(over);
+                std::vector<complex_t> h(small * num);
+                gram.download(h.data());
+                auto compare = [&](int kind) {
+                    for (int i = 0; i < num; i++) {
+                        auto* p = reinterpret_cast<double const*>(&h[small * i]);
+                        solver(kind, id[i], Answer(p, p + 2 * nvec[id[i]] * nvec[id[i]]));
+                    }
+                };
+                compare(0);
+                b__.potrf(chol);
+                b__.trsm(solve);
+                b__.gemm(over);
+                gram.download(h.data());
+                compare(1);
+                for (int i = 0; i < num; i++) {
+                    int const n = nvec[id[i]];
+                    for (int c = 0; c < n; c++) {
+                        for (int r = 0; r < n; r++) {
+                            double const x = std::abs(h[small * i + r + n * c] - (r == c ? 1.0 : 0.0));
+                            worst_hpsi     = std::isfinite(x) ? std::max(worst_hpsi, x) : 1e100;
+                        }
+                    }
+                }
+            }
+        }
+        for (auto& e : guard) {
+            num_guard += std::memcmp(e->get().data(), e->h.data(), guard_size * sizeof(double)) != 0;
+        }
+        if (guard.size() > 16) {
+            std::swap(guard[irnd(0, static_cast<int>(guard.size()) - 1)], guard.back());
+            guard.pop_back();
+        }
+    }
+    auto s = b__.stats();
+    std::printf("%lld stacks with up to %i jobs in %.0f s, %lld eigen-value problems\n", (long long)num_calls, largest,
+                seconds(), (long long)eig.num);
+    std::printf("eigen-solver: %lld matrices were repeated one by one, %lld failed again. %s\n",
+                (long long)s.num_eig_repeated, (long long)s.num_eig_failed, s.first_eig_repeated.c_str());
+    std::printf("eigen-solver: %lld answers differ from the first one, at most by %.2e\n", (long long)eig.num_different,
+                eig.diff);
+    report("stress, failures of heevd", num_info, 0);
+    report("stress, |H z - e z| / |H|", worst, 1e-12);
+    report("stress, heevd compared with the first answer", eig.diff, is_reproducible(b__) ? 0 : 1e-9);
+    report("stress, the other kernels, number of differences", solver.num_different, 0);
+    report("stress, orthogonality after potrf and trsm", worst_hpsi, 1e-6);
+    report("stress, arrays which nobody may touch", num_guard, 0);
+}
+
 /// Time of one H application for a given box, all bands in one job.
 static void
 benchmark(Backend& b__, int n__, int nvec__)
@@ -1638,6 +1957,8 @@ main(int argn, char** argv)
                    {"kpoints=", "(int) number of k-points for --bench (default: 30)"},
                    {"bands=", "(int) number of bands for --bench (default: 60)"},
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
+                   {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
+                   {"stack=", "(int) largest number of jobs in a stack of --stress (default: 1500)"},
                    {"no_tests", "skip the tests"}});
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     sirius::initialize(1);
@@ -1659,6 +1980,9 @@ main(int argn, char** argv)
             auto s = backend->stats();
             std::printf("jobs: %lld, transforms: %lld, launches: %lld, waits: %lld\n", (long long)s.num_jobs,
                         (long long)s.num_fft, (long long)s.num_device_calls, (long long)s.num_waits);
+        }
+        if (args.exist("stress")) {
+            stress(*backend, args.value<double>("stress"), args.value<int>("stack", 1500));
         }
         if (args.exist("bench")) {
             std::vector<int> crystals({1, 8, 32});

@@ -818,8 +818,17 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
     if (batched && env("CUDA_STANDIN_SYEV_REFUSE", 0)) {
         return CUSOLVER_STATUS_INTERNAL_ERROR;
     }
-    int const every = batched ? static_cast<int>(env("CUDA_STANDIN_SYEV_FAIL", 0)) : 0;
+    int const every = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
+    static int64_t num_calls{0};
+    int64_t const call = ++num_calls;
+    /* the host work space belongs to this call until it is done: a mark tells if somebody else has used it */
+    if (host_bytes) {
+        std::memcpy(host_work, &call, sizeof(call));
+    }
     enqueue(h->stream, [=]() {
+        if (host_bytes && std::memcmp(host_work, &call, sizeof(call))) {
+            fail(cudaErrorUnknown, "host work space of a queued eigen-value solver was used by somebody else");
+        }
         std::memset(work, 0xff, work_bytes);
         if (host_bytes) {
             std::memset(host_work, 0xff, host_bytes);
@@ -836,7 +845,7 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
                     break;
                 }
             }
-            if (every && i % every == every - 1) {
+            if (every && (batched ? i : call) % every == every - 1) {
                 std::fill(ai, ai + lda * n, complex_t(1e10, 1e10));
                 info[i] = 1;
                 continue;

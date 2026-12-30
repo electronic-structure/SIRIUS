@@ -1383,6 +1383,15 @@ Crystal::make_result()
 }
 
 void
+Crystal::count_repeat(std::string const& name__, std::string const& reason__)
+{
+    counters_[name__]++;
+    if (!result_.contains("repeated")) {
+        result_["repeated"] = reason__;
+    }
+}
+
+void
 Crystal::finish()
 {
     {
@@ -1453,8 +1462,9 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         };
         try {
             run(list);
-        } catch (std::exception const&) {
+        } catch (std::exception const& e) {
             for (auto c : list) {
+                c->count_repeat("stack_repeated", std::string("the whole stack: ") + e.what());
                 guarded(*c, [&](Crystal& c) { run({&c}); });
             }
         }
@@ -1476,6 +1486,33 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         }
         r.num_steps = itso.num_steps();
         return r;
+    };
+
+    /* An error of the bands is always the error of one crystal. One repetition alone, from new starting functions, tells
+     * if its potential is good and the error came from the stack; it is counted and the first error stays in the result. */
+    auto repeat_alone = [&](Band_request& r) {
+        for (auto c : crystals__) {
+            if (c->bands_.get() != r.crystal) {
+                continue;
+            }
+            c->count_repeat("bands_repeated", r.error);
+            std::vector<Band_request> r1{band_request(*c)};
+            /* the subspace is started again, therefore a few steps more */
+            r1[0].num_steps *= 2;
+            try {
+                initialize_subspace(backend__, r1, max_work__);
+                if (r1[0].error.empty()) {
+                    diagonalize(backend__, r1, max_work__);
+                }
+            } catch (std::exception const& e) {
+                r1[0].error = e.what();
+            }
+            if (r1[0].error.empty()) {
+                r = r1[0];
+            } else {
+                r.error += "; repeated alone: " + r1[0].error;
+            }
+        }
     };
 
     switch (stage__) {
@@ -1538,7 +1575,15 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                 guarded(*c, [&](Crystal& c) { c.bands_->upload(); });
             }
             together(
-                    band_request, [&](std::vector<Band_request>& r) { diagonalize(backend__, r, max_work__); },
+                    band_request,
+                    [&](std::vector<Band_request>& r) {
+                        diagonalize(backend__, r, max_work__);
+                        for (auto& e : r) {
+                            if (!e.error.empty()) {
+                                repeat_alone(e);
+                            }
+                        }
+                    },
                     [](Crystal& c, Band_request const& r) {
                         c.counters_["h_applied"] += r.num_h_applied;
                         c.next(stage_t::host, phase_t::occupancies);

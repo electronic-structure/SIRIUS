@@ -307,7 +307,13 @@ class Stream
         if (e__.crystal->stage() == stage_t::done) {
             std::lock_guard<std::mutex> lock(mutex_done_);
             stats_.num_done++;
-            stats_.num_failed += e__.crystal->result()["status"] == "failed";
+            auto const& r = e__.crystal->result();
+            stats_.num_failed += r["status"] == "failed";
+            if (r.contains("repeated")) {
+                if (!stats_.num_repeated++) {
+                    stats_.first_repeated = e__.crystal->id() + ": " + r["repeated"].get<std::string>();
+                }
+            }
             done_(*e__.crystal);
         }
     }

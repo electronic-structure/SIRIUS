@@ -652,6 +652,15 @@ compute(Options const& o__, std::set<std::string> const& only__)
                           << d.bytes_to_device / n / 1e6 << ", MB to host " << d.bytes_to_host / n / 1e6
                           << "; peak memory " << d.bytes_peak / 1e9 << " GB";
             }
+            /* something was wrong, also if all crystals are fine in the end */
+            if (s.num_repeated) {
+                std::cout << "\nREPEATED after an error: " << s.num_repeated << " crystals, first " << s.first_repeated;
+            }
+            if (s.device.num_eig_repeated || s.device.num_eig_bad_input) {
+                std::cout << "\nEIGEN-SOLVER: " << s.device.num_eig_repeated << " matrices were repeated one by one, "
+                          << s.device.num_eig_failed << " of them failed again, " << s.device.num_eig_bad_input
+                          << " contained infinite numbers or NaNs; first: " << s.device.first_eig_repeated;
+            }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]
                       << " reused" << std::endl;
         }
