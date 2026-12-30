@@ -232,20 +232,29 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
     size_t hist = ctx__.cfg().mixer().max_history();
     /* functions on the fine grid: density, potential, their parts, work arrays; history of the mixer in G-space */
     size_t bytes = nr * sizeof(double) * (12 * nmag + 16) + ng * 16 * (2 * hist * nmag + 20 * nmag);
+    size_t nproj = ctx__.unit_cell().num_ps_atomic_wf().first * (ctx__.hubbard_correction() ? 1 : 0);
+    size_t largest{0};
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto& type = ctx__.unit_cell().atom_type(iat);
         size_t nbf = type.mt_basis_size();
+        nproj += nbf * type.num_atoms();
         if (type.augment()) {
-            bytes += nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
+            size_t q = nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
+            bytes += q;
+            largest = std::max(largest, q);
         }
         bytes += 3 * type.num_atoms() * ng * 16 / 10;
     }
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
         size_t ngk = kset__.get<double>(ik)->num_gkvec();
         size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        bytes += ngk * 16 * (nwf + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
+        /* wave-functions and projectors exist twice: in SIRIUS and packed for the device */
+        bytes += ngk * 16 * (2 * nwf + 2 * nproj + ctx__.unit_cell().num_ps_atomic_wf().first) + ngk * 100;
     }
-    return bytes + (size_t(20) << 20);
+    /* temporary arrays of the augmentation, forces and stress */
+    bytes += largest * nmag;
+    /* measured: tables, small arrays and what the memory pool keeps */
+    return bytes + bytes / 2 + (size_t(30) << 20);
 }
 
 /* ------------------------------------------------- state machine ------------------------------------------------- */
