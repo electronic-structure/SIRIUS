@@ -243,8 +243,12 @@ Augmentation_sum::sum_projectors_deriv(
         mdarray<double, 3> f({lmmax_, n, block_size_});
         mdarray<double, 3> df({lmmax_, n, block_size_});
         std::vector<std::complex<double>> sum;
-        mdarray<double, 2> drlm({lmmax_, 3});
-        std::vector<double> dr(lmmax_);
+        /* derivatives of R_lm over the angles, in the order of (l, m) of this class */
+        std::vector<double> buf(4 * lmmax_, 0);
+        double* dt_lm = buf.data();
+        double* dp_lm = buf.data() + lmmax_;
+        double* dt    = buf.data() + 2 * lmmax_;
+        double* dp    = buf.data() + 3 * lmmax_;
         #pragma omp for schedule(static)
         for (int s0 = 0; s0 < ns; s0 += block_size_) {
             int nsb = std::min(block_size_, ns - s0);
@@ -259,29 +263,39 @@ Augmentation_sum::sum_projectors_deriv(
                     auto* sum_g     = &sum[static_cast<size_t>(3 * n) * (ig - ig0)];
                     auto g          = gvec_.gvec_cart(gvec_index_t::local(gvec_order_[ig]));
                     /* derivative of R_lm times the length of G */
-                    sf::dRlm_dr(lmax_, g, drlm, false);
-                    for (int nu : {0, 1, 2}) {
-                        for (int l = 0; l <= lmax_; l++) {
-                            double sign = ((l + 1) / 2) % 2 ? -1.0 : 1.0;
-                            for (int m = 0; m < 2 * l + 1; m++) {
-                                dr[lm_begin_[l] + m] = sign * drlm(l * l + m, nu);
-                            }
+                    r3::vector<double> dtheta;
+                    r3::vector<double> dphi;
+                    if (sf::dRlm_dr_parts(lmax_, g, dt_lm, dp_lm, dtheta, dphi) == 0) {
+                        std::fill(buf.begin(), buf.end(), 0.0);
+                    }
+                    for (int l = 0; l <= lmax_; l++) {
+                        double sign = ((l + 1) / 2) % 2 ? -1.0 : 1.0;
+                        for (int m = 0; m < 2 * l + 1; m++) {
+                            dt[lm_begin_[l] + m] = sign * dt_lm[l * l + m];
+                            dp[lm_begin_[l] + m] = sign * dp_lm[l * l + m];
                         }
-                        for (int j = 0; j < n; j++) {
-                            double const* fj  = &f(0, j, s);
-                            double const* dfj = &df(0, j, s);
-                            double gnu        = g[nu];
-                            double re{0};
-                            double im{0};
-                            #pragma omp simd reduction(+ : re)
-                            for (int lm = 0; lm < num_even_; lm++) {
-                                re += dr[lm] * fj[lm] + r[lm] * gnu * dfj[lm];
-                            }
-                            #pragma omp simd reduction(+ : im)
-                            for (int lm = num_even_; lm < lmmax_; lm++) {
-                                im += dr[lm] * fj[lm] + r[lm] * gnu * dfj[lm];
-                            }
-                            sum_g[j + n * nu] = std::complex<double>(fourpi * re, fourpi * im);
+                    }
+                    for (int j = 0; j < n; j++) {
+                        double const* fj  = &f(0, j, s);
+                        double const* dfj = &df(0, j, s);
+                        /* three sums over (l, m) which do not depend on the component of the derivative */
+                        double t0{0}, p0{0}, r0{0}, t1{0}, p1{0}, r1{0};
+                        #pragma omp simd reduction(+ : t0, p0, r0)
+                        for (int lm = 0; lm < num_even_; lm++) {
+                            t0 += dt[lm] * fj[lm];
+                            p0 += dp[lm] * fj[lm];
+                            r0 += r[lm] * dfj[lm];
+                        }
+                        #pragma omp simd reduction(+ : t1, p1, r1)
+                        for (int lm = num_even_; lm < lmmax_; lm++) {
+                            t1 += dt[lm] * fj[lm];
+                            p1 += dp[lm] * fj[lm];
+                            r1 += r[lm] * dfj[lm];
+                        }
+                        for (int nu : {0, 1, 2}) {
+                            sum_g[j + n * nu] =
+                                    std::complex<double>(fourpi * (t0 * dtheta[nu] + p0 * dphi[nu] + r0 * g[nu]),
+                                                         fourpi * (t1 * dtheta[nu] + p1 * dphi[nu] + r1 * g[nu]));
                         }
                     }
                 }
