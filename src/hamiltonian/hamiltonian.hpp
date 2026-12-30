@@ -275,6 +275,11 @@ class Hamiltonian_k
         return kp_;
     }
 
+    /// True if only the upper triangle of the first-variational Hamiltonian and overlap has to be set.
+    /** This is sufficient for the LAPACK eigensolver. */
+    bool
+    upper_triangle_only() const;
+
     /// Apply first-variational LAPW Hamiltonian and overlap matrices.
     /** Check the documentation of Hamiltonain::set_fv_h_o() for the expressions of Hamiltonian and overlap
      *  matrices and \ref basis for the definition of the LAPW+lo basis.
@@ -487,6 +492,8 @@ class Hamiltonian_k
      *  \f[
      *   \hat {\bf P} \frac{\alpha^2}{2} \frac{1}{2M_0^2} \hat {\bf P}
      *  \f]
+     *
+     *  If upper_triangle_only() is true, the matrices are not complete below the diagonal.
      */
     void
     set_fv_h_o(int ispn__, la::dmatrix<std::complex<T>>& h__, la::dmatrix<std::complex<T>>& o__) const;
