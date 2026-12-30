@@ -46,7 +46,7 @@
         "atom_types" : ["Fe"],
 
         "atom_files" : {
-            "Fe" : "Fe.pz-spn-kjpaw_psl.0.2.1.UPF.json"
+            "Fe" : "../pseudos/Fe.pz-spn-kjpaw_psl.0.2.1.UPF.json"
         },
 
         "atoms" : {

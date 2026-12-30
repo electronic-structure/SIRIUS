@@ -150,9 +150,9 @@
   "unit_cell": {
     "atom_coordinate_units": "lattice",
     "atom_files": {
-      "Co": "Co.json",
-      "Li": "Li.json",
-      "O": "O.json"
+      "Co": "../pseudos/Co.pbesol-spn-rrkjus_psl.0.3.1.UPF.json",
+      "Li": "../pseudos/Li.pbesol-s-rrkjus_psl.0.2.1.UPF.json",
+      "O": "../pseudos/O.pbesol-n-rrkjus_psl.0.1.UPF.json"
     },
     "atom_types": [
       "Co",

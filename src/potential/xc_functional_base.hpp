@@ -23,6 +23,7 @@
 #endif
 
 #include <string.h>
+#include <algorithm>
 #include <memory>
 #include <map>
 #include <stdexcept>
@@ -34,6 +35,18 @@ namespace sirius {
 
 /// Map from the name of a libxc functional to its id (only functionals known to the compiled libxc).
 extern const std::map<std::string, int> libxc_functionals;
+
+/// Initialize a Libxc functional for evaluation on the CPU.
+/** Since 7.1, Libxc with GPU support runs on the GPU by default and stops if it gets pointers to host memory. */
+inline int
+xc_func_init_host(xc_func_type* func__, int id__, int nspin__)
+{
+#if defined(XC_FLAGS_ON_HOST)
+    return xc_func_init_flags(func__, id__, nspin__, XC_FLAGS_ON_HOST);
+#else
+    return xc_func_init(func__, id__, nspin__);
+#endif
+}
 
 /// Interface class to Libxc.
 class XC_functional_base
@@ -76,9 +89,12 @@ class XC_functional_base
             handler_ = std::make_unique<xc_func_type>();
 
             /* init xc functional handler */
-            if (xc_func_init(handler_.get(), libxc_functionals.at(libxc_name_), ns) != 0) {
-                RTE_THROW("xc_func_init() failed");
+            if (xc_func_init_host(handler_.get(), libxc_functionals.at(libxc_name_), ns) != 0) {
+                RTE_THROW("xc_func_init_host() failed");
             }
+            /* Libxc 7.2 lowered the default density threshold of many functionals to 1e-15, for PBE correlation from
+             * 1e-12. With 1e-15 the SCF may not converge (verification/test07). */
+            set_dens_threshold(std::max(handler_->dens_threshold, 1e-12));
             if (handler_->info->family == XC_FAMILY_MGGA) {
                 // Fermi-hole clipping does not include its chain rule in Libxc's Vxc.
                 xc_func_set_fhc_enforcement(handler_.get(), 0);
@@ -387,8 +403,8 @@ class XC_functional_base
             auto h1 = std::make_unique<xc_func_type>();
 
             /* init xc functional handler */
-            if (xc_func_init(h1.get(), XC_LDA_C_PZ, 2) != 0) {
-                RTE_THROW("xc_func_init() failed");
+            if (xc_func_init_host(h1.get(), XC_LDA_C_PZ, 2) != 0) {
+                RTE_THROW("xc_func_init_host() failed");
             }
 
             xc_lda_exc_vxc(h1.get(), size, &rho[0], e, &vrho[0]);

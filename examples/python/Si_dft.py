@@ -24,7 +24,7 @@ def make_new_ctx(pw_cutoff, gk_cutoff):
 # set lattice vectors
     ctx.unit_cell().set_lattice_vectors(*lat)
 # add atom type
-    ctx.unit_cell().add_atom_type('Si','Si.json')
+    ctx.unit_cell().add_atom_type('Si','../pp-pw/pseudos/Si.pz-n-nc.UPF.json')
 # add atoms
     ctx.unit_cell().add_atom('Si', [0.0,0.0,0.0])
     ctx.unit_cell().add_atom('Si', [0.25,0.25,0.25])

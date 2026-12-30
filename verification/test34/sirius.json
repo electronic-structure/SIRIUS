@@ -54,9 +54,9 @@
         "atom_types" : ["Sr", "V", "O"],
 
         "atom_files" : {
-            "Sr" : "sr_lda_v1.uspp.F.UPF.json",
-            "V"  : "v_lda_v1.4.uspp.F.UPF.json",
-            "O"  : "o_lda_v1.2.uspp.F.UPF.json"
+            "Sr" : "../pseudos/sr_lda_v1.uspp.F.UPF.json",
+            "V"  : "../pseudos/v_lda_v1.4.uspp.F.UPF.json",
+            "O"  : "../pseudos/o_lda_v1.2.uspp.F.UPF.json"
         },
 
         "atoms" : {

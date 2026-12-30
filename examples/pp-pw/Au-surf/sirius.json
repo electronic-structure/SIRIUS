@@ -49,7 +49,7 @@
             "AU"
         ],
         "atom_files" : {
-            "AU" : "Au.json"
+            "AU" : "../pseudos/Au.pbe-nd-van.UPF.json"
         },
         "atoms" : {
             "AU" : [
