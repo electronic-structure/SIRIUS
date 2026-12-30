@@ -79,6 +79,10 @@ struct Crystal_bands::Impl
         std::vector<complex_t> projectors;
         /* <p|psi> of the present wave-functions is known for each spin step */
         std::array<bool, 2> becp_valid{{false, false}};
+        /* wave-functions were computed by the solver for the present geometry, therefore they are S-orthonormal */
+        std::array<bool, 2> orthonormal{{false, false}};
+        /* how many times orthogonalization of these wave-functions was skipped */
+        std::array<int, 2> num_reused{{0, 0}};
         /* coupling matrices for each spin step; the first pass writes to all rows, the second one adds */
         std::array<std::vector<Block>, 2> pass1;
         std::array<std::vector<Block>, 2> pass2;
@@ -106,6 +110,17 @@ struct Crystal_bands::Impl
 
     bool has_potential{false};
     bool has_wave_functions{false};
+
+    /// Must be called when wave-functions, atoms or lattice have changed.
+    void
+    invalidate_projections()
+    {
+        for (auto& e : k) {
+            e.becp_valid  = {{false, false}};
+            e.orthonormal = {{false, false}};
+            e.num_reused  = {{0, 0}};
+        }
+    }
 
     Impl(Backend& backend__, Simulation_context& ctx__, K_point_set& kset__);
 
