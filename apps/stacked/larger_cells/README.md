@@ -44,7 +44,8 @@ with a time in all ways count**, nothing is scaled; the others are named with th
 A short list has a start and a tail in which the GPU is not full, a long one has not. They are in the time and are also printed; half
 of what they cost is in the error. For sirius.scf the error has the spread of the processes and the time in which not all of them
 work. If there is time left, the list of the class is calculated again in another order, 0.7 of the difference is in the error too
-(the deviation of one run, estimated from two), and with one stack (`--stacks=1`).
+(the deviation of one run, estimated from two), with one stack (`--stacks=1`),
+and the classes 9-16 and 24-60 with the open stack (`--open_stack=yes`, not the default), with the difference of the energies.
 
 Five crystals have hundreds of k-points: one iteration of sirius.scf takes so long that there is no time for it. They have a coarser
 grid **in all programs** (`GRIDS` in `larger_cells.py`), marked with * in the table: CrRh2Se4 and F8Mg2Sr2 6x6x4, Al8Mn4Sc 5x5x4,

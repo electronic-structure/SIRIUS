@@ -39,6 +39,8 @@ CLASSES = {"small": ((2, 8, 4, 8, 8), (9, 16, 4, 8, 8)), "large": ((17, 23, 4, 4
 # calculate these crystals with a coarser grid, which has 1/4 to 1/8 of the k-points; what else is large in them stays
 GRIDS = {"CrRh2Se4": [6, 6, 4], "F8Mg2Sr2": [6, 6, 4], "Al8Mn4Sc": [5, 5, 4], "Cr2Mn2O12Y4": [4, 4, 3],
          "In8Lu10Ni4": [3, 2, 6]}
+# classes which are also calculated with --open_stack=yes, if there is time
+OPEN = ("09-16", "24-60")
 # seconds of the device for copies of one crystal and for the crystals of a class together in sirius.stream. The first number
 # is that of the same work in sirius.scf: it is less in sirius.stream if it is faster
 STACK, MIXTURE = 35, 70
@@ -438,7 +440,7 @@ def run_sizes(gpu, name, jobs, seconds):
     - each crystal alone in several sirius.scf, which all calculate it at the same time, and in one,
     - each crystal in sirius.stream: a list of copies of it,
     - all crystals of the class with a time in these ways in sirius.stream, the same number of copies of each.
-    Then, while there is time, the last one again and with one stack. False: a trial has failed"""
+    Then, while there is time, the last one again, with one stack and with the open stack. False: a trial has failed"""
     end = time.time() + seconds
     good = trials(gpu, jobs)
     if () not in good or not {0, 1} & set(good):
@@ -511,9 +513,9 @@ def run_sizes(gpu, name, jobs, seconds):
             # random, because a list of a real project has no order
             random.Random(2).shuffle(todo)
             again.append((name, todo, mixture(name, todo, "stream", limit)))
-    for key, options in (("stream_2", ()), ("stream_1", ("--stacks=1",))):
+    for key, options in (("stream_2", ()), ("stream_1", ("--stacks=1",)), ("stream_open", ("--open_stack=yes",))):
         for name, todo, t in again:
-            if gpu.stopped != "stopped" and plan.end - time.time() > 1.4 * t + 5:
+            if (key != "stream_open" or name in OPEN) and gpu.stopped != "stopped" and plan.end - time.time() > 1.4 * t + 5:
                 # another order: it shows the error together with the first run
                 mixture(name, todo[::-1] if key == "stream_2" else todo, key, plan.end - time.time() - 3, *options)
     return len(good) == 3 or number("GH200_CELLS_PROCESSES", 2) == 1
@@ -1000,7 +1002,7 @@ def sizes_table(work):
         c = json.load(open("%s/%s/class" % (base, name)))
         c["scf"] = {n: {k: work_scf("%s/%s/scf_%i/%s" % (base, name, n, k)) for k, _, _ in c["crystals"]} for n in c["ways"]}
         c["stack"] = {k: work_stream("%s/%s/stack/%s" % (base, name, k)) for k, _, _ in c["crystals"]}
-        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ("stream", "stream_2", "stream_1")}
+        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ("stream", "stream_2", "stream_1", "stream_open")}
         data[name] = c
     print("\nThe same crystals, settings and SCF iterations in both programs, first geometry, two spins; GPU-s: seconds of the GPU for")
     print("one SCF iteration, the first one included, +- %. sirius.stream: a list of copies of one crystal, all seconds from the first")
@@ -1051,7 +1053,7 @@ def sizes_table(work):
     print("%-5s %-26s %8s %-14s %8s %6s %5s %6s %-13s %8s" % ("", "", "GPU-s", "", "/ hour", "SCF it.", "%", "W", "SCF its.", "runs"))
     for name in names:
         c = data[name]
-        s, again, one = [c["all"][x] for x in ("stream", "stream_2", "stream_1")]
+        s, again, one, opened = [c["all"][x] for x in ("stream", "stream_2", "stream_1", "stream_open")]
         used = [k for k, _, _ in c["crystals"] if c["best"].get(k)]
         note.append("%s atoms: %i of %i crystals have a time in all ways" % (name, len(used), len(c["crystals"])))
         if len(used) < min(4, len(c["crystals"])):
@@ -1065,7 +1067,8 @@ def sizes_table(work):
         if again and again["per"]:
             # the same list in another order: the deviation of a single run, which follows from two of them
             error = (error ** 2 + 0.5 * (again["per"] / s["per"] - 1) ** 2) ** 0.5
-        for x, program, e in ((s, "sirius.stream", error), (again, "  again, other order", None), (one, "sirius.stream, stacks=1", None)):
+        for x, program, e in ((s, "sirius.stream", error), (again, "  again, other order", None),
+                              (one, "sirius.stream, stacks=1", None), (opened, "  open_stack=yes", None)):
             if x and x["per"]:
                 e = x["error"] if e is None else e
                 hour = None if x["cut"] else 3600 / (x["per"] * x["its"] / x["num"])
@@ -1077,6 +1080,18 @@ def sizes_table(work):
                              ("; NOT FINISHED" if x["cut"] else ""), x["info"]["host"]])
                 if x["calls"]:
                     calls.append((name, program.strip(), x["calls"]))
+        if s["calls"] and one and one["calls"] and not s["cut"] and not one["cut"]:
+            # the same work: 1 if calls of two stacks at once do not slow each other down, 2 if they gain nothing
+            b = dict(one["calls"])
+            calls.append((name, "  two stacks / one", [(k, t / b[k]) for k, t in s["calls"] if b.get(k)]))
+        if opened:
+            a, b = ({x["id"]: x for x in read("%s/%s/%s/out.jsonl" % (base, name, y))} for y in ("stream", "stream_open"))
+            same = [k for k in a if k in b and "energy" in a[k] and "energy" in b[k] and a[k]["num_scf_steps"] == b[k]["num_scf_steps"]]
+            d = {k: abs(a[k]["energy"] - b[k]["energy"]) for k in same}
+            bad = sorted((k for k in same if d[k] > LIMITS[0]), key=lambda k: -d[k])
+            note.append("%s atoms, open stack: %i crystals with the same number of SCF iterations, largest difference of the energy "
+                        "%.1e Ha%s" % (name, len(same), max(d.values()) if d else 0,
+                                       ", above %.0e: %s" % (LIMITS[0], ", ".join("%s %.1e" % (k, d[k]) for k in bad)) if bad else ""))
         stacks = sum(n * c["stack"][k]["per"] for k, n in steps.items()) / total
         rows[0][6] += "; %.3f from the lists of one crystal" % stacks
         scf = []
@@ -1116,7 +1131,8 @@ def sizes_table(work):
           "  the NUMA node")
     if calls:
         kinds = [k for k in dict.fromkeys(k for _, _, x in calls for k, _ in x)]
-        print("\nGPU-s for one SCF iteration by kind of call in sirius.stream, sum over the stacks; between: a stack has no work on the GPU")
+        print("\nGPU-s for one SCF iteration by kind of call in sirius.stream, sum over the stacks; between: a stack has no work on the GPU;\n"
+              "two stacks / one: 1 if calls of both at once do not slow each other down, 2 if they gain nothing")
         print("%-5s %-24s" % ("atoms", "") + "".join(" %11s" % k for k in kinds))
         for name, program, x in calls:
             print("%-5s %-24s" % (name, program) + "".join(" %11s" % text(dict(x).get(k), "%.4f") for k in kinds))
