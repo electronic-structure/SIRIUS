@@ -740,30 +740,42 @@ Stress::calc_stress_ewald()
     auto& uc = ctx_.unit_cell();
 
     int ig0 = ctx_.gvec().skip_g0();
-    for (int igloc = ig0; igloc < ctx_.gvec().count(); igloc++) {
-        int ig = ctx_.gvec().offset() + igloc;
+    /* sums of blocks of G-vectors are added in their order: the result does not depend on the number of threads */
+    int const block_size{1024};
+    int const num_blocks = (ctx_.gvec().count() + block_size - 1) / block_size;
+    std::vector<r3::matrix<double>> sum(num_blocks);
+    #pragma omp parallel for schedule(static)
+    for (int ib = 0; ib < num_blocks; ib++) {
+        auto& s = sum[ib];
+        for (int igloc = std::max(ig0, ib * block_size); igloc < std::min(ctx_.gvec().count(), (ib + 1) * block_size);
+             igloc++) {
+            int ig = ctx_.gvec().offset() + igloc;
 
-        auto G          = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
-        double g2       = std::pow(G.length(), 2);
-        double g2lambda = g2 / 4.0 / lambda;
+            auto G          = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
+            double g2       = std::pow(G.length(), 2);
+            double g2lambda = g2 / 4.0 / lambda;
 
-        std::complex<double> rho(0, 0);
+            std::complex<double> rho(0, 0);
 
-        for (int ia = 0; ia < uc.num_atoms(); ia++) {
-            rho += ctx_.gvec_phase_factor(ig, ia) * static_cast<double>(uc.atom(ia).zn());
-        }
+            for (int ia = 0; ia < uc.num_atoms(); ia++) {
+                rho += ctx_.gvec_phase_factor(ig, ia) * static_cast<double>(uc.atom(ia).zn());
+            }
 
-        double a1 = twopi * std::pow(std::abs(rho) / uc.omega(), 2) * std::exp(-g2lambda) / g2;
+            double a1 = twopi * std::pow(std::abs(rho) / uc.omega(), 2) * std::exp(-g2lambda) / g2;
 
-        for (int mu : {0, 1, 2}) {
-            for (int nu : {0, 1, 2}) {
-                stress_ewald_(mu, nu) += a1 * G[mu] * G[nu] * 2 * (g2lambda + 1) / g2;
+            for (int mu : {0, 1, 2}) {
+                for (int nu : {0, 1, 2}) {
+                    s(mu, nu) += a1 * G[mu] * G[nu] * 2 * (g2lambda + 1) / g2;
+                }
+            }
+
+            for (int mu : {0, 1, 2}) {
+                s(mu, mu) -= a1;
             }
         }
-
-        for (int mu : {0, 1, 2}) {
-            stress_ewald_(mu, mu) -= a1;
-        }
+    }
+    for (auto const& s : sum) {
+        stress_ewald_ += s;
     }
 
     if (ctx_.gvec().reduced()) {

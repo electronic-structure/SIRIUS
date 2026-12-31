@@ -11,6 +11,8 @@
  *  \brief Generate PAW potential.
  */
 
+#include <exception>
+
 #include "potential.hpp"
 #include "symmetry/symmetrize_mt_function.hpp"
 
@@ -129,51 +131,79 @@ Potential::generate_PAW_effective_potential(Density const& density)
     bool const find_equivalent = use_equivalent_points_ && ctx_.use_symmetry() && comm_.size() == 1 &&
                                  ctx_.num_mag_dims() != 3 && ctx_.cfg().settings().sht_coverage() == 0 &&
                                  !ctx_.cb().external_xc_;
-    /* atoms for which the potential was computed and their Hartree energies */
-    std::vector<std::pair<int, double>> done;
+    /* for each atom: the atom from which the potential is taken and the operation, or the atom itself */
+    std::vector<std::array<int, 3>> source;
+    /* atoms for which the potential is computed, and Hartree energies of the all-electron and of the pseudo part */
+    std::vector<int> todo;
+    std::vector<std::array<double, 2>> energy;
     /* Take the potential from an equivalent atom: XC on the angular grid is the most expensive part. */
-    auto copy_from_equivalent = [&](int ja, std::vector<Flm const*> const& ae, std::vector<Flm const*> const& ps) {
+    auto find_source = [&](int ja, std::vector<Flm const*> const& ae, std::vector<Flm const*> const& ps) {
         auto const& sym = unit_cell_.symmetry();
-        for (auto [ia, e] : done) {
-            int const isym = find_operation(sym, ia, ja);
+        for (int i = 0; i < static_cast<int>(todo.size()); i++) {
+            int const isym = find_operation(sym, todo[i], ja);
             if (isym < 0) {
                 continue;
             }
             auto const& rotm = ctx_.rotm_rlm()[isym];
-            auto rho_ae      = density.paw_ae_density(ia);
-            auto rho_ps      = density.paw_ps_density(ia);
+            auto rho_ae      = density.paw_ae_density(todo[i]);
+            auto rho_ps      = density.paw_ps_density(todo[i]);
             bool equal{true};
-            auto sign = [&](int j) { return j ? sym[isym].spin_rotation(2, 2) : 1.0; };
             for (int j = 0; j < static_cast<int>(ae.size()) && equal; j++) {
-                equal = is_equal(*ae[j], rotate(rotm, sign(j), *rho_ae[j])) &&
-                        is_equal(*ps[j], rotate(rotm, sign(j), *rho_ps[j]));
+                double const s = j ? sym[isym].spin_rotation(2, 2) : 1.0;
+                equal = is_equal(*ae[j], rotate(rotm, s, *rho_ae[j])) && is_equal(*ps[j], rotate(rotm, s, *rho_ps[j]));
             }
-            if (!equal) {
-                continue;
+            if (equal) {
+                source.push_back({ja, i, isym});
+                return true;
             }
-            for (int j = 0; j < static_cast<int>(ae.size()); j++) {
-                auto& v_ae = paw_potential_->ae_component(j);
-                auto& v_ps = paw_potential_->ps_component(j);
-                v_ae[ja] += rotate(rotm, sign(j), v_ae[ia]);
-                v_ps[ja] += rotate(rotm, sign(j), v_ps[ia]);
-            }
-            (*paw_ae_exc_)[ja] += rotate(rotm, 1, (*paw_ae_exc_)[ia]);
-            (*paw_ps_exc_)[ja] += rotate(rotm, 1, (*paw_ps_exc_)[ia]);
-            paw_hartree_total_energy_ += e;
-            return true;
         }
         return false;
     };
     for (auto it : unit_cell_.spl_num_paw_atoms()) {
-        auto ia     = unit_cell_.paw_atom_index(it.i);
-        auto rho_ae = density.paw_ae_density(ia);
-        auto rho_ps = density.paw_ps_density(ia);
-        if (find_equivalent && copy_from_equivalent(ia, rho_ae, rho_ps)) {
+        int ia = unit_cell_.paw_atom_index(it.i);
+        if (find_equivalent && find_source(ia, density.paw_ae_density(ia), density.paw_ps_density(ia))) {
             continue;
         }
-        double const e = calc_PAW_local_potential(ia, rho_ae, rho_ps);
-        paw_hartree_total_energy_ += e;
-        done.emplace_back(ia, e);
+        source.push_back({ia, static_cast<int>(todo.size()), -1});
+        todo.push_back(ia);
+    }
+    energy.resize(todo.size());
+    std::exception_ptr error;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < 2 * static_cast<int>(todo.size()); i++) {
+        int const ia = todo[i / 2];
+        try {
+            energy[i / 2][i % 2] = calc_PAW_local_potential(typename atom_index_t::global(ia), i % 2 == 0,
+                                                            i % 2 ? density.paw_ps_density(ia)
+                                                                  : density.paw_ae_density(ia));
+        } catch (...) {
+            #pragma omp critical(paw_potential_error)
+            error = std::current_exception();
+        }
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < static_cast<int>(source.size()); i++) {
+        auto [ja, is, isym] = source[i];
+        if (isym < 0) {
+            continue;
+        }
+        int const ia     = todo[is];
+        auto const& rotm = ctx_.rotm_rlm()[isym];
+        for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
+            double const s = j ? unit_cell_.symmetry()[isym].spin_rotation(2, 2) : 1.0;
+            auto& v_ae     = paw_potential_->ae_component(j);
+            auto& v_ps     = paw_potential_->ps_component(j);
+            v_ae[ja] += rotate(rotm, s, v_ae[ia]);
+            v_ps[ja] += rotate(rotm, s, v_ps[ia]);
+        }
+        (*paw_ae_exc_)[ja] += rotate(rotm, 1, (*paw_ae_exc_)[ia]);
+        (*paw_ps_exc_)[ja] += rotate(rotm, 1, (*paw_ps_exc_)[ia]);
+    }
+    for (auto const& e : source) {
+        paw_hartree_total_energy_ += energy[e[1]][0] - energy[e[1]][1];
     }
     comm_.allreduce(&paw_hartree_total_energy_, 1);
 
@@ -322,41 +352,33 @@ Potential::calc_PAW_hartree_potential(Atom const& atom__, Flm const& rho__, Flm&
 }
 
 double
-Potential::calc_PAW_local_potential(typename atom_index_t::global ia__, std::vector<Flm const*> ae_density__,
-                                    std::vector<Flm const*> ps_density__)
+Potential::calc_PAW_local_potential(typename atom_index_t::global ia__, bool ae__, std::vector<Flm const*> density__)
 {
     auto& atom = unit_cell_.atom(ia__);
 
+    auto component = [&](int i) -> Flm& {
+        return ae__ ? paw_potential_->ae_component(i)[ia__] : paw_potential_->ps_component(i)[ia__];
+    };
+
     /* calculation of XC potential */
-    auto& ps_core = atom.type().ps_core_charge_density();
-    auto& ae_core = atom.type().paw_ae_core_charge_density();
-
-    auto& rgrid = atom.type().radial_grid();
-    int l_max   = 2 * atom.type().indexr().lmax();
-
-    std::vector<Flm> vxc;
-    for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
-        vxc.emplace_back(sf::lmmax(l_max), rgrid);
-    }
-
     if (!ctx_.cb().external_xc_) {
-        sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, ae_density__, ae_core, vxc,
-                          (*paw_ae_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl());
-        for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
-            paw_potential_->ae_component(i)[ia__] += vxc[i];
-        }
+        auto& core  = ae__ ? atom.type().paw_ae_core_charge_density() : atom.type().ps_core_charge_density();
+        auto& exc   = ae__ ? (*paw_ae_exc_)[ia__] : (*paw_ps_exc_)[ia__];
+        auto& rgrid = atom.type().radial_grid();
+        int l_max   = 2 * atom.type().indexr().lmax();
 
-        sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, ps_density__, ps_core, vxc,
-                          (*paw_ps_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl());
+        std::vector<Flm> vxc;
+        for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
+            vxc.emplace_back(sf::lmmax(l_max), rgrid);
+        }
+        sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, density__, core, vxc, exc,
+                          ctx_.cfg().settings().xc_use_lapl());
         for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
-            paw_potential_->ps_component(i)[ia__] += vxc[i];
+            component(i) += vxc[i];
         }
     }
 
-    auto eha = calc_PAW_hartree_potential(atom, *ae_density__[0], paw_potential_->ae_component(0)[ia__]) -
-               calc_PAW_hartree_potential(atom, *ps_density__[0], paw_potential_->ps_component(0)[ia__]);
-
-    return eha;
+    return calc_PAW_hartree_potential(atom, *density__[0], component(0));
 }
 
 void

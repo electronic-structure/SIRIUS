@@ -185,11 +185,10 @@ class Potential : public Field4D
     void
     init_PAW();
 
-    /// Calculate PAW potential for a given atom.
-    /** \return Hartree energy contribution. */
+    /// Calculate the all-electron or the pseudo part of the PAW potential for a given atom.
+    /** \return Hartree energy of this part. */
     double
-    calc_PAW_local_potential(typename atom_index_t::global ia__, std::vector<Flm const*> ae_density,
-                             std::vector<Flm const*> ps_density);
+    calc_PAW_local_potential(typename atom_index_t::global ia__, bool ae__, std::vector<Flm const*> density__);
 
     void
     calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double, 3>& d_mtrx_paw__);

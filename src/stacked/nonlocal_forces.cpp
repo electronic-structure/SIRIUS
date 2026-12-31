@@ -177,8 +177,8 @@ Crystal_bands::nonlocal_forces_stress(Potential const& potential__, mdarray<doub
     }
 
     int const nb{256};
-    /* group of projectors which is treated together */
-    int const max_group{64};
+    /* projectors which are treated together: the matrix product copies the wave-functions once for each group */
+    int const max_group{192};
 
     forces__ = mdarray<double, 2>({3, uc.num_atoms()});
     stress__ = mdarray<double, 2>({9, uc.num_atoms()});

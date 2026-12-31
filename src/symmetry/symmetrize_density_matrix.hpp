@@ -291,14 +291,14 @@ symmetrize_density_matrix(Unit_cell const& uc__, std::vector<std::vector<mdarray
 
     density_matrix_t dm_sym(uc__, num_mag_comp__);
 
-    for (int i = 0; i < sym.size(); i++) {
-        auto& spin_rot_su2 = sym[i].spin_rotation_su2;
-
-        for (int ia = 0; ia < uc__.num_atoms(); ia++) {
-            int ja = sym[i].spg_op.sym_atom[ia];
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int ja = 0; ja < uc__.num_atoms(); ja++) {
+        for (int i = 0; i < sym.size(); i++) {
+            /* the operation moves atom ia to atom ja */
+            int ia = sym[i].spg_op.inv_sym_atom[ja];
 
             sirius::apply_symmetry_to_density_matrix(dm__[ia], uc__.atom(ia).type().indexb(), num_mag_comp__, rotm__[i],
-                                                     spin_rot_su2, dm_sym[ja]);
+                                                     sym[i].spin_rotation_su2, dm_sym[ja]);
         }
     }
 
