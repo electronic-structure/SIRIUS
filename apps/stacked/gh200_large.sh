@@ -40,14 +40,14 @@ Environment variables:
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
   GH200_CELLS_SECONDS         time for each of the runs (default: what GH200_MINUTES leaves, 900 without it). Each part needs
-                              about 25 minutes for a time of each crystal in each way
+                              25 to 29 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)
   GH200_CELLS_COPIES          copies of a cell at once (default: 3)
   GH200_CELLS_PROCESSES       processes of sirius.scf at once in the classes (default: 8, 8, 4 and 3)
   GH200_CELLS_LARGE           crystals in the class of 24 to 60 atoms (default: 3)
-  GH200_CELLS_LIMIT           SCF iterations of each crystal in the classes (default: 10, 8, 6 and 5)
+  GH200_CELLS_LIMIT           SCF iterations of each crystal in the classes (default: 8, 8, 6 and 5)
   GH200_CELLS_STACK           copies of a crystal in sirius.stream (default: from the time of sirius.scf)
   GH200_CELLS_MIXTURE         copies of each crystal in the list with all of a class (default: from the times of the copies)
   GH200_CELLS_ITERATIONS      SCF iterations of the cells after the first one (default: 4)

@@ -31,17 +31,17 @@ import time
 
 # the runs of each part and their shares of the time
 PARTS = {"": "small large check cells", "1": "small check", "2": "large cells"}
-SHARES = {"small": 4.0, "large": 3.2, "check": 1.0, "cells": 2.2}
+SHARES = {"small": 4.0, "large": 4.0, "check": 0.7, "cells": 2.2}
 # classes of the runs "small" and "large": smallest and largest number of atoms, crystals, processes of sirius.scf at once,
 # number of SCF iterations of each calculation
-CLASSES = {"small": ((2, 8, 4, 8, 10), (9, 16, 4, 8, 8)), "large": ((17, 23, 4, 4, 6), (24, 60, 3, 3, 5))}
+CLASSES = {"small": ((2, 8, 4, 8, 8), (9, 16, 4, 8, 8)), "large": ((17, 23, 4, 4, 6), (24, 60, 3, 3, 5))}
 # hundreds of k-points: one SCF iteration of sirius.scf needs so long that there would be no time for it. All programs
 # calculate these crystals with a coarser grid, which has 1/4 to 1/8 of the k-points; what else is large in them stays
 GRIDS = {"CrRh2Se4": [6, 6, 4], "F8Mg2Sr2": [6, 6, 4], "Al8Mn4Sc": [5, 5, 4], "Cr2Mn2O12Y4": [4, 4, 3],
          "In8Lu10Ni4": [3, 2, 6]}
 # seconds of the device for copies of one crystal and for the crystals of a class together in sirius.stream. The first number
 # is that of the same work in sirius.scf: it is less in sirius.stream if it is faster
-STACK, MIXTURE = 50, 75
+STACK, MIXTURE = 35, 70
 # a sirius.scf is not started again after so many failures without a success between them
 FAILURES = 3
 # largest number of seconds for each of the trials before the long runs
@@ -421,14 +421,14 @@ def copies_of(d, num, most):
 
 
 class Plan:
-    """Seconds for each step: a step can take two times its share of what is left, what it does not need is for the others."""
+    """Seconds for each step: a step can take some times its share of what is left, what it does not need is for the others."""
 
     def __init__(self, seconds, shares):
         self.end, self.shares = time.time() + seconds, float(shares)
 
-    def turn(self, share):
+    def turn(self, share, times=2):
         left = self.end - time.time()
-        r = min(left, 2 * left * share / max(share, self.shares))
+        r = min(left, times * left * share / max(share, self.shares))
         self.shares -= share
         return max(1, r)
 
@@ -476,7 +476,8 @@ def run_sizes(gpu, name, jobs, seconds):
         times = {}
         for n, share in zip(ways, (1.5, 1) if len(ways) > 1 else (2.5,)):
             for d in here:
-                limit = plan.turn(share)
+                # a crystal without a time in the first way is lost for all others
+                limit = plan.turn(share, 3 if n == ways[0] else 2)
                 if gpu.stopped == "stopped" or n != ways[0] and not times.get(d["id"]):
                     continue  # it has no time in the way before
                 gpu.stopped, t0 = "", time.time()
@@ -1062,8 +1063,8 @@ def sizes_table(work):
         total = float(sum(steps.values())) or 1.0
         rows, error = [], s["error"]
         if again and again["per"]:
-            # the same list in another order
-            error = (error ** 2 + (0.5 * (again["per"] / s["per"] - 1)) ** 2) ** 0.5
+            # the same list in another order: the deviation of a single run, which follows from two of them
+            error = (error ** 2 + 0.5 * (again["per"] / s["per"] - 1) ** 2) ** 0.5
         for x, program, e in ((s, "sirius.stream", error), (again, "  again, other order", None), (one, "sirius.stream, stacks=1", None)):
             if x and x["per"]:
                 e = x["error"] if e is None else e
@@ -1104,7 +1105,7 @@ def sizes_table(work):
                 gains[0], gains[1], more, host_text(host)))
     print("  <: the faster way to use sirius.scf; gain: sirius.stream (default settings) against it\n"
           "  sirius.stream: all seconds with work of the GPU, start and tail of the list included, which a long list does not have: lost is\n"
-          "  their part without crystals, half of it is in the error, and half of the difference to the run in another order\n"
+          "  their part without crystals, half of it is in the error, and 0.7 of the difference to the run in another order\n"
           "  sirius.scf: from the begin of the first to the end of the last SCF iteration, without the start of the program; error: spread of\n"
           "  the processes, and half of the time in which not all of them work\n"
           "  SCF runs: sirius.stream while the GPU works; sirius.scf with start, forces and stress\n"

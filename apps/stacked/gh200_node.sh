@@ -16,7 +16,7 @@ First, side by side, each with its own GPU, host cores, memory, MPS server and f
   module 0      gh200_first_run.sh
   module 1      gh200_compare.sh with sirius.stream and 16 processes of sirius.scf, then gh200_stress.sh (8 minutes)
   module 2      gh200_large.sh, part 1: sirius.stream and sirius.scf for crystals with 2 to 16 atoms (25 minutes)
-  module 3      gh200_large.sh, part 2: 17 to 60 atoms, and the cells of GH200_CELLS_DIR (25 minutes)
+  module 3      gh200_large.sh, part 2: 17 to 60 atoms, and the cells of GH200_CELLS_DIR (29 minutes)
                 Without this script modules 2 and 3: gh200_compare.sh with 8 and with 32 processes of sirius.scf
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
@@ -37,7 +37,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)
   GH200_SIZES_MINUTES   time for part 1 (default: 25)
-  GH200_LARGE_MINUTES   time for part 2 (default: 25)
+  GH200_LARGE_MINUTES   time for part 2 (default: 29)
   GH200_NODE_SECONDS    time of each of the three runs with the long list (default: 240)
   GH200_NODE_MINUTES    time for everything (default: 45): the runs with the long list take what the first part has left, if
                         this is not enough for three of them there is no open stack
@@ -59,7 +59,7 @@ log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
 part_minutes="${GH200_PART_MINUTES:-15}"
 large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
 # of part 1 and part 2
-large_minutes=("${GH200_SIZES_MINUTES:-25}" "${GH200_LARGE_MINUTES:-25}")
+large_minutes=("${GH200_SIZES_MINUTES:-25}" "${GH200_LARGE_MINUTES:-29}")
 seconds="${GH200_NODE_SECONDS:-240}"
 node_minutes="${GH200_NODE_MINUTES:-45}"
 crystals="${GH200_NODE_CRYSTALS:-16384}"
