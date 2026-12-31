@@ -15,7 +15,7 @@ help_text="All four modules of a node with GH200: a node hour costs the same if 
 First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
   module 0      gh200_first_run.sh
   module 1      gh200_compare.sh with sirius.stream and 16 processes of sirius.scf, then gh200_stress.sh (8 minutes)
-  module 2      gh200_large.sh, part 1: sirius.stream and sirius.scf by the size of the crystal, 2 to 60 atoms (15 minutes)
+  module 2      gh200_large.sh, part 1: sirius.stream and sirius.scf by the size of the crystal, 2 to 60 atoms (25 minutes)
   module 3      gh200_large.sh, part 2: the cells of GH200_CELLS_DIR (15 minutes), nothing without this folder
                 Without this script modules 2 and 3: gh200_compare.sh with 8 and with 32 processes of sirius.scf
 The comparison is printed when all are ready. Then a long list of the same crystals:
@@ -33,7 +33,8 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 15)
   GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)
-  GH200_LARGE_MINUTES   time for it (default: 15)
+  GH200_SIZES_MINUTES   time for part 1 (default: 25)
+  GH200_LARGE_MINUTES   time for part 2 (default: 15)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
@@ -52,7 +53,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
 part_minutes="${GH200_PART_MINUTES:-15}"
 large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
-large_minutes="${GH200_LARGE_MINUTES:-15}"
+# of part 1 and part 2
+large_minutes=("${GH200_SIZES_MINUTES:-25}" "${GH200_LARGE_MINUTES:-15}")
 seconds="${GH200_NODE_SECONDS:-240}"
 crystals="${GH200_NODE_CRYSTALS:-16384}"
 first_run="${GH200_FIRST_RUN:-1}"
@@ -69,7 +71,7 @@ stop() {
     echo "gh200_node.sh can't start: $*" >&2
     exit 1
 }
-for x in "$part_minutes" "$large_minutes" "$seconds" "$crystals" "$first_run"; do
+for x in "$part_minutes" "${large_minutes[@]}" "$seconds" "$crystals" "$first_run"; do
     case "$x" in "" | *[!0-9]*) stop "'$x' is not a number" ;; esac
 done
 for x in python3 taskset timeout nvidia-smi; do
@@ -286,7 +288,7 @@ for m in 0 1 2 3; do
         CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part0" \
             taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part0.log" > "$work/part$m.screen" 2>&1 &
     elif [ $m -gt 1 ] && [ -f "$large" ]; then
-        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" GH200_PART=$((m - 1)) GH200_MINUTES="$large_minutes" \
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" GH200_PART=$((m - 1)) GH200_MINUTES="${large_minutes[m - 2]}" \
             SIRIUS_STREAM="$stream" taskset -c "${cores[m]}" bash "$large" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
     elif [ $m = 1 ] && [ "$first_run" = 1 ]; then
         # problems of the first script do not stop the second one, which takes the test program of module 0

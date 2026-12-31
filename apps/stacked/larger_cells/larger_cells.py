@@ -32,8 +32,17 @@ import time
 # the runs of each part
 PARTS = {"": "sizes cells", "1": "sizes", "2": "cells"}
 # classes of the run "sizes": smallest and largest number of atoms, crystals, processes of sirius.scf at once, copies of each
-# crystal for sirius.stream, largest number of SCF iterations, share of the time
-CLASSES = ((2, 8, 4, 8, 500, 10, 2), (9, 16, 4, 8, 200, 8, 3), (17, 23, 4, 4, 100, 6, 4), (24, 60, 3, 3, 30, 5, 4))
+# crystal for sirius.stream, largest number of SCF iterations, shares of the time for the runs in the order of WAYS
+# one share is about 10 s, sirius.scf starts in 6 s or more
+CLASSES = ((2, 8, 4, 8, 500, 10, (3, 3, 8, 8)), (9, 16, 4, 8, 200, 8, (4, 4, 8, 9)), (17, 23, 4, 4, 100, 6, (6, 6, 9, 11)),
+           (24, 60, 3, 3, 30, 5, (6, 6, 6, 8)))
+# ways to calculate the crystals of a class: folder, options of sirius.stream or number of processes of sirius.scf, 0 is the
+# number of the class
+WAYS = (("stream", ()), ("stream_2", ("--stacks=2",)), ("scf", 1), ("scf", 0))
+# a sirius.scf is not started again after so many failures without a success between them
+FAILURES = 3
+# largest number of seconds for each of the trials before the long runs
+TRIAL = 60
 # largest number of SCF iterations for the check of the results
 CONVERGED = 40
 # largest difference of energy [Ha], forces [Ha/bohr] and stress [Ha/bohr^3] if both programs have converged: both make the
@@ -55,6 +64,12 @@ def read(name):
 def number(name, default):
     x = os.environ.get(name, "")
     return type(default)(x) if x else default
+
+
+def last_lines(text):
+    """of the output of a program, before the message of MPI"""
+    x = [y.strip() for y in re.split(r"-{20,}\n|MPI_ABORT was", text)[0].split("\n") if y.strip()]
+    return " | ".join(x[-6:])[-500:]
 
 
 def group_memory(pids):
@@ -125,7 +140,8 @@ class Gpu:
 
     def start(self, cmd, folder, cores, env, log):
         """a program in its own session; None if everything has to stop"""
-        e = dict(os.environ, CUDA_VISIBLE_DEVICES=self.name, OPENBLAS_NUM_THREADS=env.get("OMP_NUM_THREADS", "1"), **env)
+        e = dict(os.environ, CUDA_VISIBLE_DEVICES=self.name, OPENBLAS_NUM_THREADS=env.get("OMP_NUM_THREADS", "1"))
+        e.update(env)
         if folder.startswith(os.path.join(self.work, "cells")):
             e.pop("SIRIUS_STACKED_DUMP", None)  # matrices of private inputs are not kept
         cmd = shlex.split(os.environ.get("LAUNCH", "")) + ["taskset", "-c", ",".join(map(str, cores))] + cmd
@@ -179,10 +195,11 @@ class Mps:
 
     def __init__(self, gpu):
         self.dir = tempfile.mkdtemp(prefix="mps.", dir="/tmp")
-        self.env = {"CUDA_MPS_PIPE_DIRECTORY": self.dir, "CUDA_MPS_LOG_DIRECTORY": self.dir}
+        # the daemon sees only one GPU, which has number 0 for its programs
+        self.env = {"CUDA_MPS_PIPE_DIRECTORY": self.dir, "CUDA_MPS_LOG_DIRECTORY": self.dir, "CUDA_VISIBLE_DEVICES": "0"}
         self.error = ""
         try:
-            p = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, **self.env),
+            p = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=dict(os.environ, **dict(self.env, CUDA_VISIBLE_DEVICES=gpu)),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
             if p.returncode:
                 self.error = p.stdout.decode(errors="replace").strip()
@@ -297,12 +314,55 @@ def mark_window(gpu, name, start, end):
                 f.write("%.6f %s %s size: %s\n" % (t, what, gpu.name, name))
 
 
+def trials(gpu, jobs):
+    """one or two SCF iterations of the smallest crystal in each way, before the time of the long runs is spent on something
+    which does not work at all: the ways which work"""
+    small, most = min(jobs, key=effort), max(c[3] for c in CLASSES)
+    good = []
+    for name, x in (("sirius.stream", ()), ("1 x sirius.scf", 1), ("%i x sirius.scf" % number("GH200_CELLS_PROCESSES", most), 0)):
+        gpu.stopped, t0 = "", time.time()
+        folder = os.path.join(gpu.work, "trials", name.replace(" ", "_"))
+        few = {"task": "energy", "num_dft_iter": 2}
+        if x == ():
+            info = stream(gpu, folder, [clean_job(small, **few)], TRIAL)
+            done = read(folder + "/out.jsonl")
+            why = info["stopped"] or (done[0].get("reason", "") if done and done[0]["status"] == "failed" else "") or \
+                ("" if done else last_lines(open(folder + "/log", errors="replace").read()) or "no result after %i s" % TRIAL)
+        else:
+            num = x or number("GH200_CELLS_PROCESSES", most)
+            if num == 1 and not x:
+                continue
+            res = run_scf(gpu, [clean_job(small, **few)] * num, num, TRIAL, folder, num)
+            info = json.load(open(folder + "/info"))
+            bad = [r for r in res if r["status"] != "ok"]
+            cpu = any(r.get("unit") == "cpu" for r in res)
+            why = info["error"] or info["stopped"] or (bad and (bad[0].get("reason") or "not finished after %i s" % TRIAL)) or \
+                ("" if res else "no result") or ("it does not use the GPU" if cpu else "")
+        if why:
+            print("PROBLEM: STOP: the trial of %s has failed after %.0f s: %s" % (name, time.time() - t0, why))
+        else:
+            print("trial of %s: works, %.0f s" % (name, time.time() - t0))
+            good.append(x)
+        sys.stdout.flush()
+    return good
+
+
 def run_sizes(gpu, jobs, seconds):
     """for each class of the number of atoms: the same crystals, with the same settings and the same largest number of SCF
-    iterations, in sirius.stream, one sirius.scf and several of them"""
+    iterations, in sirius.stream with one and two stacks, one sirius.scf and several of them. False: a trial has failed"""
+    end, small = time.time() + seconds, []
+    good = trials(gpu, jobs)
+    if () not in good or not {0, 1} & set(good):
+        print("PROBLEM: the long runs are NOT STARTED: without %s there is nothing to compare" %
+              ("sirius.scf" if () in good else "sirius.stream"))
+        return False
+    ways = [w for w in WAYS if (w[1] if w[0] == "scf" else ()) in good]
+    if len(good) < 3:
+        print("the long runs are without %s" % ("one sirius.scf" if 1 not in good else "several sirius.scf"), flush=True)
     # the last part is for the check of the results
-    end, parts, small = time.time() + 0.8 * seconds, 3 * sum(c[6] for c in CLASSES), []
-    for lo, hi, num, procs, copies, most, part in CLASSES:
+    seconds, end = end - time.time(), end - 0.2 * (end - time.time())
+    parts = sum(p for c in CLASSES for w, p in zip(WAYS, c[6]) if w in ways)
+    for lo, hi, num, procs, copies, most, shares in CLASSES:
         if gpu.stopped == "stopped":
             break
         # jobs has a random order, which is always the same
@@ -319,39 +379,55 @@ def run_sizes(gpu, jobs, seconds):
         # cells which differ by less than 0.5%: no crystal is there twice; copy 0 is the crystal of sirius.scf
         todo = [clean_job(d, id="%s-%i" % (d["id"], i), scale=1 + 0.01 * ((0.618034 * i + 0.5) % 1 - 0.5), **few)
                 for i in range(copies) for d in here]
-        gpu.stopped = ""
-        # what a run needs more or less than its share is divided between the others
-        info = stream(gpu, folder + "/stream", todo, (end - time.time() - 5) * part / parts)
-        r = class_stream(folder + "/stream")
-        if r and r["per"]:
-            mark_window(gpu, name + " atoms, sirius.stream", *[info["start"] + x for x in r["window"]])
         lapack = set()
-        for i, n in enumerate((1, procs) if procs > 1 else (1,)):
-            gpu.stopped = ""
-            again = [clean_job(d, **few) for _ in range(50) for d in here]
-            res = run_scf(gpu, again, n, (end - time.time() - 5) * part / (parts - part * (i + 1)), folder + "/scf_%i" % n,
-                          # small eigen-value problems can be faster on the host
-                          len(here), n == 1 and hi < 24, lapack)
-            good = [r for r in res if len(r["times"]) > 1 and not r.get("trial")]
-            if n == 1:
-                lapack = {r["id"] for r in good if r["lapack"]}
-                for r in good:
-                    mark_window(gpu, name + " atoms, 1 x sirius.scf", r["times"][0], r["end"])
-            elif good:
-                mark_window(gpu, name + " atoms, %i x sirius.scf" % n, min(r["times"][0] for r in good),
-                            max(r["end"] for r in good))
-        parts -= 3 * part
+        for way, share in zip(WAYS, shares):
+            if way not in ways:
+                continue
+            gpu.stopped, t0 = "", time.time()
+            # what a run needs more or less than its share is divided between the others
+            limit = (end - t0) * share / parts - 3
+            parts -= share
+            if way[0] != "scf":
+                program = "sirius.stream" + "".join(", " + x[2:] for x in way[1])
+                info = stream(gpu, folder + "/" + way[0], todo, limit, way[1])
+                r = class_stream(folder + "/" + way[0])
+                if r and r["per"]:
+                    mark_window(gpu, "%s atoms, %s" % (name, program), *[info["start"] + x for x in r["window"]])
+                more = "%s SCF its./GPU-s" % text(1 / r["per"] if r and r["per"] else None)
+            else:
+                n = way[1] or procs
+                if n == 1 and not way[1]:
+                    continue
+                program = "%i x sirius.scf" % n
+                again = [clean_job(d, **few) for _ in range(50) for d in here]
+                res = run_scf(gpu, again, n, limit, folder + "/scf_%i" % n,
+                              # small eigen-value problems can be faster on the host
+                              len(here), n == 1 and hi < 24, lapack)
+                fine = [r for r in res if len(r["times"]) > 1 and not r.get("trial")]
+                if n == 1:
+                    lapack = {r["id"] for r in fine if r["lapack"]}
+                    for r in fine:
+                        mark_window(gpu, "%s atoms, %s" % (name, program), r["times"][0], r["end"])
+                elif fine:
+                    mark_window(gpu, "%s atoms, %s" % (name, program), min(r["times"][0] for r in fine),
+                                max(r["end"] for r in fine))
+                more = "%i of %i crystals with a time" % (len({r["id"] for r in fine}), len(here))
+            print("%s atoms, %s: %s, %.0f s%s" % (name, program, more, time.time() - t0,
+                                                 gpu.stopped and ", STOPPED: " + gpu.stopped), flush=True)
+            if gpu.stopped == "stopped":
+                break
     if gpu.stopped != "stopped" and small:
-        run_check(gpu, sorted(small, key=effort), 0.2 * seconds + end - time.time())
+        run_check(gpu, sorted(small, key=effort), 0.2 * seconds + end - time.time(), 0 in good)
+    return len(good) == 3 or number("GH200_CELLS_PROCESSES", 2) == 1
 
 
-def run_check(gpu, jobs, seconds):
+def run_check(gpu, jobs, seconds, several=True):
     """the crystals which converge in sirius.scf in this time also in sirius.stream: are the results the same?"""
     end = time.time() + seconds
     folder = os.path.join(gpu.work, "check")
     few = {"task": "energy", "num_dft_iter": CONVERGED}
     gpu.stopped = ""
-    res = run_scf(gpu, [clean_job(d, **few) for d in jobs], number("GH200_CELLS_PROCESSES", 8), 0.55 * seconds, folder + "/scf",
+    res = run_scf(gpu, [clean_job(d, **few) for d in jobs], number("GH200_CELLS_PROCESSES", 8) if several else 1, 0.55 * seconds, folder + "/scf",
                   len(jobs))
     good = {r["id"] for r in res if r.get("converged")}
     # some more iterations: it is only a problem if it does not converge at all
@@ -397,13 +473,15 @@ class Copies:
     """N processes of sirius.scf share one GPU, each takes the next crystal and leaves it after some SCF iterations"""
 
     def __init__(self, gpu, jobs, num, seconds, mps, folder, first, trial=False, lapack=()):
-        """first: a calculation can go on to its end if there is time for the first so many jobs; trial: some iterations of
-        each crystal also with LAPACK, which is then used if it is faster; lapack: crystals which are calculated with it"""
+        """first: a calculation can go on to its end if there is time for the first so many jobs; trial: some iterations also
+        with LAPACK, which is then used if it is faster, for the next crystal only if it was faster for the one before, because
+        the small ones come first; lapack: crystals which are calculated with it"""
         self.gpu, self.jobs, self.num, self.mps, self.folder = gpu, list(jobs), num, mps, folder
         self.first, self.trial, self.lapack = first, trial, set(lapack)
-        self.end = time.time() + seconds
+        self.end, self.seconds = time.time() + seconds, seconds
         self.lock = threading.Lock()
         self.results = []
+        self.failures = 0
 
     def turn(self):
         """seconds for the next crystal: the time is divided between those which had no turn"""
@@ -450,9 +528,7 @@ class Copies:
             if over:
                 if p.returncode:
                     r["status"] = "failed" if not gpu.stopped else gpu.stopped
-                    # the last lines before the message of MPI
-                    x = [y.strip() for y in re.split(r"-{20,}\n|MPI_ABORT was", text)[0].split("\n") if y.strip()]
-                    r["reason"] = " | ".join(x[-6:])[-500:]
+                    r["reason"] = last_lines(text) or "exit code %i" % p.returncode
                 else:
                     r["status"] = "ok"
                     try:
@@ -463,7 +539,13 @@ class Copies:
                     except (OSError, ValueError, KeyError):
                         pass
                 break
-            if now > min(self.end, r["start"] + longest) or not whole and len(r["times"]) > 4:
+            enough = len(r["times"]) > 2
+            if not enough:
+                with self.lock:
+                    enough = any(x["id"] == r["id"] and len(x["times"]) > 1 for x in self.results)
+            # a crystal without a result was calculated for nothing: it can take more than its part of the time
+            if now > min(self.end + (0 if enough else 0.3 * self.seconds), r["start"] + longest * (1 if enough else 1.5)) or \
+                    not whole and len(r["times"]) > 3:
                 break
             time.sleep(0.02)
         r["end"] = time.time()
@@ -479,7 +561,7 @@ class Copies:
         tried = set()
         while time.time() < self.end and not self.gpu.stopped:
             with self.lock:
-                if not self.jobs:
+                if not self.jobs or self.failures >= max(FAILURES, self.num):
                     return
                 job = self.jobs.pop(0)
             try:
@@ -494,12 +576,15 @@ class Copies:
                     lapack = bool(b and (not a or b < a))
                     out[0 if lapack else 1]["trial"] = True
                     tried.add(job["id"])
+                    self.trial = lapack
                     if lapack:
                         self.lapack.add(job["id"])
             except Exception as e:  # the other processes go on
                 out = [{"id": job["id"], "status": "failed", "reason": repr(e), "times": [], "start": 0, "end": 0}]
             with self.lock:
                 self.results += out
+                for r in out:
+                    self.failures = self.failures + 1 if r["status"] == "failed" else 0
 
     def run(self):
         threads = [threading.Thread(target=self.loop, args=(i,), daemon=True) for i in range(self.num)]
@@ -527,7 +612,7 @@ def run_scf(gpu, jobs, num, seconds, folder, *settings):
         info["end"] = time.time()
         if "sizes" not in name:
             mark("end", gpu, name)
-        info["results"] = c.results
+        info["results"], info["given_up"] = c.results, c.failures >= max(FAILURES, num)
         info["use"], info["device_peak"] = gpu.between(info["start"], info["end"])
     if mps:
         mps.close()
@@ -591,7 +676,7 @@ def run(work):
     if os.environ.get("GH200_MINUTES"):
         # without the time to stop everything and for the tables
         left = 60 * number("GH200_MINUTES", 15.0) - number("GH200_CELLS_USED", 0) - 45 - 15 * len(names)
-        seconds = min(seconds, int(left / len(names)))
+        seconds = min(number("GH200_CELLS_SECONDS", 3600), int(left / len(names)))
         if seconds < 60:
             sys.exit("PROBLEM: not enough time, increase GH200_MINUTES")
     gpu = Gpu(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0], sorted(os.sched_getaffinity(0)), work,
@@ -607,7 +692,7 @@ def run(work):
             gpu.stopped = ""
             try:
                 if name == "sizes":
-                    run_sizes(gpu, jobs, seconds)
+                    code = code or int(not run_sizes(gpu, jobs, seconds))
                 else:
                     run_cells(gpu, cells, seconds)
             except Exception as e:  # the other runs go on; the text of the error could show a private input
@@ -704,7 +789,16 @@ def class_scf(folder):
     r = {"num": info["num"], "error": info["error"], "stopped": info["stopped"], "times": {}, "calc": {}, "last": {},
          "failed": [x for x in info["results"] if x["status"] == "failed"],
          "measured": len(good), "cpu": any(x.get("unit") == "cpu" and x["times"] for x in info["results"])}
+    r["given_up"] = info.get("given_up")
     r["host"] = {x["id"] for x in good if x["lapack"]}
+    # why a crystal has no time: the calculation which came furthest
+    r["missing"] = {}
+    for x in sorted((x for x in info["results"] if x["id"] not in {y["id"] for y in good}), key=lambda x: len(x["times"])):
+        r["missing"][x["id"]] = \
+            "failed" if x["status"] == "failed" else "not on the GPU" if x.get("unit") == "cpu" and x["times"] else \
+            "stopped after %.0f s with %i SCF iterations%s" % (
+                x.get("end", x["start"]) - x["start"], len(x["times"]),
+                "" if x["times"] or x.get("unit") else ", the start was not finished" if x.get("end") else ", never started")
     for k in set(x["id"] for x in good):
         here = [x for x in good if x["id"] == k]
         r["times"][k] = average(interval(x) for x in here) / info["num"]
@@ -775,7 +869,7 @@ def sizes_table(work):
         folder, name = os.path.join(base, class_name(lo, hi)), class_name(lo, hi)
         if not os.path.isdir(folder):
             continue
-        s = class_stream(folder + "/stream")
+        s, s2 = class_stream(folder + "/stream"), class_stream(folder + "/stream_2")
         runs = sorted((x for x in os.listdir(folder) if x.startswith("scf_")), key=lambda x: int(x[4:]))
         scf = [x for x in (class_scf(os.path.join(folder, y)) for y in runs) if x]
         if not s:
@@ -790,48 +884,61 @@ def sizes_table(work):
                    a.get("num_scf_steps", 0) if a else "-", len(b["times"]) if b else "-",
                    *["%s%s" % (text(y["times"].get(k), "%.3f"), "*" if k in y["host"] else " ") for y in (scf + [
                        {"times": {}, "host": ()}] * 2)[:2]], text(differences(a, b)[0], "%.0e") if both else ""))
-        for x, program in [(s, "sirius.stream")] + [(y, "%i x sirius.scf" % y["num"]) for y in scf]:
+        two = "sirius.stream, stacks=2"
+        for x, program in [(s, "sirius.stream")] + ([(s2, two)] if s2 else []) + [(y, "%i x sirius.scf" % y["num"]) for y in scf]:
             problems = ["stopped: " + x["stopped"]] if x["stopped"] else []
             if x.get("error"):
                 problems.append("MPS can't be started: " + x["error"])
             if x.get("cpu"):
                 problems.append("NOT ON THE GPU")
             if x["failed"]:
-                problems.append("%i calculations failed, the first: %s" % (len(x["failed"]), x["failed"][0].get("reason", "")))
+                problems.append("%i calculations failed%s, the first: %s" % (
+                    len(x["failed"]), ", no more were started" if x.get("given_up") else "", x["failed"][0].get("reason", "")))
+            if "steps" in x and not x["per"] and not problems:
+                problems.append("no rate, less than two SCF iterations in the time")
+            missing = [k for k in s["size"] if k not in x["times"]] if "times" in x else []
+            if missing:
+                note.append("%s atoms, %s: no time for %s" % (name, program, "; ".join(
+                    "%s: %s" % (k, x["missing"].get(k, "never started")) for k in missing)))
             note += ["PROBLEM: %s atoms, %s: %s" % (name, program, y) for y in problems]
             code = code or bool(problems)
         if s["done"] == s["num"]:
             note.append("%s atoms: sirius.stream has finished its list before the end of the time" % name)
         # iterations of a finished run, or the largest number if there was no time to finish one
-        its = average(s["its"]) or number("GH200_CELLS_LIMIT", most)
-        s["hour"] = 3600 / s["per"] / its if s["per"] else None
-        here = [[name, "sirius.stream", s["per"], s["hour"], s["use"], s["power"],
-                 "%i at once, device thread busy %.0f%%, device %.1f GB, host %.1f GB" %
-                 (s["once"], s.get("busy", 0), s["device"], s["host"]) if "once" in s else ""]]
+        its, here = average(s["its"]) or number("GH200_CELLS_LIMIT", most), []
+        for x, program in ((s, "sirius.stream"), (s2, two)):
+            if x:
+                x["hour"] = 3600 / x["per"] / its if x["per"] else None
+                here.append([name, program, x["per"], x["hour"], x["use"], x["power"],
+                             "%i at once, device thread busy %.0f%%, device %.1f GB, host %.1f GB" %
+                             (x["once"], x.get("busy", 0) / (2 if x is s2 else 1), x["device"], x["host"]) if "once" in x else ""])
+        streams = len(here)
+        if s2 and s2["per"] and s["per"]:
+            here[1][6] += ", %.2f times as fast as with one stack" % (s["per"] / s2["per"])
         for y in scf:
             x, common, _ = mixture(s["steps"], y["times"])
             hour = 3600 / average(y["calc"].values()) if y["calc"] and len(y["calc"]) == len(s["steps"]) else None
             here.append([name, "%i x sirius.scf" % y["num"], x, hour, y["use"], y["power"],
                          "%i of %i crystals, start %s s" % (common, len(s["steps"]), text(y["start"], "%.1f"))])
-        speed = [x[2] for x in here[1:] if x[2]]
-        for x in here[1:]:
+        speed = [x[2] for x in here[streams:] if x[2]]
+        for x in here[streams:]:
             if x[2] and x[2] == min(speed):
                 x[1] += " <"
         measured += bool(speed and s["per"])
-        for x in here:
-            gain = x[2] / s["per"] if x[2] and s["per"] and x is not here[0] else None
-            hours = s["hour"] / x[3] if x[3] and s["hour"] and x is not here[0] else None
+        for i, x in enumerate(here):
+            gain = x[2] / s["per"] if x[2] and s["per"] and i >= streams else None
+            hours = s["hour"] / x[3] if x[3] and s["hour"] and i >= streams else None
             lines.append(x + [gain, hours])
     print("\nSUMMARY by the number of atoms, one GPU, for the same mixture of crystals")
-    print("%-5s %-17s %9s %8s %8s %8s %6s %6s %7s %7s" % ("atoms", "", "SCF its./", "GPU-s/", "SCF runs", "J/", "use", "power",
+    print("%-5s %-23s %9s %8s %8s %8s %6s %6s %7s %7s" % ("atoms", "", "SCF its./", "GPU-s/", "SCF runs", "J/", "use", "power",
                                                           "gain", "gain"))
-    print("%-5s %-17s %9s %8s %8s %8s %6s %6s %7s %7s" % ("", "", "GPU-s", "SCF it.", "/ hour", "SCF it.", "%", "W", "its.", "runs"))
+    print("%-5s %-23s %9s %8s %8s %8s %6s %6s %7s %7s" % ("", "", "GPU-s", "SCF it.", "/ hour", "SCF it.", "%", "W", "its.", "runs"))
     for a, program, per, hour, use, power, more, gain, hours in lines:
-        print("%-5s %-17s %9s %8s %8s %8s %6s %6s %7s %7s  %s" %
+        print("%-5s %-23s %9s %8s %8s %8s %6s %6s %7s %7s  %s" %
               (a, program, text(1 / per if per else None), text(per, "%.3f"), text(hour, "%.0f"),
                text(per * power if per and power else None, "%.0f"), text(use, "%.0f"), text(power, "%.0f"), text(gain), text(hours),
                more))
-    print("  <: the faster way to use sirius.scf; gain: sirius.stream against sirius.scf; SCF runs: up to convergence or the largest\n"
+    print("  <: the faster way to use sirius.scf; gain: sirius.stream (one stack) against it; SCF runs: up to convergence or the largest\n"
           "  number of iterations, for sirius.scf with start, forces and stress, -: not all crystals have finished one\n"
           "  use: a kernel is on the GPU, it can be a small one (nvidia-smi); SM active, FP64 active and use of the memory are in the\n"
           "  table of the GPU Saturation Scorer under the same names; J: energy of the GPU\n"
@@ -912,6 +1019,8 @@ def cells_table(work):
             if name == "scf_1" and None not in (e, energy):
                 status += "energy after the same number of iterations: difference to sirius.stream %.1e Ha" % abs(energy - e)
             info = json.load(open(os.path.join(base, x, name, "info")))
+            if r["missing"] and not r["failed"] and not status:
+                status = next(iter(r["missing"].values()))
             print("%-9s %-26s %9i %11s %8s %8s %8s %9.1f  %s" %
                   (x, "%i x sirius.scf" % r["num"], sum(len(y["times"]) for y in info["results"]), text(average(r["times"].values())),
                    text(r["use"], "%.0f"), text(r["start"], "%.1f"), text(info.get("device_peak"), "%.1f"), info["host_peak"], status))

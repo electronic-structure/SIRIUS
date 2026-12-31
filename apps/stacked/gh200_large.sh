@@ -13,9 +13,11 @@ help_text="Crystals with 2 to 60 atoms on one GH200: sirius.stream and sirius.sc
   LOG           name of the log file (default: gh200_large.log)
 
 How well is the GPU used at each size of the crystals by sirius.stream, one sirius.scf and several of them? Runs:
-  sizes         classes of 2-8, 9-16, 17-23 and 24-60 atoms: the same crystals, settings and largest number of SCF iterations
-                in the three ways on the same GPU, with cut-offs and k-points for production. SCF iterations per GPU-second,
-                SCF runs per hour, energy, use of the GPU. Then crystals which converge: same energy, forces, stress?
+  sizes         First a trial of each way with the smallest crystal, less than a minute: if sirius.stream or sirius.scf does not
+                work, everything stops here. Then classes of 2-8, 9-16, 17-23 and 24-60 atoms: the same crystals, settings and
+                largest number of SCF iterations in the three ways on the same GPU, with cut-offs and k-points for production,
+                sirius.stream also with two stacks. SCF iterations per GPU-second, SCF runs per hour, energy, use of the GPU.
+                Then crystals which converge: same energy, forces, stress?
   cells         inputs of GH200_CELLS_DIR: some SCF iterations of each cell alone, of several copies at once, with one spin,
                 and in one and several sirius.scf
 A crystal which does not converge is a line in the table. Problems are only: other results in the two programs, a crash, a
@@ -35,7 +37,8 @@ Environment variables:
   GH200_PART                  for gh200_node.sh, each part on another module: 1: sizes; 2: cells (default: both)
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
-  GH200_CELLS_SECONDS         time for each of the two runs (default: 900)
+  GH200_CELLS_SECONDS         time for each of the two runs (default: what GH200_MINUTES leaves, 900 without it). The sizes need
+                              about 25 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)

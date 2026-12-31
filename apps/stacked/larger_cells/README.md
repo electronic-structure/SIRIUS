@@ -26,6 +26,10 @@ Only crystals which are known from experiments, no open f shells, each set of el
 "magnetic" crystals without moments on these elements. **No crystal was replaced because it is slow or large.** The run "sizes"
 takes the four crystals of each small class and three of those with 24 to 60 atoms, also chosen at random (`run_sizes`).
 
+The run begins with a trial of each way for the smallest crystal. If sirius.stream or sirius.scf fails there, the long runs are
+not started; if only several sirius.scf fail, the rest goes on without them. In each class sirius.stream runs with one and with
+two stacks (`--stacks=2`), then one sirius.scf and several of them with MPS. A crystal without a time is named with the reason.
+
 Both programs calculate the first geometry with the same largest number of SCF iterations, 5 to 10. Then the small crystals are
 calculated up to convergence in both programs and energy, forces and stress are compared.
 
