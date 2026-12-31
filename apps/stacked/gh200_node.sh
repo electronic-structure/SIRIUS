@@ -245,7 +245,10 @@ def same_crystals(a, b, title, tags, limit=1e-6):
     """Compare two runs with the same crystals. Return: differences are small, crystals with another basis at the end.
 
     The basis of the last point of a relaxation belongs to its own cell. If a shell of plane waves enters the sphere close
-    to the minimum, both sides can have a point with small stress, and rounding errors decide which one is found."""
+    to the minimum, both sides can have a point with small stress, and rounding errors decide which one is found. For LiF
+    with 8 atoms this happens for the end of the long list (cells 0.44 to 0.5% too large): on the CPU, too, 9 of 31 of
+    them end with 5383 instead of 5431 plane waves and an energy 4.9e-4 Ha higher, and a change of the cell by 1e-13
+    is enough to go from one end to the other."""
     both = [i for i in a if i in b]
     if not both:
         return True, []
@@ -287,7 +290,7 @@ def together(work, name, num):
     return done
 
 
-def check_ends(work, scf, gpu, unit="gpu", limit=1e-6, seconds=160):
+def check_ends(work, scf, gpu, unit="gpu", limit=1e-6, seconds=120):
     """new calculations of sirius.scf at both ends of relaxations which have ended with another basis"""
     ends = []
     for tags, a, b in ((("alone", "next"), one(work + "/alone")[0], one(work + "/node0")[0]),
