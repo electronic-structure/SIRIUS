@@ -406,6 +406,7 @@ Crystal_bands::Impl::prepare_potential(Hamiltonian0<double> const& H0__)
     v.resize(nr * (ctx.num_mag_dims() + 1));
     for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
         auto& f = H0__.local_op().veff(j);
+        #pragma omp parallel for schedule(static)
         for (size_t ir = 0; ir < nr; ir++) {
             v[ir + nr * j] = f.value(static_cast<int>(ir));
         }
@@ -502,51 +503,104 @@ Crystal_bands::Impl::prepare_potential(Hamiltonian0<double> const& H0__)
     auto& od = o_diag_host;
     hd.resize(ekin_host.size() * ctx.num_spins());
     od.resize(ekin_host.size() * ctx.num_spins());
-    for (auto& kd : k) {
-        auto& gk = kd.kp->gkvec();
-        for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
-            auto h = hd.data() + kd.gk_offset * ctx.num_spins() + static_cast<size_t>(kd.ngk) * ispn;
-            auto o = od.data() + kd.gk_offset * ctx.num_spins() + static_cast<size_t>(kd.ngk) * ispn;
-            for (int ig = 0; ig < kd.ngk; ig++) {
-                h[ig] = 0.5 * gk.gkvec_cart(gvec_index_t::local(ig)).length2() + H0__.local_op().v0(ispn);
-                o[ig] = 1;
+    /* for each type of atoms: first projector and the matrices for the spins */
+    struct Type_op
+    {
+        int offset;
+        int nbf;
+        bool is_real{true};
+        std::array<std::vector<complex_t>, 2> d;
+        std::array<std::vector<complex_t>, 2> q;
+    };
+    std::vector<Type_op> type_op;
+    for (int iat = 0, offs = 0; iat < uc.num_atom_types(); iat++) {
+        auto& type = uc.atom_type(iat);
+        Type_op t;
+        t.offset = offs;
+        t.nbf    = type.mt_basis_size();
+        offs += t.nbf;
+        if (!t.nbf || !type.num_atoms()) {
+            continue;
+        }
+        auto sum = [&](auto const& op, int ispn) {
+            std::vector<complex_t> result;
+            for (int xi2 = 0; xi2 < t.nbf; xi2++) {
+                for (int xi1 = 0; xi1 < t.nbf; xi1++) {
+                    complex_t z{0, 0};
+                    for (int i = 0; i < type.num_atoms(); i++) {
+                        z += op.template value<complex_t>(xi1, xi2, ispn, type.atom_id(i));
+                    }
+                    t.is_real = t.is_real && z.imag() == 0;
+                    result.push_back(z);
+                }
             }
-            int offs{0};
-            for (int iat = 0; iat < uc.num_atom_types(); iat++) {
-                auto& type = uc.atom_type(iat);
-                int nbf    = type.mt_basis_size();
-                if (nbf && type.num_atoms()) {
-                    auto beta = kd.kp->beta_projectors().pw_coeffs_t(0);
-                    la::dmatrix<complex_t> tmp(kd.ngk, nbf);
-                    auto add_op = [&](auto const& op, double* diag) {
-                        la::dmatrix<complex_t> sum(nbf, nbf);
-                        for (int xi2 = 0; xi2 < nbf; xi2++) {
-                            for (int xi1 = 0; xi1 < nbf; xi1++) {
-                                complex_t z{0, 0};
-                                for (int i = 0; i < type.num_atoms(); i++) {
-                                    z += op.template value<complex_t>(xi1, xi2, ispn, type.atom_id(i));
-                                }
-                                sum(xi1, xi2) = z;
-                            }
+            return result;
+        };
+        for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
+            t.d[ispn] = sum(H0__.D(), ispn);
+            if (type.augment()) {
+                t.q[ispn] = sum(H0__.Q(), ispn);
+            }
+        }
+        type_op.push_back(std::move(t));
+    }
+    /* blocks of G-vectors for all k-points: matrix products of this size are for one thread */
+    int const block_size{512};
+    std::vector<std::pair<int, int>> blocks;
+    for (int ik = 0; ik < static_cast<int>(k.size()); ik++) {
+        for (int ig = 0; ig < k[ik].ngk; ig += block_size) {
+            blocks.push_back({ik, ig});
+        }
+    }
+    #pragma omp parallel
+    {
+        std::vector<complex_t> tmp;
+        std::vector<double> re;
+        #pragma omp for schedule(dynamic, 1)
+        for (size_t ib = 0; ib < blocks.size(); ib++) {
+            auto& kd      = k[blocks[ib].first];
+            auto& gk      = kd.kp->gkvec();
+            auto beta     = kd.kp->beta_projectors().pw_coeffs_t(0);
+            int const ig0 = blocks[ib].second;
+            int const n   = std::min(block_size, kd.ngk - ig0);
+            for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
+                size_t const offs = kd.gk_offset * ctx.num_spins() + static_cast<size_t>(kd.ngk) * ispn + ig0;
+                for (int ig = 0; ig < n; ig++) {
+                    hd[offs + ig] = 0.5 * gk.gkvec_cart(gvec_index_t::local(ig0 + ig)).length2() +
+                                    H0__.local_op().v0(ispn);
+                    od[offs + ig] = 1;
+                }
+                for (auto const& t : type_op) {
+                    auto add_op = [&](std::vector<complex_t> const& op, double* diag) {
+                        tmp.resize(static_cast<size_t>(n) * t.nbf);
+                        if (t.is_real) {
+                            /* rows are the real and imaginary parts of the projectors */
+                            re.resize(op.size());
+                            std::transform(op.begin(), op.end(), re.begin(), [](complex_t z) { return z.real(); });
+                            la::wrap(la::lib_t::blas)
+                                    .gemm('N', 'N', 2 * n, t.nbf, t.nbf, &la::constant<double>::one(),
+                                          reinterpret_cast<double const*>(&beta(ig0, t.offset)), 2 * beta.ld(),
+                                          re.data(), t.nbf, &la::constant<double>::zero(),
+                                          reinterpret_cast<double*>(tmp.data()), 2 * n);
+                        } else {
+                            la::wrap(la::lib_t::blas)
+                                    .gemm('N', 'N', n, t.nbf, t.nbf, &la::constant<complex_t>::one(),
+                                          &beta(ig0, t.offset), beta.ld(), op.data(), t.nbf,
+                                          &la::constant<complex_t>::zero(), tmp.data(), n);
                         }
-                        la::wrap(la::lib_t::blas)
-                                .gemm('N', 'N', kd.ngk, nbf, nbf, &la::constant<complex_t>::one(), &beta(0, offs),
-                                      beta.ld(), &sum(0, 0), sum.ld(), &la::constant<complex_t>::zero(), &tmp(0, 0),
-                                      tmp.ld());
-                        for (int xi = 0; xi < nbf; xi++) {
-                            for (int ig = 0; ig < kd.ngk; ig++) {
-                                auto a = tmp(ig, xi);
-                                auto b = beta(ig, offs + xi);
-                                diag[ig] += a.real() * b.real() + a.imag() * b.imag();
+                        for (int xi = 0; xi < t.nbf; xi++) {
+                            auto a = tmp.data() + static_cast<size_t>(n) * xi;
+                            auto b = &beta(ig0, t.offset + xi);
+                            for (int ig = 0; ig < n; ig++) {
+                                diag[ig] += a[ig].real() * b[ig].real() + a[ig].imag() * b[ig].imag();
                             }
                         }
                     };
-                    add_op(H0__.D(), h);
-                    if (type.augment()) {
-                        add_op(H0__.Q(), o);
+                    add_op(t.d[ispn], &hd[offs]);
+                    if (!t.q[ispn].empty()) {
+                        add_op(t.q[ispn], &od[offs]);
                     }
                 }
-                offs += nbf;
             }
         }
     }
@@ -760,7 +814,10 @@ Crystal_bands::prepare_fetch()
     for (auto& e : c.k) {
         for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
             auto dst = e.host_wave_functions(ispn);
-            std::fill(dst, dst + static_cast<size_t>(e.ngk) * c.num_bands, complex_t(0));
+            #pragma omp parallel for schedule(static)
+            for (int j = 0; j < c.num_bands; j++) {
+                std::fill_n(dst + static_cast<size_t>(e.ngk) * j, e.ngk, complex_t(0));
+            }
         }
     }
 }

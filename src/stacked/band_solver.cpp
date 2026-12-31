@@ -1542,6 +1542,7 @@ starting_functions(Crystal_bands::Impl const& crystal__, int ik__)
     }
 
     std::vector<complex_t> result(static_cast<size_t>(size.m) * num_phi * c.num_sc, complex_t(0, 0));
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < num_phi; i++) {
         auto src = phi.at(memory_t::host, 0, wf::spin_index(0), wf::band_index(i));
         if (i >= num_ao) {

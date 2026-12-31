@@ -71,10 +71,11 @@ symmetrize_mt_function(Crystal_symmetry const& sym__, std::vector<std::vector<md
             double w;
         };
         int nc = num_mag_dims__ + 1;
-        mdarray<double, 5> rsum({2 * lmax + 1, 2 * lmax + 1, lmax + 1, nc, nc});
-        for (auto it : spl_atoms) {
+        #pragma omp parallel for schedule(static)
+        for (int iloc = 0; iloc < spl_atoms.local_size(); iloc++) {
+            mdarray<double, 5> rsum({2 * lmax + 1, 2 * lmax + 1, lmax + 1, nc, nc});
             /* get global index of the atom */
-            int ia = atom_class__.atom_id(it.i);
+            int ia = atom_class__.atom_id(spl_atoms.global_offset() + iloc);
             for (int j = 0; j < na; j++) {
                 int ja = atom_class__.atom_id(j);
                 bool found{false};
@@ -135,7 +136,7 @@ symmetrize_mt_function(Crystal_symmetry const& sym__, std::vector<std::vector<md
                         auto const& f = (*frlm__[c2])[ja];
                         for (int ir = 0; ir < nr_loc; ir++) {
                             double const* x = f.at(memory_t::host, 0, ir + i0_loc);
-                            double* y       = fsym_loc.at(memory_t::host, 0, ir + i0_loc, c1, it.li);
+                            double* y       = fsym_loc.at(memory_t::host, 0, ir + i0_loc, c1, iloc);
                             for (auto const& t : terms) {
                                 y[t.lm1] += t.w * x[t.lm2];
                             }

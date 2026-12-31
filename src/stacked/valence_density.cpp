@@ -67,16 +67,19 @@ add_density_matrix(Impl const& c__, std::vector<complex_t> const& becp__, Densit
                       &la::constant<complex_t>::one(), &dm(0, 0, is), dm.ld());
     };
 
-    for (int ik = 0; ik < static_cast<int>(c__.k.size()); ik++) {
-        auto& kp  = *c__.k[ik].kp;
-        size_t np = c__.problem_size(ik).np;
-        for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
-            int n     = c__.num_occupied_bands(ik, ispn);
-            auto becp = becp__.data() + c__.becp_offset(ik, ispn);
-            if (!n) {
-                continue;
-            }
-            for (auto& at : c__.atom_beta) {
+    /* each atom has its own matrix and the order of its terms is always the same */
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int iat = 0; iat < static_cast<int>(c__.atom_beta.size()); iat++) {
+        auto const& at = c__.atom_beta[iat];
+        for (int ik = 0; ik < static_cast<int>(c__.k.size()); ik++) {
+            auto& kp  = *c__.k[ik].kp;
+            size_t np = c__.problem_size(ik).np;
+            for (int ispn = 0; ispn < c__.num_spin_steps; ispn++) {
+                int n     = c__.num_occupied_bands(ik, ispn);
+                auto becp = becp__.data() + c__.becp_offset(ik, ispn);
+                if (!n) {
+                    continue;
+                }
                 int ia   = at[0];
                 int nbf  = at[2];
                 size_t N = static_cast<size_t>(nbf) * n;
@@ -140,6 +143,7 @@ set_smooth_density(Impl const& c__, std::vector<double> const& rho__, Density& d
 {
     size_t nr = c__.num_coarse_points();
     int nmd   = c__.ctx.num_mag_dims();
+    #pragma omp parallel for schedule(static)
     for (size_t ir = 0; ir < nr; ir++) {
         if (nmd == 0) {
             density__.rho_mag_coarse(0).value(ir) += rho__[ir];
