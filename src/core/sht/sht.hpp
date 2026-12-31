@@ -405,10 +405,13 @@ SHT::gaunt_rrr(int l1, int l2, int l3, int m1, int m2, int m3)
     RTE_ASSERT(m2 >= -l2 && m2 <= l2);
     RTE_ASSERT(m3 >= -l3 && m3 <= l3);
 
+    /* a real harmonic contains only the complex ones with m and -m */
+    auto step = [](int m) { return std::max(1, 2 * std::abs(m)); };
+
     double d{0};
-    for (int k1 = -l1; k1 <= l1; k1++) {
-        for (int k2 = -l2; k2 <= l2; k2++) {
-            for (int k3 = -l3; k3 <= l3; k3++) {
+    for (int k1 = -std::abs(m1); k1 <= std::abs(m1); k1 += step(m1)) {
+        for (int k2 = -std::abs(m2); k2 <= std::abs(m2); k2 += step(m2)) {
+            for (int k3 = -std::abs(m3); k3 <= std::abs(m3); k3 += step(m3)) {
                 d += std::real(std::conj(SHT::ylm_dot_rlm(l1, k1, m1)) * SHT::ylm_dot_rlm(l2, k2, m2) *
                                SHT::ylm_dot_rlm(l3, k3, m3)) *
                      SHT::gaunt_yyy(l1, l2, l3, k1, k2, k3);
