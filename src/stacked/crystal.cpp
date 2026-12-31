@@ -293,6 +293,13 @@ Crystal::Crystal(Job job__)
                 result_["prerelax"].erase("original");
             }
         }
+        if (job_.input.contains("relax_start") && job_.input["relax_start"].is_object()) {
+            auto const& in                   = job_.input["relax_start"];
+            relax_start_.mixer_history       = in.value("mixer_history", false);
+            relax_start_.extrapolate_density = in.value("extrapolate_density", false);
+            relax_start_.saved_density       = in.value("saved_density", false);
+        }
+        job_.input.erase("relax_start");
         job_.input.erase("relax_hint");
         job_.input.erase("prerelax");
     }
@@ -930,7 +937,7 @@ Crystal::end_of_scf()
         loose_         = false;
         if (single_) {
             /* the density of these methods has parts which are not saved */
-            if (!ctx_->full_potential() && !ctx_->meta_gga()) {
+            if (relax_start_.saved_density && !ctx_->full_potential() && !ctx_->meta_gga()) {
                 save_state();
             }
             next(stage_t::host, phase_t::rebuild);
@@ -1221,7 +1228,7 @@ Crystal::move(Geometry const& g__)
         atoms0 = atomic_density(*ctx_);
     }
 
-    if (!single_) {
+    if (!single_ && relax_start_.extrapolate_density) {
         save_past_point();
     }
     set_geometry(g__);
@@ -1272,7 +1279,7 @@ Crystal::move(Geometry const& g__)
     dft_->potential().generate(density, ctx_->use_symmetry(), true, true);
     bands_->prepare_geometry();
     prepare_hamiltonian();
-    begin_scf(restart_tolerance(), density.release_mixer());
+    begin_scf(restart_tolerance(), relax_start_.mixer_history ? density.release_mixer() : nullptr);
     next(stage_t::move, phase_t::occupancies);
 }
 
@@ -1284,7 +1291,9 @@ Crystal::save_state()
     auto& density = dft_->density();
     saved_        = std::make_unique<Saved_state>();
     saved_->omega = ctx_->unit_cell().omega();
-    saved_->mixer = density.release_mixer();
+    if (relax_start_.mixer_history) {
+        saved_->mixer = density.release_mixer();
+    }
     int ng        = ctx_->gvec().count();
     for (int ig = 0; ig < ng; ig++) {
         saved_->gvec.push_back(ctx_->gvec().gvec(gvec_index_t::local(ig)));
@@ -1539,7 +1548,10 @@ Crystal::rebuild()
     restore_density();
     restore_wave_functions();
     auto mixer = std::move(saved_->mixer);
-    auto map   = gvec_map(ctx_->gvec(), saved_->gvec);
+    std::vector<int> map;
+    if (mixer || !past_.empty()) {
+        map = gvec_map(ctx_->gvec(), saved_->gvec);
+    }
     saved_.reset();
     for (auto& p : past_) {
         for (auto& f : p.f) {

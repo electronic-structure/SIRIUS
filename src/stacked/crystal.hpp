@@ -109,6 +109,16 @@ class Crystal
     bool pw_only_{false};
     std::unique_ptr<Crystal_bands> bands_;
     std::unique_ptr<Saved_state> saved_;
+    /// Changes of the start of the SCF loops in a relaxation: entry "relax_start" of the input, all are off by default.
+    struct
+    {
+        /* keep the history of the mixer from one geometry to the next */
+        bool mixer_history{false};
+        /* continue the changes of the density in the last steps */
+        bool extrapolate_density{false};
+        /* methods computed by the present code: start the last SCF loop from the relaxed density, not from atoms */
+        bool saved_density{false};
+    } relax_start_;
     /// Densities of the last points of the relaxation.
     std::deque<Past_point> past_;
 
