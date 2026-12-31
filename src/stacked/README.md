@@ -170,7 +170,8 @@ Our kernel for matrix products uses the ordinary units for double precision (34 
 reach 43 to 56 TFlop/s, so they must use the tensor cores (67 TFlop/s), but they want products of one shape: the k-points
 have different numbers of plane waves, and the last digits then depend on the batch. `SIRIUS_STACKED_GEMM_TILE=tensor64x64`
 selects a kernel of our own with tensor cores (`gpu/tensor.hpp`) for products of any shape in one launch; a result does not
-depend on the other products. It has other rounding errors than the default kernel. It is off until its speed
+depend on the other products. It has other rounding errors than the default kernel. The backend compares both kernels at the
+start and refuses to work if the new one is wrong; the test does the same with many more shapes. It is off until its speed
 has been measured: see the comparison of versions (`--scan`) and the line `tensor cores` in the tables of `gh200_large.sh`.
 
 cuSOLVER does not converge for some matrices of crystals with high symmetry. Such a matrix is solved again alone with

@@ -2780,6 +2780,125 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
     std::fflush(stdout);
 }
 
+/// Products of any shape with all versions of our kernel.
+/** A result must not differ from that of the default kernel by more than rounding errors. It must have the same bits alone,
+ *  in a list, and in a list in another order where one product has NaNs. This has to hold on a real device, too. */
+static void
+test_products(std::string const& name__)
+{
+    std::vector<Gemm_job> shapes;
+    for (int k : {1, 3, 4, 5, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 257, 767, 768, 769, 1024, 1500, 5400}) {
+        for (char op : {'C', 'N'}) {
+            Gemm_job j;
+            j.op_a = op;
+            j.m    = irnd(1, 70);
+            j.n    = irnd(1, 70);
+            j.k    = k;
+            shapes.push_back(j);
+        }
+    }
+    for (int m : {8, 9, 16, 17, 32, 33, 48, 64, 65, 128, 129, 136, 300}) {
+        for (char op : {'C', 'N'}) {
+            Gemm_job j;
+            j.op_a = op;
+            j.op_b = irnd(0, 3) ? 'N' : 'C';
+            j.m    = m;
+            j.n    = irnd(1, 140);
+            j.k    = irnd(1, 400);
+            shapes.push_back(j);
+        }
+    }
+    for (int i = 0; i < 40; i++) {
+        Gemm_job j;
+        j.op_a = irnd(0, 1) ? 'C' : 'N';
+        j.op_b = irnd(0, 1) ? 'C' : 'N';
+        j.m    = irnd(1, 40);
+        j.n    = irnd(1, 40);
+        j.k    = irnd(1, 80);
+        shapes.push_back(j);
+    }
+    size_t num_in{0};
+    size_t num_out{0};
+    for (auto& j : shapes) {
+        j.lda   = (j.op_a == 'N' ? j.m : j.k) + irnd(0, 3);
+        j.ldb   = (j.op_b == 'N' ? j.k : j.n) + irnd(0, 3);
+        j.ldc   = j.m + irnd(0, 3);
+        j.alpha = irnd(0, 1) ? complex_t(1, 0) : complex_t(rnd(), rnd());
+        j.beta  = irnd(0, 1) ? complex_t(0, 0) : complex_t(rnd(), rnd());
+        num_in  = std::max(
+                {num_in, size_t(j.lda) * (j.op_a == 'N' ? j.k : j.m), size_t(j.ldb) * (j.op_b == 'N' ? j.n : j.k)});
+        num_out += size_t(j.ldc) * j.n;
+    }
+    size_t const num   = shapes.size();
+    auto const numbers = random_vector<complex_t>(num_in + num);
+    auto const old     = random_vector<complex_t>(num_out);
+
+    std::vector<complex_t> ref;
+    std::vector<std::string> tiles({"32x32x32", "64x64x32"});
+    char const* chosen = std::getenv("SIRIUS_STACKED_GEMM_TILE");
+    if (chosen && std::string(chosen).find("tensor") == 0) {
+        /* only on request: if they are wrong on some device, the test of the default kernels has to pass nevertheless */
+        tiles.insert(tiles.end(), {"tensor64x64", "tensor64x32"});
+    }
+    for (auto const& tile : tiles) {
+        Environment env({{"SIRIUS_STACKED_GEMM", "native"}, {"SIRIUS_STACKED_GEMM_TILE", tile}});
+        auto backend = make_backend(name__);
+        auto& b      = *backend;
+        Pair<complex_t> in(b, numbers);
+        Pair<complex_t> bad(b, std::vector<complex_t>(num_in, std::numeric_limits<double>::quiet_NaN()));
+        auto run = [&](std::vector<int> const& order, bool alone, int poison) {
+            Pair<complex_t> out(b, old);
+            std::vector<Gemm_job> jobs(num);
+            size_t pos{0};
+            for (size_t i = 0; i < num; i++) {
+                jobs[i]   = shapes[i];
+                jobs[i].a = static_cast<int>(i) == poison ? bad.d.data() : in.d.data() + i;
+                jobs[i].b = in.d.data() + num - i;
+                jobs[i].c = out.d.data() + pos;
+                pos += size_t(shapes[i].ldc) * shapes[i].n;
+            }
+            std::vector<Gemm_job> list;
+            for (int i : order) {
+                list.push_back(jobs[i]);
+                if (alone) {
+                    b.gemm(list);
+                    list.clear();
+                }
+            }
+            b.gemm(list);
+            return out.get();
+        };
+        std::vector<int> order(num);
+        std::iota(order.begin(), order.end(), 0);
+        auto const x = run(order, false, -1);
+        auto const y = run(order, true, -1);
+        std::shuffle(order.begin(), order.end(), rng);
+        int const poison = num / 2;
+        auto const z     = run(order, false, poison);
+        if (ref.empty()) {
+            ref = x;
+        }
+        double diff{0};
+        int num_alone{0};
+        int num_other{0};
+        size_t pos{0};
+        for (size_t i = 0; i < num; i++) {
+            auto const& j     = shapes[i];
+            size_t const size = size_t(j.ldc) * j.n;
+            for (size_t e = pos; e < pos + size; e++) {
+                double const d = std::abs(x[e] - ref[e]) / (j.k + 10);
+                diff           = std::max(diff, d <= 1e300 ? d : 1e300);
+            }
+            num_alone += std::memcmp(&x[pos], &y[pos], size * sizeof(complex_t)) != 0;
+            num_other += static_cast<int>(i) != poison && std::memcmp(&x[pos], &z[pos], size * sizeof(complex_t)) != 0;
+            pos += size;
+        }
+        report("products, " + tile + ", difference / terms", diff, 2e-15);
+        report("products, " + tile + ", other bits alone", num_alone, 0);
+        report("products, " + tile + ", other bits in another list", num_other, 0);
+    }
+}
+
 /// All kernels for the native transforms give the same: many lengths, shifted spheres and spheres with holes.
 static void
 test_plane_kernels(std::string const& name__)
@@ -3532,6 +3651,7 @@ main(int argn, char** argv)
     }
     if (!args.exist("no_tests") && args.value<std::string>("backend", "cpu") == "cuda") {
         test_plane_kernels("cuda");
+        test_products("cuda");
     }
     for (bool small : {true, false}) {
         if (args.exist(small ? "scan_small" : "scan")) {
