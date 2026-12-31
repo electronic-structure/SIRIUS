@@ -28,6 +28,7 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <tuple>
 #include <typeinfo>
@@ -2202,6 +2203,9 @@ class Backend_cuda : public Backend
     {
         try {
             this->setup(share__);
+            if (gemm_tensor() && (gemm_ == gemm_auto || gemm_ == gemm_native)) {
+                this->check_tensor_products();
+            }
         } catch (...) {
             this->release();
             throw;
@@ -2634,6 +2638,106 @@ class Backend_cuda : public Backend
             }
             throw;
         }
+    }
+
+    /// Compare the kernel with tensor cores with the ordinary one before anything is calculated with it.
+    /** It takes a few milliseconds. The results of a product in the list and alone must have the same bits. */
+    void
+    check_tensor_products()
+    {
+        Entry entry(*this);
+        auto const stats = stats_;
+        struct Shape
+        {
+            char op_a, op_b;
+            int m, n, k;
+        };
+        std::vector<Shape> const shapes({{'C', 'N', 1, 1, 1},
+                                         {'N', 'N', 9, 3, 5},
+                                         {'C', 'C', 7, 8, 32},
+                                         {'N', 'C', 16, 33, 31},
+                                         {'C', 'N', 8, 17, 130},
+                                         {'N', 'N', 300, 20, 60},
+                                         {'C', 'N', 65, 40, 257},
+                                         {'C', 'N', 24, 64, 767},
+                                         {'C', 'N', 48, 48, 768},
+                                         {'C', 'N', 70, 45, 1501}});
+        size_t num_in{0};
+        size_t num_out{0};
+        for (auto const& e : shapes) {
+            num_in = std::max(num_in, static_cast<size_t>(std::max(e.m, e.n)) * e.k + shapes.size());
+            num_out += static_cast<size_t>(e.m) * e.n;
+        }
+        Descriptors descr(*this, Descriptors::bytes<complex_t>(num_in));
+        auto input = descr.get<complex_t>(num_in);
+        std::mt19937 rng(1);
+        for (size_t i = 0; i < num_in; i++) {
+            input.first[i] = complex_t(rng() / 4294967296.0 - 0.5, rng() / 4294967296.0 - 0.5);
+        }
+        descr.send();
+        auto* const output = static_cast<complex_t*>(work_allocate(3 * num_out * sizeof(complex_t)));
+        for (int version : {0, 1, 2}) {
+            /* once without and once with old values */
+            for (complex_t beta : {complex_t(0, 0), complex_t(0.5, -2)}) {
+                std::vector<Gemm_job> jobs;
+                size_t pos = version * num_out;
+                for (auto const& e : shapes) {
+                    Gemm_job j;
+                    j.op_a  = e.op_a;
+                    j.op_b  = e.op_b;
+                    j.m     = e.m;
+                    j.n     = e.n;
+                    j.k     = e.k;
+                    j.alpha = complex_t(-1, 0.25);
+                    j.beta  = beta;
+                    j.a     = input.second;
+                    j.lda   = e.op_a == 'C' ? e.k : e.m;
+                    j.b     = input.second + jobs.size();
+                    j.ldb   = e.op_b == 'C' ? e.n : e.k;
+                    j.c     = output + pos;
+                    j.ldc   = e.m;
+                    pos += static_cast<size_t>(e.m) * e.n;
+                    jobs.push_back(j);
+                }
+                std::vector<Gemm_job const*> list;
+                for (auto const& j : jobs) {
+                    list.push_back(&j);
+                }
+                if (version == 0) {
+                    gemm_native_kernel<Gemm_kernel<>>(list);
+                } else if (version == 1) {
+                    gemm_native_kernel(list);
+                } else {
+                    for (auto const* j : list) {
+                        gemm_native_kernel(std::vector<Gemm_job const*>({j}));
+                    }
+                }
+            }
+        }
+        std::stringstream wrong;
+        auto const* r = reinterpret_cast<complex_t const*>(this->fetch(output, 3 * num_out * sizeof(complex_t)));
+        for (auto const& e : shapes) {
+            size_t const size = static_cast<size_t>(e.m) * e.n;
+            double diff{0};
+            for (size_t i = 0; i < size; i++) {
+                double const d = std::abs(r[i] - r[i + num_out]);
+                diff           = std::max(diff, d <= 1e300 ? d : 1e300);
+            }
+            bool const same = !std::memcmp(r + num_out, r + 2 * num_out, size * sizeof(complex_t));
+            if (diff > 2e-15 * (e.k + 10) || !same) {
+                wrong << "; " << e.op_a << e.op_b << " " << e.m << " x " << e.n << " x " << e.k
+                      << ": difference to the ordinary kernel " << diff << ", " << (same ? "the same" : "other")
+                      << " bits alone";
+            }
+            r += size;
+        }
+        if (!wrong.str().empty()) {
+            throw std::runtime_error("stacked engine: matrix products with tensor cores are wrong, choose another "
+                                     "SIRIUS_STACKED_GEMM_TILE" +
+                                     wrong.str());
+        }
+        stats_ = stats;
+        kernel_time_.clear();
     }
 
     /// Our kernel for small products, cuBLAS for large ones.
