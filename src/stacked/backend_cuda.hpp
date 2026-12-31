@@ -39,11 +39,13 @@ have_cuda_device() noexcept;
  *    modulo 8. Then 2 or 4 threads want the same bank at once, for a measurement of what the shared memory costs;
  *  - SIRIUS_STACKED_GEMM: auto (default: our kernel for small products, cuBLAS one by one for large ones), native,
  *    cublas or cublas_batched (the results may then depend on the other jobs in the same call);
- *  - SIRIUS_STACKED_GEMM_LARGE: from how many million operations on a product is large (default: 100);
+ *  - SIRIUS_STACKED_GEMM_LARGE: from how many million operations on a product is large (default: 100, with tensor cores
+ *    400);
  *  - SIRIUS_STACKED_GEMM_STREAMS: number of CUDA streams for the large products of one call (default: 4);
  *  - SIRIUS_STACKED_GEMM_TILE: tile of the result and terms of the sum per step in our kernel: 32x32x32 (default),
  *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16, 32x32x64 or 32x32x32simple (elements in the plain order, for comparison:
- *    the same results, but the banks of the shared memory are in the way);
+ *    the same results, but the banks of the shared memory are in the way). tensor64x64 or tensor64x32 - the kernel with
+ *    tensor cores of gpu/tensor.hpp, for devices of compute capability 8.0 and newer;
  *  - SIRIUS_STACKED_EIG: auto (default: by size, batched from 33 to 1536), jacobi, batched or single;
  *  - SIRIUS_STACKED_EIG_MERGE: 1 (default) - matrices of different size are padded to one size and solved together if
  *    this is faster. The last digits of a result then depend on the other matrices in the same call. 0 - only matrices

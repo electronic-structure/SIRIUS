@@ -41,6 +41,8 @@ GRIDS = {"CrRh2Se4": [6, 6, 4], "F8Mg2Sr2": [6, 6, 4], "Al8Mn4Sc": [5, 5, 4], "C
          "In8Lu10Ni4": [3, 2, 6]}
 # classes which are also calculated with --open_stack=yes, if there is time
 OPEN = ("09-16", "24-60")
+# our kernel for matrix products with the tensor cores, not yet the default
+TENSOR = "SIRIUS_STACKED_GEMM_TILE=tensor64x64"
 # seconds of the device for copies of one crystal and for the crystals of a class together in sirius.stream. The first number
 # is that of the same work in sirius.scf: it is less in sirius.stream if it is faster
 STACK, MIXTURE = 35, 70
@@ -305,7 +307,8 @@ def clean_job(d, **changes):
 
 
 def stream(gpu, folder, jobs, seconds, options=()):
-    """one run of sirius.stream; what is known about it is in the file info"""
+    """one run of sirius.stream; what is known about it is in the file info. An option without -- is an environment variable"""
+    env = dict(x.split("=", 1) for x in options if not x.startswith("--"))
     os.makedirs(folder)
     with open(os.path.join(folder, "in.jsonl"), "w") as f:
         for d in jobs:
@@ -318,9 +321,9 @@ def stream(gpu, folder, jobs, seconds, options=()):
     info["start"] = time.time()
     p = gpu.start([os.environ["SIRIUS_STREAM"], "--input=in.jsonl", "--output=out.jsonl", "--backend=cuda", "--progress=0.2",
                    "--threads=%i" % len(gpu.cores), "--host_memory=%i" % number("GH200_CELLS_HOST_MEMORY", 90),
-                   "--quiet", "--overwrite"] + list(options) + shlex.split(
+                   "--quiet", "--overwrite"] + [x for x in options if x.startswith("--")] + shlex.split(
                        os.environ.get("GH200_CELLS_STREAM_OPTIONS") or os.environ.get("GH200_STREAM_OPTIONS", "")),
-                  folder, gpu.cores, {"OMP_NUM_THREADS": "1", "CUDA_MPS_PIPE_DIRECTORY": folder + "/no_mps"}, "log")
+                  folder, gpu.cores, dict(env, OMP_NUM_THREADS="1", CUDA_MPS_PIPE_DIRECTORY=folder + "/no_mps"), "log")
     if p:
         try:
             p.wait(max(1, seconds))
@@ -458,7 +461,7 @@ def run_sizes(gpu, name, jobs, seconds):
 
     def mixture(name, todo, key, seconds, *options):
         folder = os.path.join(gpu.work, "sizes", name, key)
-        program = "sirius.stream" + "".join(", " + x[2:] for x in options)
+        program = "sirius.stream" + "".join(", " + x.replace("--", "").replace("SIRIUS_STACKED_", "") for x in options)
         gpu.stopped, t0 = "", time.time()
         info = stream(gpu, folder, todo, seconds, options)
         r = work_stream(folder)
@@ -514,7 +517,8 @@ def run_sizes(gpu, name, jobs, seconds):
             random.Random(2).shuffle(todo)
             again.append((name, todo, mixture(name, todo, "stream", limit)))
     # one stack for the large cells comes first: do many small launches of one stack wait for the large kernels of the other?
-    for key, options, some in (("stream_1", ("--stacks=1",), ("24-60",)), ("stream_2", (), ()),
+    # then the products with the tensor cores, which are a third of the time of the device
+    for key, options, some in (("stream_1", ("--stacks=1",), ("24-60",)), ("stream_tensor", (TENSOR,), ()), ("stream_2", (), ()),
                                ("stream_1", ("--stacks=1",), ()), ("stream_open", ("--open_stack=yes",), ())):
         for name, todo, t in again:
             if some and name not in some or os.path.exists(os.path.join(gpu.work, "sizes", name, key)):
@@ -1016,7 +1020,7 @@ def sizes_table(work):
         c = json.load(open("%s/%s/class" % (base, name)))
         c["scf"] = {n: {k: work_scf("%s/%s/scf_%i/%s" % (base, name, n, k)) for k, _, _ in c["crystals"]} for n in c["ways"]}
         c["stack"] = {k: work_stream("%s/%s/stack/%s" % (base, name, k)) for k, _, _ in c["crystals"]}
-        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ("stream", "stream_2", "stream_1", "stream_open")}
+        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ("stream", "stream_2", "stream_1", "stream_open", "stream_tensor")}
         data[name] = c
     print("\nThe same crystals, settings and SCF iterations in both programs, first geometry, two spins; GPU-s: seconds of the GPU for")
     print("one SCF iteration, the first one included, +- %. sirius.stream: a list of copies of one crystal, all seconds from the first")
@@ -1067,7 +1071,7 @@ def sizes_table(work):
     print("%-5s %-26s %8s %-14s %8s %6s %5s %6s %-13s %8s" % ("", "", "GPU-s", "", "/ hour", "SCF it.", "%", "W", "SCF its.", "runs"))
     for name in names:
         c = data[name]
-        s, again, one, opened = [c["all"][x] for x in ("stream", "stream_2", "stream_1", "stream_open")]
+        s, again, one, opened, tensor = [c["all"][x] for x in ("stream", "stream_2", "stream_1", "stream_open", "stream_tensor")]
         used = [k for k, _, _ in c["crystals"] if c["best"].get(k)]
         note.append("%s atoms: %i of %i crystals have a time in all ways" % (name, len(used), len(c["crystals"])))
         if len(used) < min(4, len(c["crystals"])):
@@ -1082,7 +1086,8 @@ def sizes_table(work):
             # the same list in another order: the deviation of a single run, which follows from two of them
             error = (error ** 2 + 0.5 * (again["per"] / s["per"] - 1) ** 2) ** 0.5
         for x, program, e in ((s, "sirius.stream", error), (again, "  again, other order", None),
-                              (one, "sirius.stream, stacks=1", None), (opened, "  open_stack=yes", None)):
+                              (one, "sirius.stream, stacks=1", None), (opened, "  open_stack=yes", None),
+                              (tensor, "  tensor cores", None)):
             if x and x["per"]:
                 e = x["error"] if e is None else e
                 hour = None if x["cut"] else 3600 / (x["per"] * x["its"] / x["num"])
@@ -1100,13 +1105,16 @@ def sizes_table(work):
             # the same work: 1 if calls of two stacks at once do not slow each other down, 2 if they gain nothing
             b = dict(one["calls"])
             calls.append((name, "  two stacks / one", [(k, t / b[k]) for k, t in s["calls"] if b.get(k)]))
-        if opened:
-            a, b = ({x["id"]: x for x in read("%s/%s/%s/out.jsonl" % (base, name, y))} for y in ("stream", "stream_open"))
+        for y, what in ((opened, "open stack"), (tensor, "tensor cores")):
+            if not y:
+                continue
+            key = "stream_open" if y is opened else "stream_tensor"
+            a, b = ({x["id"]: x for x in read("%s/%s/%s/out.jsonl" % (base, name, z))} for z in ("stream", key))
             same = [k for k in a if k in b and "energy" in a[k] and "energy" in b[k] and a[k]["num_scf_steps"] == b[k]["num_scf_steps"]]
             d = {k: abs(a[k]["energy"] - b[k]["energy"]) for k in same}
             bad = sorted((k for k in same if d[k] > LIMITS[0]), key=lambda k: -d[k])
-            note.append("%s atoms, open stack: %i crystals with the same number of SCF iterations, largest difference of the energy "
-                        "%.1e Ha%s" % (name, len(same), max(d.values()) if d else 0,
+            note.append("%s atoms, %s: %i crystals with the same number of SCF iterations, largest difference of the energy "
+                        "%.1e Ha%s" % (name, what, len(same), max(d.values()) if d else 0,
                                        ", above %.0e: %s" % (LIMITS[0], ", ".join("%s %.1e" % (k, d[k]) for k in bad)) if bad else ""))
         stacks = sum(n * c["stack"][k]["per"] for k, n in steps.items()) / total
         rows[0][6] += "; %.3f from the lists of one crystal" % stacks

@@ -183,6 +183,8 @@ run "test, default" 200 env SIRIUS_STACKED_CHECK=1 "$test_bin"
 kernels_ok=$?
 run "test, other kernels" 100 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=lines SIRIUS_STACKED_GEMM_LARGE=1 \
     SIRIUS_STACKED_GEMM_TILE=64x32x32 "$test_bin"
+# the kernel for products with tensor cores is not the default, its failure stops nothing
+run "test, products with tensor cores" 100 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_GEMM_TILE=tensor64x64 "$test_bin"
 run "test, libraries" 200 env SIRIUS_STACKED_CHECK=1 SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=cublas \
     SIRIUS_STACKED_EIG=batched "$test_bin"
 libraries_ok=$?
@@ -195,6 +197,8 @@ run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=
 run "time of the kernels, default" 60 env SIRIUS_STACKED_PROFILE=1 "$test_bin" --no_tests --bench --crystals=32
 run "time of the kernels, lines and own matrix products" 60 env SIRIUS_STACKED_PROFILE=1 SIRIUS_STACKED_FFT=lines \
     SIRIUS_STACKED_GEMM=native "$test_bin" --no_tests --bench --crystals=32
+run "time of the kernels, products with tensor cores" 60 env SIRIUS_STACKED_PROFILE=1 SIRIUS_STACKED_GEMM_TILE=tensor64x64 \
+    "$test_bin" --no_tests --bench --crystals=32
 run "comparison of versions" 240 "$test_bin" --no_tests --scan
 # one large crystal: the stack are its k-points and spins, here 1 against all of them; the subspace has up to 3 x bands
 for size in "26 107 82 104" "41 200 70 1" "41 200 70 28" "60 288 99 1" "60 288 99 20"; do

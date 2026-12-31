@@ -48,9 +48,12 @@ if(SIRIUS_STACKED_CUDA_STANDIN)
   set(_variant_little_memory
       "SIRIUS_STACKED_FFT_CHUNK=1;SIRIUS_STACKED_GPU_MEMORY=160;SIRIUS_STACKED_GPU_WORK=30")
   set(_variant_other_kernels "SIRIUS_STACKED_FFT=lines;SIRIUS_STACKED_GEMM_LARGE=1;SIRIUS_STACKED_GEMM_TILE=64x64x32")
+  set(_variant_tensor "SIRIUS_STACKED_GEMM_TILE=tensor64x64;CUDA_STANDIN_ORDER=shuffle")
+  set(_variant_tensor_little_memory
+      "SIRIUS_STACKED_GEMM_TILE=tensor64x32;SIRIUS_STACKED_GPU_MEMORY=160;SIRIUS_STACKED_GPU_WORK=30")
   set(_variant_general_planes "SIRIUS_STACKED_FFT=planes_general")
   foreach(_v default reverse shuffle progress other_kernels general_planes libraries eig_not_merged priority
-             eig_fails eig_fails_twice eig_refuses eig_disorder little_memory)
+             eig_fails eig_fails_twice eig_refuses eig_disorder little_memory tensor tensor_little_memory)
     add_test(NAME "test_stacked_backend_standin_${_v}" COMMAND "test_stacked_backend" "--backend=cuda")
     set_tests_properties("test_stacked_backend_standin_${_v}" PROPERTIES ENVIRONMENT "${_check};${_variant_${_v}}")
   endforeach()

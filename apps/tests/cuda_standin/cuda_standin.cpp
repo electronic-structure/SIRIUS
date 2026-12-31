@@ -336,10 +336,10 @@ cudaSetDevice(int n)
 cudaError_t
 cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device)
 {
-    if (device != 0 || attr != cudaDevAttrMaxSharedMemoryPerBlockOptin) {
+    if (device != 0 || (attr != cudaDevAttrMaxSharedMemoryPerBlockOptin && attr != cudaDevAttrComputeCapabilityMajor)) {
         return cudaErrorInvalidValue;
     }
-    *value = 227 * 1024;
+    *value = attr == cudaDevAttrComputeCapabilityMajor ? 9 : 227 * 1024;
     return cudaSuccess;
 }
 
