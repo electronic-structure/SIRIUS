@@ -39,7 +39,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_SIZES_MINUTES   time for part 1 (default: 25)
   GH200_LARGE_MINUTES   time for part 2 (default: 29)
   GH200_NODE_SECONDS    time of each of the three runs with the long list (default: 240)
-  GH200_NODE_MINUTES    time for everything (default: 45): the runs with the long list take what the first part has left, if
+  GH200_NODE_MINUTES    time for everything (default: 48): the runs with the long list take what the first part has left, if
                         this is not enough for three of them there are no open stacks
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
@@ -61,7 +61,7 @@ large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
 # of part 1 and part 2
 large_minutes=("${GH200_SIZES_MINUTES:-25}" "${GH200_LARGE_MINUTES:-29}")
 seconds="${GH200_NODE_SECONDS:-240}"
-node_minutes="${GH200_NODE_MINUTES:-45}"
+node_minutes="${GH200_NODE_MINUTES:-48}"
 crystals="${GH200_NODE_CRYSTALS:-16384}"
 first_run="${GH200_FIRST_RUN:-1}"
 parts=("" "stream 16" "8" "32")
