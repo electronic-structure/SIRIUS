@@ -174,7 +174,7 @@ parse_options(int argn__, char** argv__)
         } else if (key == "--threads") {
             o.stream.num_workers = std::max(1, static_cast<int>(number()));
         } else if (key == "--omp_threads") {
-            o.stream.omp_threads = std::max(0, static_cast<int>(number()));
+            o.stream.omp_threads = std::max(0, static_cast<int>(number(true)));
         } else if (key == "--stack") {
             using s = Stream_options::stack_t;
             std::map<std::string, s> const m{{"yes", s::yes}, {"no", s::no}, {"auto", s::automatic}};

@@ -8,6 +8,7 @@
 
 /* TEST ONLY. Stand-in for a header of the CUDA toolkit, see README.md in this folder. */
 
+#include <atomic>
 #include <complex>
 #include <cstdio>
 #include <deque>
@@ -942,7 +943,7 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
     }
     int const every     = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
     bool const disorder = env("CUDA_STANDIN_SYEV_DISORDER", 0) != 0;
-    static int64_t num_calls{0};
+    static std::atomic<int64_t> num_calls{0};
     int64_t const call = ++num_calls;
     /* the host work space belongs to this call until it is done: a mark tells if somebody else has used it */
     if (host_bytes) {
