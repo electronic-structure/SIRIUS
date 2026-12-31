@@ -36,9 +36,9 @@ PARTS = {"": "sizes cells", "1": "sizes", "2": "cells"}
 CLASSES = ((2, 8, 4, 8, 500, 10, 2), (9, 16, 4, 8, 200, 8, 3), (17, 23, 4, 4, 100, 6, 4), (24, 60, 3, 3, 30, 5, 4))
 # largest number of SCF iterations for the check of the results
 CONVERGED = 40
-# largest difference of energy [Ha], forces [Ha/bohr] and stress [Ha/bohr^3] if both programs have converged. The density of the
-# crystals with "fast" is converged less
-LIMITS = {"fine": (1e-6, 1e-5, 1e-6), "fast": (1e-5, 1e-3, 1e-5)}
+# largest difference of energy [Ha], forces [Ha/bohr] and stress [Ha/bohr^3] if both programs have converged: both make the
+# same SCF iterations, also if the density is not converged well
+LIMITS = (1e-6, 1e-5, 1e-6)
 
 
 def read(name):
@@ -731,7 +731,6 @@ def differences(engine, scf):
 
 def check_table(work):
     """crystals which converge in both programs"""
-    accuracy = {d["id"]: d.get("accuracy", "fast") for d in read(work + "/in/crystals.jsonl")}
     folder, code, same = work + "/check", 0, 0
     if not os.path.exists(folder + "/scf/info"):
         return 0
@@ -754,15 +753,14 @@ def check_table(work):
             status = "PROBLEM: no convergence of sirius.stream"
         else:
             d = differences(y, x)
-            if any(a is not None and not a <= b for a, b in zip(d, LIMITS[accuracy.get(k, "fast")])):
+            if any(a is not None and not a <= b for a, b in zip(d, LIMITS)):
                 status = "PROBLEM: other results"
             else:
                 same += 1
         code = code or status.startswith("PROBLEM")
         print("%-14s %7s %7i %8s %8s %8s  %s" % (k, y.get("num_scf_steps", "-") if y else "-", len(x["times"]),
                                                 *[text(a, "%.0e") for a in d], status))
-    print("%i crystals have the same results; limits: %s" % (same, "; ".join(
-        "%s %.0e, %.0e, %.0e" % ((k,) + v) for k, v in sorted(LIMITS.items()))))
+    print("%i crystals have the same results, limits: %.0e, %.0e, %.0e" % ((same,) + LIMITS))
     return code
 
 
@@ -833,8 +831,9 @@ def sizes_table(work):
                text(per * power if per and power else None, "%.0f"), text(use, "%.0f"), text(power, "%.0f"), text(gain), text(hours),
                more))
     print("  <: the faster way to use sirius.scf; gain: sirius.stream against sirius.scf; SCF runs: up to convergence or the largest\n"
-          "  number of iterations, for sirius.scf with start, forces and stress, -: not all crystals have finished one; use: a kernel is on the GPU, it can be a small one (nvidia-smi); SM active, FP64 active and use of\n"
-          "  the memory are in the table of the GPU Saturation Scorer under the same names; J: energy of the GPU\n"
+          "  number of iterations, for sirius.scf with start, forces and stress, -: not all crystals have finished one\n"
+          "  use: a kernel is on the GPU, it can be a small one (nvidia-smi); SM active, FP64 active and use of the memory are in the\n"
+          "  table of the GPU Saturation Scorer under the same names; J: energy of the GPU\n"
           "  crystals without a time of sirius.scf are scaled with bands x k x plane waves x (bands + 150)")
     for x in note:
         print(x)
