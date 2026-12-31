@@ -347,6 +347,19 @@ class Radial_solver
     double epsabs_{1e-3};
     double epsrel_{1e-3};
 
+    struct potential_response_t
+    {
+        Spline<double> dv, source;
+        std::vector<double> p, dpdr;
+        potential_response_t(Radial_grid<double> const& grid, std::vector<double> const& direction)
+            : dv(grid, direction)
+            , source(grid)
+            , p(grid.num_points())
+            , dpdr(grid.num_points())
+        {
+        }
+    };
+
     /// Integrate system of two first-order differential equations forward starting from the origin.
     /// initial_scale__ matches the origin data to the scale of the source terms.
     /// With scale_factor__, keep the solution unnormalized and return its additional overflow scale.
@@ -355,7 +368,7 @@ class Radial_solver
     integrate_forward_gsl(double enu__, int l__, int k__, Spline<double>& chi_p__, Spline<double>& chi_q__,
                           std::vector<double>& p__, std::vector<double>& dpdr__, std::vector<double>& q__,
                           std::vector<double>& dqdr__, bool bound_state__, double initial_scale__ = 1.0,
-                          double* scale_factor__ = nullptr) const
+                          double* scale_factor__ = nullptr, potential_response_t* response__ = nullptr) const
     {
         struct params
         {
@@ -368,6 +381,7 @@ class Radial_solver
             Spline<double> const* ve;
             Spline<double> const* chi_p;
             Spline<double> const* chi_q;
+            potential_response_t const* response;
         };
 
         auto func = [](double x, double const* y, double* f, void* params__) -> int {
@@ -418,6 +432,11 @@ class Radial_solver
                     f[1] = -alpha * (p->enu - V) * y[0] + y[1] * p->kappa / x;
                     break;
                 }
+            }
+            if (p->response) {
+                double a = V - p->enu + p->l * (p->l + 1) / (2 * x * x);
+                f[2]     = 2 * y[3] + y[2] / x;
+                f[3]     = a * y[2] - y[3] / x + p->response->dv(p->ir, dx) * y[0] + p->response->source(p->ir, dx);
             }
             return GSL_SUCCESS;
         };
@@ -513,13 +532,14 @@ class Radial_solver
         auto integrate_forward = [&](int last_point) -> std::vector<int> {
             scale = 1.0;
             params p;
-            p.enu   = enu__;
-            p.l     = l__;
-            p.kappa = 0;
-            p.zn    = zn_;
-            p.ve    = &ve_;
-            p.chi_p = &chi_p__;
-            p.chi_q = &chi_q__;
+            p.enu      = enu__;
+            p.l        = l__;
+            p.kappa    = 0;
+            p.zn       = zn_;
+            p.ve       = &ve_;
+            p.chi_p    = &chi_p__;
+            p.chi_q    = &chi_q__;
+            p.response = response__;
             if (rel == relativity_t::dirac) {
                 if (k__ == l__) {
                     p.kappa = k__;
@@ -534,7 +554,7 @@ class Radial_solver
 
             /* initial conditions */
             double x = radial_grid_[0];
-            double y[2];
+            double y[4]{};
             switch (rel) {
                 case relativity_t::none:
                 case relativity_t::koelling_harmon:
@@ -575,12 +595,13 @@ class Radial_solver
             p__[0] = y[0];
             q__[0] = y[1];
 
-            gsl_odeiv2_system sys = {func, jac, 2, &p};
+            size_t dim            = response__ ? 4 : 2;
+            gsl_odeiv2_system sys = {func, response__ ? nullptr : +jac, dim, &p};
 
             const gsl_odeiv2_step_type* T = gsl_odeiv2_step_rk8pd;
-            gsl_odeiv2_step* s            = gsl_odeiv2_step_alloc(T, 2);
+            gsl_odeiv2_step* s            = gsl_odeiv2_step_alloc(T, dim);
             gsl_odeiv2_control* c         = gsl_odeiv2_control_y_new(epsabs_ * initial_scale__, epsrel_);
-            gsl_odeiv2_evolve* e          = gsl_odeiv2_evolve_alloc(2);
+            gsl_odeiv2_evolve* e          = gsl_odeiv2_evolve_alloc(dim);
 
             std::vector<int> ridx;
 
@@ -612,6 +633,10 @@ class Radial_solver
 
                 p__[p.ir + 1] = y[0];
                 q__[p.ir + 1] = y[1];
+                if (response__) {
+                    response__->p[p.ir + 1]    = y[2];
+                    response__->dpdr[p.ir + 1] = 2 * y[3] + y[2] / x1;
+                }
 
                 double const max_val{1e6};
 
@@ -621,9 +646,18 @@ class Radial_solver
                     for (int j = 0; j <= p.ir + 1; j++) {
                         p__[j] /= max_val;
                         q__[j] /= max_val;
+                        if (response__) {
+                            response__->p[j] /= max_val;
+                            response__->dpdr[j] /= max_val;
+                        }
                     }
                     y[0] /= max_val;
                     y[1] /= max_val;
+                    if (response__) {
+                        y[2] /= max_val;
+                        y[3] /= max_val;
+                        response__->source.scale(1.0 / max_val);
+                    }
 
                     chi_p__.scale(1.0 / max_val);
                     chi_q__.scale(1.0 / max_val);
@@ -708,6 +742,16 @@ class Radial_solver
             s(i) = std::pow(p__[i], 2);
         }
         auto norm = 1.0 / std::sqrt(s.interpolate().integrate(0));
+        if (response__) {
+            for (int i = 0; i < radial_grid_.num_points(); ++i) {
+                s(i) = p__[i] * response__->p[i];
+            }
+            double dlognorm = -norm * norm * s.interpolate().integrate(0);
+            for (int i = 0; i < radial_grid_.num_points(); ++i) {
+                response__->p[i]    = norm * (response__->p[i] + dlognorm * p__[i]);
+                response__->dpdr[i] = norm * (response__->dpdr[i] + dlognorm * dpdr__[i]);
+            }
+        }
         for (int i = 0; i < radial_grid_.num_points(); i++) {
             p__[i] *= norm;
             q__[i] *= norm;
@@ -734,6 +778,7 @@ class Radial_solver
         ve_.interpolate();
     }
 
+  private:
     /// Integrates the radial equation for a given energy and finds the m-th energy derivative of the radial solution.
     /** \param [in] rel Type of relativity
      *  \param [in] dme Order of energy derivative.
@@ -760,7 +805,7 @@ class Radial_solver
      *  \f]
      */
     auto
-    solve(relativity_t rel__, int dme__, int l__, double enu__) const
+    solve_impl(relativity_t rel__, int dme__, int l__, double enu__, potential_response_t* response__) const
     {
         int nr = num_points();
         std::vector<std::vector<double>> p;
@@ -783,6 +828,14 @@ class Radial_solver
             dqdr.push_back(std::vector<double>(nr));
 
             if (j) {
+                if (response__) {
+                    for (int i = 0; i < nr; ++i) {
+                        response__->source(i) = -j * response__->p[i];
+                    }
+                    response__->source.interpolate();
+                    // The initial data of every unnormalized order are independent of the potential.
+                    response__->p[0] = response__->dpdr[0] = 0;
+                }
                 if (rel__ == relativity_t::none || rel__ == relativity_t::zora) {
                     for (int i = 0; i < nr; i++) {
                         chi_q(i) = -j * p[j - 1][i];
@@ -874,7 +927,8 @@ class Radial_solver
             switch (rel__) {
                 case relativity_t::none: {
                     nn = integrate_forward_gsl<relativity_t::none>(enu__, l__, 0, chi_p, chi_q, p[j], dpdr[j], q[j],
-                                                                   dqdr[j], false, initial_scale, intermediate_scale);
+                                                                   dqdr[j], false, initial_scale, intermediate_scale,
+                                                                   response__);
                     break;
                 }
                 case relativity_t::koelling_harmon: {
@@ -908,10 +962,16 @@ class Radial_solver
                 }
             }
         }
-        /* save the results */
+        return make_result(nn, p.back(), dpdr.back());
+    }
+
+    radial_solver_result_t
+    make_result(int nn, std::vector<double> const& p, std::vector<double> const& dpdr) const
+    {
+        int nr = num_points();
         std::vector<double> rdudr(nr);
         for (int i = 0; i < nr; i++) {
-            rdudr[i] = dpdr.back()[i] - p.back()[i] * radial_grid_.x_inv(i);
+            rdudr[i] = dpdr[i] - p[i] * radial_grid_.x_inv(i);
         }
 
         double R = radial_grid_.last();
@@ -919,14 +979,33 @@ class Radial_solver
         /* 1st radial derivative of u(r) */
         std::array<double, 3> uderiv;
         /* p(r) = u(r)*r -> u(r) = p(r) / r */
-        uderiv[0] = p.back().back() / R;
-        uderiv[1] = (dpdr.back().back() - p.back().back() / R) / R;
+        uderiv[0] = p.back() / R;
+        uderiv[1] = (dpdr.back() - p.back() / R) / R;
         /* 2nd radial derivative of u(r) */
-        Spline<double> sdpdr(radial_grid_, dpdr.back());
+        Spline<double> sdpdr(radial_grid_, dpdr);
         sdpdr.interpolate();
-        uderiv[2] = (sdpdr.deriv(1, nr - 1) - 2 * dpdr.back().back() / R + 2 * p.back().back() / std::pow(R, 2)) / R;
+        uderiv[2] = (sdpdr.deriv(1, nr - 1) - 2 * dpdr.back() / R + 2 * p.back() / std::pow(R, 2)) / R;
 
-        return radial_solver_result_t{nn, p.back(), rdudr, uderiv};
+        return radial_solver_result_t{nn, p, std::move(rdudr), uderiv};
+    }
+
+  public:
+    auto
+    solve(relativity_t rel__, int dme__, int l__, double enu__) const
+    {
+        return solve_impl(rel__, dme__, l__, enu__, nullptr);
+    }
+
+    /// Nonrelativistic valence solution and its derivative for a variation of V(r)-E.
+    auto
+    solve_potential_response(int dme, int l, double enu, std::vector<double> const& direction) const
+    {
+        if (direction.size() != static_cast<size_t>(num_points()) || dme < 0 || l < 0) {
+            RTE_THROW("invalid radial potential direction or quantum numbers");
+        }
+        potential_response_t response(radial_grid_, direction);
+        auto value = solve_impl(relativity_t::none, dme, l, enu, &response);
+        return std::pair{std::move(value), make_result(0, response.p, response.dpdr)};
     }
 
     inline double

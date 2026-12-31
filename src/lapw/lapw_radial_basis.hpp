@@ -70,6 +70,38 @@ struct lapw_radial_basis_t
     int
     find_enu();
 
+    struct radial_response_t
+    {
+        mdarray<double, 3> radial;
+        mdarray<double, 2> surface;
+
+        explicit radial_response_t(Atom_type const& type)
+            : radial({type.num_mt_points(), type.mt_radial_basis_size(), 2})
+            , surface({3, type.mt_radial_basis_size() - type.num_lo_descriptors()})
+        {
+        }
+    };
+
+    /// Response of the valence basis and its matching data at the muffin-tin surface.
+    radial_response_t
+    potential_response(std::vector<double> const& dv, decltype(lapw_point_core_t::states) const& dcore) const;
+
+  private:
+    using enu_directions_t = std::map<std::pair<int, int>, std::vector<double>>;
+
+    int
+    generate_aw(mdarray<double, 3>& rf, mdarray<double, 2>& sd, radial_response_t* dr = nullptr,
+                std::vector<double> const* dv = nullptr, decltype(lapw_point_core_t::states) const* dcore = nullptr,
+                enu_directions_t const* directions = nullptr) const;
+
+    enu_directions_t
+    enu_directions(std::vector<double> const& dv) const;
+
+    mdarray<double, 2>
+    local_orbital_response(int idxlo, std::vector<double> const& dv, decltype(lapw_point_core_t::states) const& dcore,
+                           enu_directions_t const& directions) const;
+
+  public:
     int
     generate_aw_radial_functions();
 

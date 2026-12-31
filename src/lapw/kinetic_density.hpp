@@ -10,6 +10,13 @@
 
 namespace sirius {
 
+/// A product of two radial functions (q=0) or r-scaled derivatives (q=1), or its first variation.
+inline double
+lapw_radial_product(mdarray<double, 3> const& rf, mdarray<double, 3> const* dr, int ir, int i, int j, int q)
+{
+    return dr ? (*dr)(ir, i, q) * rf(ir, j, q) + rf(ir, i, q) * (*dr)(ir, j, q) : rf(ir, i, q) * rf(ir, j, q);
+}
+
 /// Use the same AW and LO radial derivatives for the valence tau and its orbital adjoint.
 inline Spheric_kinetic_density_operator<std::complex<double>>
 lapw_kinetic_density_operator(Radial_grid<double> const& grid__, basis_functions_index const& indexb__,

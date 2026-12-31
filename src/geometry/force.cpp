@@ -12,6 +12,7 @@
  */
 
 #include "force.hpp"
+#include "dft/lapw_response.hpp"
 #include "k_point/k_point.hpp"
 #include "k_point/k_point_set.hpp"
 #include "lapw/matching_coefficients.hpp"
@@ -197,6 +198,24 @@ Force::calc_forces_total()
 mdarray<double, 2> const&
 Force::calc_forces_total(bool add_scf_corr)
 {
+    if (ctx_.full_potential() && ctx_.cb().external_xc_) {
+        auto const& cell = ctx_.unit_cell();
+        Hamiltonian0<double> h(potential_, potential_.create_lapw_basis());
+        LAPW_response response(h, kset_);
+        auto xc = potential_.external_xc_geometry(density_);
+        calc_forces_dftd4();
+        forces_total_ = mdarray<double, 2>({3, cell.num_atoms()});
+        for (int ia = 0; ia < cell.num_atoms(); ++ia)
+            for (int k = 0; k < 3; ++k) {
+                xc_geometry_direction_t direction(cell.num_atoms());
+                direction.atoms[ia][k] = 1.;
+                auto sc =
+                        response.geometry_response(density_, direction, ctx_.cb().external_xc_response_tolerance_, 200);
+                forces_total_(k, ia) =
+                        forces_dftd4_(k, ia) - response.free_energy_derivative(density_, direction, sc, xc);
+            }
+        return forces_total_;
+    }
     xc_geometry_derivatives_t geometry(ctx_.unit_cell().num_atoms());
     if (ctx_.cb().external_xc_) {
         geometry = potential_.external_xc_geometry(density_);
