@@ -39,8 +39,10 @@ CLASSES = {"small": ((2, 8, 4, 8, 8), (9, 16, 4, 8, 8)), "large": ((17, 23, 4, 4
 # calculate these crystals with a coarser grid, which has 1/4 to 1/8 of the k-points; what else is large in them stays
 GRIDS = {"CrRh2Se4": [6, 6, 4], "F8Mg2Sr2": [6, 6, 4], "Al8Mn4Sc": [5, 5, 4], "Cr2Mn2O12Y4": [4, 4, 3],
          "In8Lu10Ni4": [3, 2, 6]}
-# the list of a class once more with other options, if there is time: one host thread for each crystal, open stack
-OTHERS = (("stream_cores", "--omp_threads=1", ("24-60", "17-23", "09-16")), ("stream_open", "--open_stack=yes", ("09-16", "24-60")))
+# the list of a class once more with other options, in this order while there is time: name, option, class. One host thread for
+# each crystal, one stack, the open stack
+OTHERS = (("stream_cores", "--omp_threads=1", "24-60"), ("stream_1", "--stacks=1", "24-60"), ("stream_cores", "--omp_threads=1", "09-16"),
+          ("stream_open", "--open_stack=yes", "09-16"), ("stream_cores", "--omp_threads=1", "17-23"))
 # crystals of the run "whole": up to convergence with forces and stress. They are small and converge in both programs in about
 # 20 SCF iterations, others would need too much time
 WHOLE = ("Al2O8P2", "Au4Br4", "CsCu3O2")
@@ -528,13 +530,12 @@ def run_sizes(gpu, name, jobs, seconds):
             # random, because a list of a real project has no order
             random.Random(2).shuffle(todo)
             again[name] = (todo, mixture(name, todo, "stream", limit))
-    for key, option, names in OTHERS:
+    for key, option, name in OTHERS:
+        todo, t = again.get(name, ((), 0))
         if key == "stream_cores" and one_thread():
             option = "--omp_threads=0"  # what is not the default: idle cores work for the crystals
-        for name in names:
-            todo, t = again.get(name, ((), 0))
-            if todo and gpu.stopped != "stopped" and plan.end - time.time() > 1.2 * t + 5:
-                mixture(name, todo, key, plan.end - time.time() - 3, option)
+        if todo and gpu.stopped != "stopped" and plan.end - time.time() > 1.15 * t + 5:
+            mixture(name, todo, key, plan.end - time.time() - 3, option)
     return len(good) == 3 or number("GH200_CELLS_PROCESSES", 2) == 1
 
 
@@ -1175,7 +1176,7 @@ def sizes_table(work):
         c = json.load(open("%s/%s/class" % (base, name)))
         c["scf"] = {n: {k: work_scf("%s/%s/scf_%i/%s" % (base, name, n, k)) for k, _, _ in c["crystals"]} for n in c["ways"]}
         c["stack"] = {k: work_stream("%s/%s/stack/%s" % (base, name, k)) for k, _, _ in c["crystals"]}
-        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ("stream",) + tuple(x[0] for x in OTHERS)}
+        c["all"] = {x: work_stream("%s/%s/%s" % (base, name, x)) for x in ["stream"] + [x[0] for x in OTHERS]}
         data[name] = c
     print("\nThe same crystals, settings and SCF iterations in both programs, first geometry, two spins; GPU-s: seconds of the GPU for")
     print("one SCF iteration, the first one included, +- %. sirius.stream: a list of copies of one crystal, all seconds from the first")
@@ -1251,7 +1252,7 @@ def sizes_table(work):
                 if x["calls"]:
                     calls.append((name, program.strip(), x["calls"]))
                 times.append((name, program.strip(), x))
-        for key, _, _ in OTHERS:
+        for key in list(c["all"])[1:]:
             if not c["all"][key]:
                 continue
             a, b = ({x["id"]: x for x in read("%s/%s/%s/out.jsonl" % (base, name, y))} for y in ("stream", key))

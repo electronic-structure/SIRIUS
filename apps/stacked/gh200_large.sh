@@ -42,7 +42,7 @@ Environment variables:
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
   GH200_CELLS_SECONDS         time for each of the runs (default: what GH200_MINUTES leaves, 900 without it). Each part needs
-                              29 to 31 minutes for a time of each crystal in each way
+                              29 to 36 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)
