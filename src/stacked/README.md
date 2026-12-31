@@ -143,8 +143,13 @@ At the end `sirius.stream` prints a table for start, steady state and end of the
 as many crystals are finished as were in work at once, the end begins when there is nothing left to replace finished crystals.
 Only the steady state tells the speed for a long list. The table also says why the device had no work.
 
+The table before it has the time on the device for each kind of call (from CUDA events, `SIRIUS_STACKED_TIMES=0` switches them
+off). `between` is the time without any call in the queue. Two stacks share the device: a call takes longer then, and what one
+kind of call costs is only seen with `--stacks=1`.
+
 cuSOLVER does not converge for some matrices of crystals with high symmetry. Such a matrix is solved again alone with
-`Xsyevd` and, if this fails too, with LAPACK on the host (`heevd_host`; the test without SIRIUS has its own solver for this).
+`Xsyevd`, with its rows and columns in reversed order (in the same order 49 of 134 matrices failed again; eight of
+them were tried in reversed order, all were solved), and, if this fails too, with LAPACK on the host (`heevd_host`; the test without SIRIUS has its own solver for this).
 Nothing is wrong with the result then; the line `EIGEN-SOLVER` of `sirius.stream` has the numbers. With
 `SIRIUS_STACKED_DUMP=folder` up to 10 of these matrices are saved.
 
