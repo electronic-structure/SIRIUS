@@ -13,11 +13,13 @@ help_text="Crystals with 2 to 60 atoms on one GH200: sirius.stream and sirius.sc
   LOG           name of the log file (default: gh200_large.log)
 
 How well is the GPU used at each size of the crystals by sirius.stream, one sirius.scf and several of them? Runs:
-  sizes         First a trial of each way with the smallest crystal, less than a minute: if sirius.stream or sirius.scf does not
-                work, everything stops here. Then classes of 2-8, 9-16, 17-23 and 24-60 atoms: the same crystals, settings and
-                largest number of SCF iterations in the three ways on the same GPU, with cut-offs and k-points for production,
-                sirius.stream with its default settings and with one stack. SCF iterations per GPU-second, SCF runs per hour,
-                energy, use of the GPU. Then crystals which converge: same energy, forces, stress?
+  small, large  First a trial of each way with the smallest crystal, less than a minute: if sirius.stream or sirius.scf does not
+                work, everything stops here. Then classes of 2-8 and 9-16 atoms (small) and of 17-23 and 24-60 atoms (large): the
+                same crystals, settings and number of SCF iterations in all ways on the same GPU, with cut-offs for production.
+                Each crystal in several sirius.scf at the same time, in one, and a list of copies of it in sirius.stream, then all
+                crystals of the class in sirius.stream. This is a fixed work, its time is that of the GPU from the first to the
+                last SCF iteration. SCF iterations per GPU-second with an error, SCF runs per hour, energy, use of the GPU
+  check         crystals which converge: same energy, forces, stress?
   cells         inputs of GH200_CELLS_DIR: some SCF iterations of each cell alone, of several copies at once, with one spin,
                 and in one and several sirius.scf
 A crystal which does not converge is a line in the table. Problems are only: other results in the two programs, a crash, a
@@ -34,21 +36,23 @@ Environment variables:
   SIRIUS_SCF, SIRIUS_STREAM   programs (default: searched in PATH and in build folders of this repository)
   LAUNCH                      put before each program that uses MPI, only if they do not start alone
   GH200_WORK                  folder for temporary files (default: a new one in /dev/shm, removed at the end)
-  GH200_PART                  for gh200_node.sh, each part on another module: 1: sizes; 2: cells (default: both)
+  GH200_PART                  for gh200_node.sh, each part on another module: 1: small, check; 2: large, cells (default: both)
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
-  GH200_CELLS_SECONDS         time for each of the two runs (default: what GH200_MINUTES leaves, 900 without it). The sizes need
+  GH200_CELLS_SECONDS         time for each of the runs (default: what GH200_MINUTES leaves, 900 without it). Each part needs
                               about 25 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)
   GH200_CELLS_COPIES          copies of a cell at once (default: 3)
-  GH200_CELLS_PROCESSES       processes of sirius.scf at once in the run sizes (default: 8, 8, 4 and 3 in the classes)
+  GH200_CELLS_PROCESSES       processes of sirius.scf at once in the classes (default: 8, 8, 4 and 3)
   GH200_CELLS_LARGE           crystals in the class of 24 to 60 atoms (default: 3)
-  GH200_CELLS_LIMIT           largest number of SCF iterations in the run sizes (default: 10, 8, 6 and 5 in the classes)
+  GH200_CELLS_LIMIT           SCF iterations of each crystal in the classes (default: 10, 8, 6 and 5)
+  GH200_CELLS_STACK           copies of a crystal in sirius.stream (default: from the time of sirius.scf)
+  GH200_CELLS_MIXTURE         copies of each crystal in the list with all of a class (default: from the times of the copies)
   GH200_CELLS_ITERATIONS      SCF iterations of the cells after the first one (default: 4)
   GH200_CELLS_HOST_MEMORY     --host_memory of sirius.stream in GB (default: 90)
-  GH200_CELLS_HOST_LIMIT      a run with more host memory in GB is stopped (default: 105, a module has 120)
+  GH200_CELLS_HOST_FREE       a run is stopped if the module has less free host memory in GB (default: 8)
   GH200_CELLS_STREAM_OPTIONS  more options for sirius.stream (default: GH200_STREAM_OPTIONS)
   GH200_SPECIES               folder which was written by larger_cells/make_species.py: nothing is downloaded
 "
@@ -71,12 +75,13 @@ for x in python3 taskset nvidia-smi; do
     command -v $x > /dev/null || stop "$x is not in PATH"
 done
 for x in "${GH200_CELLS_SECONDS:-1}" "${GH200_CELLS_ITERATIONS:-1}" "${GH200_CELLS_LIMIT:-1}" "${GH200_CELLS_LARGE:-1}" \
-    "${GH200_CELLS_HOST_MEMORY:-1}" "${GH200_CELLS_COPIES:-1}" "${GH200_CELLS_PROCESSES:-1}" "${GH200_MINUTES:-1}"; do
+    "${GH200_CELLS_HOST_MEMORY:-1}" "${GH200_CELLS_COPIES:-1}" "${GH200_CELLS_PROCESSES:-1}" "${GH200_MINUTES:-1}" \
+    "${GH200_CELLS_STACK:-1}" "${GH200_CELLS_MIXTURE:-1}" "${GH200_CELLS_HOST_FREE:-1}"; do
     case "$x" in "" | 0 | *[!0-9]*) stop "'$x' is not a number" ;; esac
 done
 case "$GH200_PART" in "" | [12]) ;; *) stop "GH200_PART must be 1 or 2" ;; esac
 for x in $GH200_CELLS_RUNS; do
-    case "$x" in sizes | cells) ;; *) stop "there is no run $x" ;; esac
+    case "$x" in small | large | check | cells) ;; *) stop "there is no run $x" ;; esac
 done
 # find_program PROGRAM FOLDER VALUE
 find_program() {
