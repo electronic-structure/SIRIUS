@@ -174,6 +174,15 @@ Local_operator<T>::Local_operator(Simulation_context const& ctx__, fft::spfft_tr
                 vtau0_[s] = vtau_vec_[s]->f_0().real();
             }
             vtau_vec_[s]->fft_transform(1);
+            if (s < 2) {
+                veff_vtau_vec_[s] = std::make_unique<Smooth_periodic_function<T>>(laplacian(*vtau_vec_[s]));
+                auto& v           = *veff_vtau_vec_[s];
+                v.fft_transform(1);
+                #pragma omp parallel for schedule(static)
+                for (int ir = 0; ir < fft_coarse_.local_slice_size(); ir++) {
+                    v.value(ir) = veff_vec_[s]->value(ir) + T(0.25) * v.value(ir);
+                }
+            }
         }
     }
 
@@ -190,6 +199,12 @@ Local_operator<T>::Local_operator(Simulation_context const& ctx__, fft::spfft_tr
                                           mdarray_label("Local_operator::buf_rg_"));
     /* move functions to GPU */
     if (fft_coarse_.processing_unit() == device_t::GPU) {
+        for (int s = 0; s < 2; s++) {
+            if (veff_vtau_vec_[s]) {
+                vtau_vec_[s]->values().allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
+                veff_vtau_vec_[s]->values().allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
+            }
+        }
         for (int j = 0; j < 6; j++) {
             if (veff_vec_[j]) {
                 veff_vec_[j]->values().allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
@@ -213,6 +228,10 @@ Local_operator<T>::prepare_k(fft::Gvec_fft const& gkvec_p__)
             mdarray<T, 2>({ngv_fft, 3}, get_memory_pool(memory_t::host), mdarray_label("Local_operator::gkvec_cart"));
     vphi_ = mdarray<std::complex<T>, 1>({ngv_fft}, get_memory_pool(memory_t::host),
                                         mdarray_label("Local_operator::vphi"));
+    if (vtau_vec_[0]) {
+        vtau_phi_ = mdarray<std::complex<T>, 1>({ngv_fft}, get_memory_pool(memory_t::host),
+                                                mdarray_label("Local_operator::vtau_phi"));
+    }
 
     #pragma omp parallel for schedule(static)
     for (int ig_loc = 0; ig_loc < ngv_fft; ig_loc++) {
@@ -228,6 +247,9 @@ Local_operator<T>::prepare_k(fft::Gvec_fft const& gkvec_p__)
         pw_ekin_.allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
         vphi_.allocate(get_memory_pool(memory_t::device));
         gkvec_cart_.allocate(get_memory_pool(memory_t::device)).copy_to(memory_t::device);
+        if (vtau_vec_[0]) {
+            vtau_phi_.allocate(get_memory_pool(memory_t::device));
+        }
     }
 }
 
@@ -451,6 +473,71 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
         }
     };
 
+    /* apply kinetic energy, effective potential and the generalized Kohn-Sham term -1/2 div(v_tau grad(phi)) to a
+       scalar wave-function; see the description of veff_vtau_vec_ */
+    auto apply_h_vtau = [&](int s, wf::band_index i) {
+        auto phi_mem  = phi_fft[s].on_device() ? memory_t::device : memory_t::host;
+        auto hphi_mem = hphi_fft[s].on_device() ? memory_t::device : memory_t::host;
+        auto phi      = phi_fft[s].at(phi_mem, 0, i);
+        auto phi_rg   = reinterpret_cast<T*>(buf_rg_.at(spfft_mem));
+
+        /* [T*phi](G) */
+        if (phi_mem == memory_t::device) {
+            mul_by_veff_complex_real_gpu<T>(ngv_fft, phi, pw_ekin_.at(memory_t::device),
+                                            vtau_phi_.at(memory_t::device));
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (int ig = 0; ig < ngv_fft; ig++) {
+                vtau_phi_[ig] = pw_ekin_[ig] * phi[ig];
+            }
+        }
+        /* phi(G) -> phi(r) and [T*phi](G) -> [T*phi](r) */
+        spfftk__.backward(phi, phi_rg);
+        spfftk__.backward(vtau_phi_.at(phi_mem), spfft_pu);
+
+        /* buf_rg     : 1/2 v_tau(r)phi(r)
+           FFT buffer : (V(r) + 1/4 nabla^2 v_tau(r))phi(r) + 1/2 v_tau(r)[T*phi](r) */
+        int nc    = (spfftk__.type() == fft::transform_t::r2c) ? 1 : 2;
+        auto veff = veff_vtau_vec_[s]->values().at(spfft_mem);
+        auto vtau = vtau_vec_[s]->values().at(spfft_mem);
+        switch (spfft_pu) {
+            case device_t::CPU: {
+                #pragma omp parallel for schedule(static)
+                for (int ir = 0; ir < nr; ir++) {
+                    T v = T(0.5) * vtau[ir];
+                    for (int j = nc * ir; j < nc * (ir + 1); j++) {
+                        T p          = phi_rg[j];
+                        phi_rg[j]    = v * p;
+                        spfft_buf[j] = veff[ir] * p + v * spfft_buf[j];
+                    }
+                }
+                break;
+            }
+            case device_t::GPU: {
+                apply_veff_vtau_gpu<T>(nr, nc, veff, vtau, phi_rg, spfft_buf);
+                break;
+            }
+        }
+        spfftk__.forward(phi_rg, vtau_phi_.at(spfft_mem), spfft::ScalingType::Full);
+        vphi_to_G();
+
+        if (hphi_mem == memory_t::device) {
+            add_to_hphi_vtau_pw_gpu<T>(ngv_fft, pw_ekin_.at(memory_t::device), phi_fft[s].at(memory_t::device, 0, i),
+                                       vtau_phi_.at(memory_t::device), vphi_.at(memory_t::device),
+                                       hphi_fft[s].at(memory_t::device, 0, i));
+        } else {
+            if (spfft_pu == device_t::GPU) {
+                vphi_.copy_to(memory_t::host);
+                vtau_phi_.copy_to(memory_t::host);
+            }
+            #pragma omp parallel for schedule(static)
+            for (int ig = 0; ig < ngv_fft; ig++) {
+                hphi_fft[s].pw_coeffs(ig, i) +=
+                        pw_ekin_[ig] * (phi_fft[s].pw_coeffs(ig, i) + vtau_phi_[ig]) + vphi_[ig];
+            }
+        }
+    };
+
     PROFILE_START("sirius::Local_operator::apply_h|bands");
     for (int i = 0; i < spl_num_wf.local_size(); i++) {
 
@@ -496,6 +583,8 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
             spfftk__.forward(buf_rg_.at(spfft_mem), vphi_.at(spfft_mem), spfft::ScalingType::Full);
             /* add to hphi_{u} with kinetic energy */
             add_to_hphi(0, wf::band_index(i));
+        } else if (vtau_vec_[0]) { /* spin-collinear or non-magnetic case with kinetic potential */
+            apply_h_vtau(spins__.begin().get(), wf::band_index(i));
         } else { /* spin-collinear or non-magnetic case */
             int s        = spins__.begin().get();
             auto phi_mem = phi_fft[s].on_device() ? memory_t::device : memory_t::host;
@@ -517,24 +606,6 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
             auto b = wf::band_index(i);
             op.add_spinor_potential(v, {phi_fft[0].at(memory_t::host, 0, b), phi_fft[1].at(memory_t::host, 0, b)},
                                     {hphi_fft[0].at(memory_t::host, 0, b), hphi_fft[1].at(memory_t::host, 0, b)});
-        }
-    } else if (vtau_vec_[0]) {
-        // Add -1/2 div(v_tau grad(psi)) to the completed band block using host FFT buffers.
-        int s = spins__.begin().get();
-        if (phi_fft[s].on_device()) {
-            phi_fft[s].copy_to(memory_t::host);
-        }
-        if (hphi_fft[s].on_device()) {
-            hphi_fft[s].copy_to(memory_t::host);
-        }
-        wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
-        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
-            op.add_potential(vtau_vec_[s]->values().at(memory_t::host),
-                             phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
-                             hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
-        }
-        if (hphi_fft[s].on_device()) {
-            hphi_fft[s].copy_to(memory_t::device);
         }
     }
     PROFILE_STOP("sirius::Local_operator::apply_h|bands");

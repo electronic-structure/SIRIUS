@@ -313,6 +313,19 @@ class Transform
         this->backward(reinterpret_cast<std::complex<T> const*>(input__), output_location__);
     }
 
+    /// Transform from the frequency domain to a given space-domain array instead of the space-domain buffer.
+    /** \param [in]  input   Frequency-domain data (complex values, host or device memory).
+     *  \param [out] output  Space-domain data (host or device memory) in the format of space_domain_data(). */
+    void
+    backward(std::complex<T> const* input__, T* output__)
+    {
+        if (c2c_) {
+            c2c_->backward(input__, reinterpret_cast<std::complex<T>*>(output__));
+        } else {
+            r2c_->backward(input__, output__);
+        }
+    }
+
     /// Transform from the space domain to the frequency domain.
     /** \param [in]  input_location  Location of the space-domain buffer with the input data.
      *  \param [out] output          Frequency-domain data (complex values, host or device memory).
@@ -333,6 +346,20 @@ class Transform
     forward(device_t input_location__, T* output__, spfft::ScalingType scaling__ = spfft::ScalingType::None)
     {
         this->forward(input_location__, reinterpret_cast<std::complex<T>*>(output__), scaling__);
+    }
+
+    /// Transform from a given space-domain array instead of the space-domain buffer to the frequency domain.
+    /** \param [in]  input    Space-domain data (host or device memory) in the format of space_domain_data().
+     *  \param [out] output   Frequency-domain data (complex values, host or device memory).
+     *  \param [in]  scaling  Scaling of the output. */
+    void
+    forward(T const* input__, std::complex<T>* output__, spfft::ScalingType scaling__ = spfft::ScalingType::None)
+    {
+        if (c2c_) {
+            c2c_->forward(reinterpret_cast<std::complex<T> const*>(input__), output__, scaling__);
+        } else {
+            r2c_->forward(input__, output__, scaling__);
+        }
     }
 
     /// Transform complex space-domain data from a given array to the frequency domain (C2C transforms only).
