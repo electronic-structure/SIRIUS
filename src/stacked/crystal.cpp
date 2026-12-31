@@ -1414,10 +1414,6 @@ Crystal::finish()
         saved_.reset();
         destroy_context();
     }
-    if (!result_.contains("relaxation") && !history_.empty()) {
-        /* not finished: the geometries up to now */
-        result_["relaxation"] = history_;
-    }
     result_["num_scf_steps"] = num_scf_steps_;
     timers_["total"]         = std::chrono::duration<double>(clock_t::now() - start_).count();
     for (auto& e : timers_) {
