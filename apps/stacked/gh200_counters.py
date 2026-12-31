@@ -22,7 +22,7 @@ RUNS = (("planes", 45, 60, 16), ("planes", 72, 200, 4), ("planes_general", 45, 6
 # MB of the GPU for the test. ncu saves all memory which a kernel could change and restores it before each repetition. With the
 # usual 85% of the GPU there is no room for the copy on the device, it goes to the host for each kernel.
 MEMORY = 6000
-KERNELS = "Plane_|Fft_plane_|Fft_yz_|[Gg][Ee][Mm][Mm]"
+KERNELS = ".*(Plane_|Fft_plane_|Fft_yz_|[Gg][Ee][Mm][Mm]).*"
 STALLS = {"long_scoreboard": "device memory or L1", "short_scoreboard": "shared memory", "barrier": "barrier",
           "math_pipe_throttle": "arithmetic units busy", "mio_throttle": "memory queue full", "wait": "fixed latency",
           "no_instruction": "no instruction", "imc_miss": "constants", "not_selected": "other warp was taken",
@@ -84,62 +84,81 @@ def table(label, name):
     return len(best) > 0
 
 
+def run_ncu(ncu, options, test, env, folder, limit):
+    """Run the test with ncu. Return the lines of the output of both, the exit code, None if the time was over."""
+    out, text = os.path.join(folder, "counters.csv"), os.path.join(folder, "counters.txt")
+    if os.path.exists(out):
+        os.remove(out)
+    command = shlex.split(os.environ.get("LAUNCH", "")) + [
+        ncu, "--csv", "--page", "raw", "--print-fp", "--print-units", "base", "--print-metric-name", "name"]
+    command += [out if x == "OUT" else x for x in options] + test
+    code = None
+    with open(text, "w") as f:
+        p = subprocess.Popen(command, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = p.wait(limit)
+        except subprocess.TimeoutExpired:
+            for s in (signal.SIGINT, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, s)
+                    p.wait(4)
+                    break
+                except (subprocess.TimeoutExpired, ProcessLookupError):
+                    pass
+    if not os.path.exists(out):
+        os.rename(text, out)
+    return [x.strip() for n in (out, text) if os.path.exists(n) for x in open(n, errors="replace")], code
+
+
 def main():
-    test, folder, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    test, folder, seconds = sys.argv[1], os.path.abspath(sys.argv[2]), float(sys.argv[3])
     ncu = find_ncu()
     if ncu is None:
         print("no counters: ncu is not in this installation of CUDA")
         return
     end = time.time() + seconds
-    metrics = ",".join(list(METRICS.values()) + [STALL_METRIC % k for k in STALLS])
+    metrics = ["--metrics", ",".join(list(METRICS.values()) + [STALL_METRIC % k for k in STALLS])]
+    # The first way measures only our kernels, each once for each size of a launch. If it finds nothing, the second one takes
+    # the first launches of the program, whatever they are, and writes to the screen instead of a file.
+    ways = [["--log-file", "OUT", "--kernel-name-base", "demangled", "--kernel-name", "regex:" + KERNELS, "--filter-mode",
+             "per-launch-config", "--launch-count", "1"] + metrics,
+            ["--launch-count", "60"] + metrics]
     header = False
     for method, box, bands, kpoints in RUNS:
-        limit = min(end - time.time() - 8, seconds / 2)
-        if limit < 10:
-            print("no time left for the other runs")
-            return
-        out = os.path.join(folder, "counters.csv")
-        text = os.path.join(folder, "counters.txt")
-        if os.path.exists(out):
-            os.remove(out)
         # ncu keeps a lock and settings of the user in these folders
         env = dict(os.environ, SIRIUS_STACKED_FFT=method, SIRIUS_STACKED_GPU_MEMORY=str(MEMORY), TMPDIR=folder,
                    HOME=folder)
-        start = time.time()
-        command = shlex.split(os.environ.get("LAUNCH", "")) + [
-            ncu, "--csv", "--print-fp", "--print-units", "base", "--print-metric-name", "name", "--log-file", out,
-            "--kernel-name-base", "demangled", "--kernel-name", "regex:" + KERNELS,
-            "--filter-mode", "per-launch-config", "--launch-count", "1", "--metrics", metrics,
-            test, "--no_tests", "--bench", "--crystals=1", "--repeat=1", "--kpoints=%i" % kpoints,
-            "--box=%i" % box, "--bands=%i" % bands]
-        stopped = False
-        with open(text, "w") as f:
-            p = subprocess.Popen(command, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                p.wait(limit)
-            except subprocess.TimeoutExpired:
-                stopped = True
-                for s in (signal.SIGINT, signal.SIGKILL):
-                    try:
-                        os.killpg(p.pid, s)
-                        p.wait(4)
-                        break
-                    except (subprocess.TimeoutExpired, ProcessLookupError):
-                        pass
-        lines = [x.strip() for n in (out, text) if os.path.exists(n) for x in open(n, errors="replace")]
-        if not header and any(x.startswith('"ID"') for x in lines):
-            header = True
-            print("the longest launch of each kernel; DP: use of the units for double precision; conflicts: those of "
-                  "banks\nin shared memory per cycle; then: what the warps do or wait for")
-            print("%-22s %-36s %8s %6s %6s %7s %6s %6s %6s %8s" %
-                  ("version, box", "kernel", "ms", "TB/s", "of max", "warps", "SM on", "IPC", "DP", "conflicts"))
-        # one line for each kernel when it is ready
-        count = sum(x.startswith("==PROF== Profiling") for x in lines)
-        print("%s, box %i: %i launches were measured in %.0f s" % (method, box, count, time.time() - start))
-        if not (os.path.exists(out) and table("%s, %i" % (method, box), out)):
+        command = [test, "--no_tests", "--bench", "--crystals=1", "--repeat=1", "--kpoints=%i" % kpoints,
+                   "--box=%i" % box, "--bands=%i" % bands]
+        while ways:
+            limit = min(end - time.time() - 8, seconds / 2)
+            if limit < 10:
+                print("no time left for the other runs")
+                return
+            start = time.time()
+            lines, code = run_ncu(ncu, ways[0], command, env, folder, limit)
+            if not header and any(x.startswith('"ID"') for x in lines):
+                header = True
+                print("the longest launch of each kernel; DP: use of the units for double precision; conflicts: those of "
+                      "banks\nin shared memory per cycle; then: what the warps do or wait for")
+                print("%-22s %-36s %8s %6s %6s %7s %6s %6s %6s %8s" %
+                      ("version, box", "kernel", "ms", "TB/s", "of max", "warps", "SM on", "IPC", "DP", "conflicts"))
+            # one line for each kernel when it is ready
+            count = sum("Profiling" in x and x.startswith("==PROF==") for x in lines)
+            print("%s, box %i: %i launches were measured in %.0f s" % (method, box, count, time.time() - start))
+            if table("%s, %i" % (method, box), os.path.join(folder, "counters.csv")):
+                break
             why = [x for x in lines if x.startswith("==ERROR==")] or [x for x in lines if x.startswith("==WARNING==")]
-            print("no counters: " + ("stopped after %.0f s" % limit if stopped else
-                                     why[0][:200] if why else "ncu has ended with code %s" % p.returncode))
+            print("no counters: " + ("stopped after %.0f s" % limit if code is None else
+                                     why[0][:200] if why else "ncu has ended with code %s" % code))
+            # not the lines of the table: they have the name of the host
+            own = [x for x in lines if x.startswith(("==", '"ID"', "No ", "Available")) or re.match(r"\d+\. ", x)]
+            for x in own[:6] + own[6:][-6:]:
+                print("  ncu: " + x.replace(folder, "WORK")[:160])
+            if why and why[0].startswith("==ERROR==") and "ERR_NVGPUCTRPERM" in why[0]:
+                return
+            ways.pop(0)
+        if not ways:
             return
 
 
