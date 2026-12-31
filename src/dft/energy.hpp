@@ -149,7 +149,7 @@ double
 energy_kin(Simulation_context const& ctx, K_point_set const& kset, Density const& density, Potential const& potential);
 
 double
-energy_potential(Density const& density, Potential const& potential);
+energy_potential(Density const& density, Potential const& potential, bool density_pw_only__ = false);
 
 /// Total energy of the electronic subsystem.
 /** <b> Full potential total energy </b>

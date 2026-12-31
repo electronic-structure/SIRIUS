@@ -47,6 +47,9 @@ class Force
 
     mdarray<double, 2> forces_nonloc_;
 
+    /// Sum over k-points for the nonlocal forces if it was computed elsewhere, see nonlocal_sum().
+    mdarray<double, 2> nonlocal_sum_;
+
     mdarray<double, 2> forces_usnl_;
 
     mdarray<double, 2> forces_core_;
@@ -116,6 +119,13 @@ class Force
     template <typename T>
     void
     calc_forces_nonloc_aux();
+
+    /// Set the not symmetrized nonlocal forces of all k-points; the next call of calc_forces_nonloc() takes them.
+    void
+    nonlocal_sum(mdarray<double, 2>&& sum__)
+    {
+        nonlocal_sum_ = std::move(sum__);
+    }
 
     mdarray<double, 2> const&
     calc_forces_nonloc();

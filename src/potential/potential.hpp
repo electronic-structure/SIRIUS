@@ -288,6 +288,18 @@ class Potential : public Field4D
     void
     xc_rg_magnetic(Density const& density__, bool use_lapl, const bool calculate_vdw_stress__);
 
+    /// True if the last call of generate() did not transform the potential to real space.
+    bool pw_only_{false};
+
+    /// True if xc_rg_blocks() can be used.
+    bool
+    xc_in_blocks() const;
+
+    /// Generate XC potential on the regular real-space grid block by block.
+    template <bool add_pseudo_core__>
+    void
+    xc_rg_blocks(Density const& density__);
+
   public:
     /// Explicit external-XC dE/dR and dE/dA at fixed smooth Fourier fields.
     /** Includes motion of the integration points, weights and atom-block centres.
@@ -443,7 +455,7 @@ class Potential : public Field4D
      *  \f]
      */
     void
-    poisson(Periodic_function<double> const& rho);
+    poisson(Periodic_function<double> const& rho__, bool transform_to_rg__ = true);
 
     /// Generate XC potential and energy density
     /** In case of spin-unpolarized GGA the XC potential has the following expression:
@@ -535,8 +547,17 @@ class Potential : public Field4D
     xc_vdw_stress(Density const& density__);
 
     /// Generate effective potential and magnetic field from charge density and magnetization.
+    /** With only_pw__ the final potential and magnetic field are, where it is possible, given only by their plane-wave
+     *  coefficients, see pw_only(). This is all that the Hamiltonian, energies, forces and stress need. */
     void
-    generate(Density const& density__, bool use_sym__, bool transform_to_rg__);
+    generate(Density const& density__, bool use_sym__, bool transform_to_rg__, bool only_pw__ = false);
+
+    /// True if real-space values of the effective potential and of the magnetic field are out of date.
+    bool
+    pw_only() const
+    {
+        return pw_only_;
+    }
 
     template <device_t pu>
     void

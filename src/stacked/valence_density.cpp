@@ -163,7 +163,7 @@ finish_valence(Crystal_bands& crystal__, Density& density__)
     if (!c.has_rho) {
         throw std::runtime_error("stacked engine: valence density was not computed");
     }
-    density__.zero_valence();
+    density__.zero_valence(true);
     set_smooth_density(c, c.rho_host, density__);
     add_density_matrix(c, c.becp_host, density__);
     if (c.num_hub) {

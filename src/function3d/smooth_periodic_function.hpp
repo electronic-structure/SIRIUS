@@ -596,6 +596,34 @@ inner(Smooth_periodic_function<T> const& f__, Smooth_periodic_function<T> const&
     return inner(f__, g__, [](int ir) { return 1; });
 }
 
+/// Compute inner product <f|g> from plane-wave coefficients.
+/** It is equal to inner() if at least one of the functions has no other plane waves. */
+template <typename T>
+inline T
+inner_pw(Smooth_periodic_function<T> const& f__, Smooth_periodic_function<T> const& g__)
+{
+    PROFILE("sirius::inner_pw");
+
+    auto const& gvec = f__.gvec();
+    T result{0};
+    #pragma omp parallel for simd schedule(static) reduction(+ : result)
+    for (int ig = 0; ig < gvec.count(); ig++) {
+        auto const& x = f__.f_pw_local(ig);
+        auto const& y = g__.f_pw_local(ig);
+        result += x.real() * y.real() + x.imag() * y.imag();
+    }
+    if (gvec.reduced()) {
+        result *= 2;
+        if (gvec.skip_g0()) {
+            /* G = 0 has no partner */
+            result -= f__.f_pw_local(0).real() * g__.f_pw_local(0).real();
+        }
+    }
+    result *= gvec.omega();
+    gvec.comm().allreduce(&result, 1);
+    return result;
+}
+
 /// Copy real-space values from the function to external pointer.
 template <typename T>
 inline void

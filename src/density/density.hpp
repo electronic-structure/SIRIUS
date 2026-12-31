@@ -22,6 +22,7 @@
 #include "function3d/make_periodic_function.hpp"
 #include "k_point/k_point_set.hpp"
 #include "mixer/mixer.hpp"
+#include "compact_mixer.hpp"
 #include "occupation_matrix.hpp"
 #include "density_matrix.hpp"
 #include "core/math_tools.hpp"
@@ -252,6 +253,12 @@ class Density : public Field4D
                                  Periodic_function<double>>>
             mixer_;
 
+    /// Mixer which replaces the one above, see mixer_init().
+    std::unique_ptr<Compact_mixer> compact_mixer_;
+
+    /// Metric of PAW densities for each atom type, computed on demand.
+    std::map<int, std::vector<double>> paw_metric_;
+
     /// Core charge density.
     /** All-electron core charge density of the LAPW method. It is recomputed on every SCF iteration due to
         the change of effective potential. */
@@ -337,7 +344,7 @@ class Density : public Field4D
     template <typename T>
     void
     complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
-             bool transform_to_rg__);
+             bool transform_to_rg__, bool paw__);
 
   public:
     /// Meta-GGA enables tau automatically. Other callers can request its storage explicitly.
@@ -420,8 +427,9 @@ class Density : public Field4D
     }
 
     /// Set to zero everything that generate_valence() accumulates over k-points.
+    /** With only_pw__ the old values on the real-space grid are kept, for generate_from_smooth_valence(). */
     void
-    zero_valence();
+    zero_valence(bool only_pw__ = false);
 
     /// Smooth valence density (j = 0) and magnetization (j = 1,2,3 for z,x,y) on the coarse FFT grid.
     auto&
@@ -432,9 +440,10 @@ class Density : public Field4D
 
     /// Same as generate(), but the k-point sums were done by somebody else.
     /** The sums over k-points of the smooth density on the coarse grid, of the density matrix and of the occupation
-     *  matrix must be stored in rho_mag_coarse(), density_matrix() and occupation_matrix(). */
+     *  matrix must be stored in rho_mag_coarse(), density_matrix() and occupation_matrix(). With only_pw__ the density on
+     *  the real-space grid and the PAW density are not generated, see mixer_init(). */
     void
-    generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__);
+    generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__, bool only_pw__ = false);
 
     /// Generate unsymmetrized smooth valence kinetic-energy densities from occupied orbitals.
     /** Returns one total component for a nonmagnetic calculation, or separate
@@ -566,8 +575,41 @@ class Density : public Field4D
     mixer_output();
 
     /// Initialize density mixer.
+    /** With compact__ the mixer with a small history is used if it is possible. It gives the same density, but it takes
+     *  only plane-wave coefficients and matrices as input: the density on the real-space grid and PAW densities need not
+     *  be generated before mix(). Returns true if this mixer is used. */
+    bool
+    mixer_init(config_t::mixer_t const& mixer_cfg__, bool compact__ = false);
+
+    /// Use the mixer of a previous SCF loop, see Compact_mixer::restart(). Returns false if it does not fit.
+    bool
+    mixer_restart(std::unique_ptr<Compact_mixer> mixer__, std::vector<int> const& gvec_map__ = {})
+    {
+        mixer_.reset();
+        compact_mixer_.reset();
+        if (mixer__ && mixer__->restart(*this, gvec_map__)) {
+            compact_mixer_ = std::move(mixer__);
+        }
+        return compact_mixer_ != nullptr;
+    }
+
+    /// Take the compact mixer away, null if it is not used.
+    std::unique_ptr<Compact_mixer>
+    release_mixer()
+    {
+        return std::move(compact_mixer_);
+    }
+
+    /// Coefficients of PAW densities of an atom in products of its radial functions.
+    /** The density (or a component of magnetization) is
+     *  \f$ \sum_{p} c_{p,\ell m} f_{p\ell}(r) R_{\ell m}(\hat r) \f$, where p is a pair of radial functions. The all-electron and
+     *  the pseudo density have the same coefficients. The order of indices is (p, lm, component). */
     void
-    mixer_init(config_t::mixer_t const& mixer_cfg__);
+    paw_coefficients(int ia__, double* c__) const;
+
+    /// Matrices to compute the inner product of two PAW densities from their coefficients, one for each l.
+    std::vector<double> const&
+    paw_metric(Atom_type const& type__);
 
     /// Mix new density.
     double
@@ -690,14 +732,19 @@ Density::paw_ps_density(int ia__) const
 }
 
 inline void
-copy(Density const& src__, Density& dest__)
+copy(Density const& src__, Density& dest__, bool only_pw__ = false)
 {
     if (src__.has_kinetic_density() != dest__.has_kinetic_density() ||
         (src__.has_kinetic_density() && &src__.ctx() != &dest__.ctx())) {
         RTE_THROW("kinetic-density copy requires matching storage in the same context");
     }
     for (int j = 0; j < src__.ctx().num_mag_dims() + 1; j++) {
-        copy(src__.component(j).rg(), dest__.component(j).rg());
+        if (only_pw__) {
+            /* real-space values of the source are not up to date */
+            copy(src__.component(j).rg().f_pw_local(), dest__.component(j).rg().f_pw_local());
+        } else {
+            copy(src__.component(j).rg(), dest__.component(j).rg());
+        }
         if (src__.has_kinetic_density()) {
             copy(src__.kinetic_density().component(j).rg(), dest__.kinetic_density().component(j).rg());
         }

@@ -262,7 +262,10 @@ class XC_functional_base
         }
 
         if (handler_) {
-            xc_lda_exc_vxc(handler_.get(), size, rho, e, v);
+            /* the most used functionals have a faster implementation */
+            if (!pbe::evaluate_lda(*handler_, size, rho, e, v)) {
+                xc_lda_exc_vxc(handler_.get(), size, rho, e, v);
+            }
         } else {
             for (int i = 0; i < size; i++) {
                 /* E = \int e * rho * dr */
@@ -281,20 +284,25 @@ class XC_functional_base
             RTE_THROW("wrong XC");
         }
 
-        std::vector<double> rho_ud(size * 2);
-        /* check and rearrange density */
+        /* check density */
         for (int i = 0; i < size; i++) {
             if (rho_up[i] < 0 || rho_dn[i] < 0) {
                 std::stringstream s;
                 s << "rho is negative : " << double_to_string(rho_up[i]) << " " << double_to_string(rho_dn[i]);
                 RTE_THROW(s);
             }
+        }
 
-            rho_ud[2 * i]     = rho_up[i];
-            rho_ud[2 * i + 1] = rho_dn[i];
+        if (handler_ && pbe::evaluate_lda(*handler_, size, rho_up, rho_dn, e, v_up, v_dn)) {
+            return;
         }
 
         if (handler_) {
+            std::vector<double> rho_ud(size * 2);
+            for (int i = 0; i < size; i++) {
+                rho_ud[2 * i]     = rho_up[i];
+                rho_ud[2 * i + 1] = rho_dn[i];
+            }
             std::vector<double> v_ud(size * 2);
 
             xc_lda_exc_vxc(handler_.get(), size, &rho_ud[0], &e[0], &v_ud[0]);

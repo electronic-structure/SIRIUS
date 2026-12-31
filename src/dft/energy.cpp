@@ -85,7 +85,10 @@ energy_bxc(Density const& density, Potential const& potential)
 {
     double ebxc{0};
     for (int j = 0; j < density.ctx().num_mag_dims(); j++) {
-        ebxc += sirius::inner(density.mag(j), potential.effective_magnetic_field(j));
+        auto const& b = potential.effective_magnetic_field(j);
+        /* without the symmetrization the field of a point of the grid is still that of the XC functional */
+        ebxc += (potential.pw_only() && density.ctx().use_symmetry()) ? sirius::inner_pw(density.mag(j).rg(), b.rg())
+                                                                      : sirius::inner(density.mag(j), b);
     }
     return potential.lapw_point_xc() ? ebxc + potential.lapw_xc_contractions(density).magnetic : ebxc;
 }
@@ -124,7 +127,8 @@ eval_sum(Density const& density, K_point_set const& kset)
 double
 energy_veff(Density const& density, Potential const& potential)
 {
-    double result = sirius::inner(density.rho(), potential.effective_potential()) -
+    double result = (potential.pw_only() ? sirius::inner_pw(density.rho().rg(), potential.effective_potential().rg())
+                                         : sirius::inner(density.rho(), potential.effective_potential())) -
                     potential.external_xc_background_contraction() + potential.energy_external_augmentation(density);
     if (potential.lapw_point_xc()) {
         return result + potential.lapw_xc_contractions(density).rho;
@@ -274,8 +278,16 @@ one_electron_energy_hubbard(Density const& density, Potential const& potential)
 }
 
 double
-energy_potential(Density const& density, Potential const& potential)
+energy_potential(Density const& density, Potential const& potential, bool density_pw_only__)
 {
+    if (density_pw_only__) {
+        double e = sirius::inner_pw(density.rho().rg(), potential.effective_potential().rg()) +
+                   potential.PAW_one_elec_energy(density) + ::sirius::hubbard_energy(density);
+        for (int j = 0; j < density.ctx().num_mag_dims(); j++) {
+            e += sirius::inner_pw(density.mag(j).rg(), potential.effective_magnetic_field(j).rg());
+        }
+        return e;
+    }
     const double e = energy_veff(density, potential) + energy_bxc(density, potential) +
                      potential.PAW_one_elec_energy(density) + ::sirius::hubbard_energy(density) +
                      potential.energy_vtau(density);

@@ -183,7 +183,7 @@ Augmentation_sum::values(int igloc__) const
 
 void
 Augmentation_sum::sum_projectors(mdarray<double, 3> const& dm__,
-                                 std::function<void(int, std::complex<double> const*)> const& f__) const
+                                 std::function<void(int, int const*, std::complex<double> const*)> const& f__) const
 {
     int n    = static_cast<int>(dm__.size(1) * dm__.size(2));
     auto c   = contract(dm__);
@@ -193,14 +193,18 @@ Augmentation_sum::sum_projectors(mdarray<double, 3> const& dm__,
     #pragma omp parallel
     {
         mdarray<double, 3> f({lmmax_, n, block_size_});
-        std::vector<std::complex<double>> sum(n);
+        std::vector<std::complex<double>> sum;
         #pragma omp for schedule(static)
         for (int s0 = 0; s0 < ns; s0 += block_size_) {
             int nsb = std::min(block_size_, ns - s0);
+            int ig0 = shell_begin_[s0];
+            int ngb = shell_begin_[s0 + nsb] - ig0;
+            sum.resize(static_cast<size_t>(n) * ngb);
             contract_radial(c, q_, n, s0, nsb, f);
             for (int s = 0; s < nsb; s++) {
                 for (int ig = shell_begin_[s0 + s]; ig < shell_begin_[s0 + s + 1]; ig++) {
                     double const* r = &rlm_(0, ig);
+                    auto* sum_g     = &sum[static_cast<size_t>(n) * (ig - ig0)];
                     for (int j = 0; j < n; j++) {
                         double const* fj = &f(0, j, s);
                         double re{0};
@@ -213,18 +217,21 @@ Augmentation_sum::sum_projectors(mdarray<double, 3> const& dm__,
                         for (int lm = num_even_; lm < lmmax_; lm++) {
                             im += r[lm] * fj[lm];
                         }
-                        sum[j] = std::complex<double>(w * re, w * im);
+                        sum_g[j] = std::complex<double>(w * re, w * im);
                     }
-                    f__(gvec_order_[ig], sum.data());
                 }
+            }
+            if (ngb) {
+                f__(ngb, &gvec_order_[ig0], sum.data());
             }
         }
     }
 }
 
 void
-Augmentation_sum::sum_projectors_deriv(Radial_integrals_aug<true> const& ri_dq__, mdarray<double, 3> const& dm__,
-                                       std::function<void(int, std::complex<double> const*)> const& f__) const
+Augmentation_sum::sum_projectors_deriv(
+        Radial_integrals_aug<true> const& ri_dq__, mdarray<double, 3> const& dm__,
+        std::function<void(int, int const*, std::complex<double> const*)> const& f__) const
 {
     int n   = static_cast<int>(dm__.size(1) * dm__.size(2));
     auto c  = contract(dm__);
@@ -235,46 +242,74 @@ Augmentation_sum::sum_projectors_deriv(Radial_integrals_aug<true> const& ri_dq__
     {
         mdarray<double, 3> f({lmmax_, n, block_size_});
         mdarray<double, 3> df({lmmax_, n, block_size_});
-        std::vector<std::complex<double>> sum(3 * n);
-        mdarray<double, 2> drlm({lmmax_, 3});
-        std::vector<double> dr(lmmax_);
+        std::vector<std::complex<double>> sum;
+        /* derivatives of R_lm over the angles, in the order of (l, m) of this class */
+        std::vector<double> buf(4 * lmmax_, 0);
+        double* dt_lm = buf.data();
+        double* dp_lm = buf.data() + lmmax_;
+        double* dt    = buf.data() + 2 * lmmax_;
+        double* dp    = buf.data() + 3 * lmmax_;
         #pragma omp for schedule(static)
         for (int s0 = 0; s0 < ns; s0 += block_size_) {
             int nsb = std::min(block_size_, ns - s0);
+            int ig0 = shell_begin_[s0];
+            int ngb = shell_begin_[s0 + nsb] - ig0;
+            sum.resize(static_cast<size_t>(3 * n) * ngb);
             contract_radial(c, q_, n, s0, nsb, f);
             contract_radial(c, dq, n, s0, nsb, df);
             for (int s = 0; s < nsb; s++) {
                 for (int ig = shell_begin_[s0 + s]; ig < shell_begin_[s0 + s + 1]; ig++) {
                     double const* r = &rlm_(0, ig);
+                    auto* sum_g     = &sum[static_cast<size_t>(3 * n) * (ig - ig0)];
                     auto g          = gvec_.gvec_cart(gvec_index_t::local(gvec_order_[ig]));
                     /* derivative of R_lm times the length of G */
-                    sf::dRlm_dr(lmax_, g, drlm, false);
-                    for (int nu : {0, 1, 2}) {
-                        for (int l = 0; l <= lmax_; l++) {
-                            double sign = ((l + 1) / 2) % 2 ? -1.0 : 1.0;
-                            for (int m = 0; m < 2 * l + 1; m++) {
-                                dr[lm_begin_[l] + m] = sign * drlm(l * l + m, nu);
-                            }
-                        }
-                        for (int j = 0; j < n; j++) {
-                            double const* fj  = &f(0, j, s);
-                            double const* dfj = &df(0, j, s);
-                            double x[2]       = {0, 0};
-                            for (int lm = 0; lm < lmmax_; lm++) {
-                                x[lm < num_even_ ? 0 : 1] += dr[lm] * fj[lm] + r[lm] * g[nu] * dfj[lm];
-                            }
-                            sum[j + n * nu] = std::complex<double>(fourpi * x[0], fourpi * x[1]);
+                    r3::vector<double> dtheta;
+                    r3::vector<double> dphi;
+                    if (sf::dRlm_dr_parts(lmax_, g, dt_lm, dp_lm, dtheta, dphi) == 0) {
+                        std::fill(buf.begin(), buf.end(), 0.0);
+                    }
+                    for (int l = 0; l <= lmax_; l++) {
+                        double sign = ((l + 1) / 2) % 2 ? -1.0 : 1.0;
+                        for (int m = 0; m < 2 * l + 1; m++) {
+                            dt[lm_begin_[l] + m] = sign * dt_lm[l * l + m];
+                            dp[lm_begin_[l] + m] = sign * dp_lm[l * l + m];
                         }
                     }
-                    f__(gvec_order_[ig], sum.data());
+                    for (int j = 0; j < n; j++) {
+                        double const* fj  = &f(0, j, s);
+                        double const* dfj = &df(0, j, s);
+                        /* three sums over (l, m) which do not depend on the component of the derivative */
+                        double t0{0}, p0{0}, r0{0}, t1{0}, p1{0}, r1{0};
+                        #pragma omp simd reduction(+ : t0, p0, r0)
+                        for (int lm = 0; lm < num_even_; lm++) {
+                            t0 += dt[lm] * fj[lm];
+                            p0 += dp[lm] * fj[lm];
+                            r0 += r[lm] * dfj[lm];
+                        }
+                        #pragma omp simd reduction(+ : t1, p1, r1)
+                        for (int lm = num_even_; lm < lmmax_; lm++) {
+                            t1 += dt[lm] * fj[lm];
+                            p1 += dp[lm] * fj[lm];
+                            r1 += r[lm] * dfj[lm];
+                        }
+                        for (int nu : {0, 1, 2}) {
+                            sum_g[j + n * nu] =
+                                    std::complex<double>(fourpi * (t0 * dtheta[nu] + p0 * dphi[nu] + r0 * g[nu]),
+                                                         fourpi * (t1 * dtheta[nu] + p1 * dphi[nu] + r1 * g[nu]));
+                        }
+                    }
                 }
+            }
+            if (ngb) {
+                f__(ngb, &gvec_order_[ig0], sum.data());
             }
         }
     }
 }
 
 void
-Augmentation_sum::sum_gvec(std::function<void(int, std::complex<double>*)> const& f__, mdarray<double, 3>& d__) const
+Augmentation_sum::sum_gvec(std::function<void(int, int const*, std::complex<double>*)> const& f__,
+                           mdarray<double, 3>& d__) const
 {
     int na   = static_cast<int>(d__.size(1));
     int nv   = static_cast<int>(d__.size(2));
@@ -295,15 +330,21 @@ Augmentation_sum::sum_gvec(std::function<void(int, std::complex<double>*)> const
         }
         mdarray<double, 3> a({lmmax_, n, block_size_});
         mdarray<double, 2> tmp({(2 * lmax_ + 1) * n, block_size_});
-        std::vector<std::complex<double>> v(n);
+        std::vector<std::complex<double>> values;
         #pragma omp for schedule(static)
         for (int s0 = 0; s0 < ns; s0 += block_size_) {
             int nsb = std::min(block_size_, ns - s0);
+            int ig0 = shell_begin_[s0];
+            int ngb = shell_begin_[s0 + nsb] - ig0;
+            values.resize(static_cast<size_t>(n) * ngb);
+            if (ngb) {
+                f__(ngb, &gvec_order_[ig0], values.data());
+            }
             a.zero();
             for (int s = 0; s < nsb; s++) {
                 for (int ig = shell_begin_[s0 + s]; ig < shell_begin_[s0 + s + 1]; ig++) {
                     double const* r = &rlm_(0, ig);
-                    f__(gvec_order_[ig], v.data());
+                    auto const* v   = &values[static_cast<size_t>(n) * (ig - ig0)];
                     for (int j = 0; j < n; j++) {
                         double* aj = &a(0, j, s);
                         double re  = v[j].real();

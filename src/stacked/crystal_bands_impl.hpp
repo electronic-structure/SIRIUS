@@ -275,6 +275,13 @@ struct Crystal_bands::Impl
         auto s = problem_size(ik__);
         return k[ik__].becp_offset + static_cast<size_t>(s.np) * s.nb * ispn__;
     }
+
+    /// Size of the common array of projections.
+    size_t
+    becp_size() const
+    {
+        return becp_offset(static_cast<int>(k.size()) - 1, num_spin_steps);
+    }
 };
 
 /// Make the projectors of one k-point on the device.

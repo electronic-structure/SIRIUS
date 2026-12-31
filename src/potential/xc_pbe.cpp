@@ -8,7 +8,7 @@
 
 /** \file xc_pbe.cpp
  *
- *  \brief Vectorised PBE and PBEsol exchange and correlation.
+ *  \brief Vectorised LDA, PBE and PBEsol exchange and correlation.
  */
 
 #include <algorithm>
@@ -170,6 +170,242 @@ eval_h(double beta__, double eps__, double phi__, double t2__, double& h__, doub
 int const block_size{256};
 
 } // namespace
+
+namespace {
+
+/// Exchange of the homogeneous electron gas.
+void
+lda_exchange(double dthr__, int n__, double const* rho__, double* e__, double* vrho__)
+{
+    double const cx = -0.75 * std::cbrt(3.0 / pi);
+
+    #pragma omp simd
+    for (int i = 0; i < n__; i++) {
+        double n  = std::max(rho__[i], dthr__);
+        double y  = vicbrt(n);
+        double on = (rho__[i] < dthr__ || 0.5 * n <= dthr__) ? 0.0 : 1.0;
+        e__[i]    = on * cx * n * y * y;
+        vrho__[i] = 4.0 / 3 * e__[i];
+    }
+}
+
+void
+lda_exchange(double dthr__, int n__, double const* rho_up__, double const* rho_dn__, double* e__, double* vrho_up__,
+             double* vrho_dn__)
+{
+    /* exchange of one spin is that of the density 2 n_s */
+    double const cx = -0.75 * std::cbrt(6.0 / pi);
+
+    #pragma omp simd
+    for (int i = 0; i < n__; i++) {
+        double r0    = std::max(rho_up__[i], dthr__);
+        double r1    = std::max(rho_dn__[i], dthr__);
+        double y0    = vicbrt(r0);
+        double y1    = vicbrt(r1);
+        double on    = rho_up__[i] + rho_dn__[i] < dthr__ ? 0.0 : 1.0;
+        double e0    = (r0 <= dthr__ ? 0.0 : on) * cx * r0 * y0 * y0;
+        double e1    = (r1 <= dthr__ ? 0.0 : on) * cx * r1 * y1 * y1;
+        e__[i]       = (e0 * r0 + e1 * r1) / (r0 + r1);
+        vrho_up__[i] = 4.0 / 3 * e0;
+        vrho_dn__[i] = 4.0 / 3 * e1;
+    }
+}
+
+/// Correlation energy of the electron gas for one polarisation, Perdew and Zunger, Phys. Rev. B 23, 5048 (1981).
+struct pz81_t
+{
+    double gamma, beta1, beta2, a, b, c, d;
+
+    PBE_INLINE void
+    eval(double rs__, double srs__, double isrs__, double lrs__, double& e__, double& de__) const
+    {
+        double q   = 1.0 / (1.0 + beta1 * srs__ + beta2 * rs__);
+        double e0  = gamma * q;
+        double de0 = -e0 * q * (0.5 * beta1 * isrs__ + beta2);
+        double e1  = a * lrs__ + b + rs__ * (c * lrs__ + d);
+        double de1 = a * isrs__ * isrs__ + c * (lrs__ + 1.0) + d;
+        e__        = rs__ >= 1.0 ? e0 : e1;
+        de__       = rs__ >= 1.0 ? de0 : de1;
+    }
+};
+
+pz81_t const pz_para{-0.1423, 1.0529, 0.3334, 0.0311, -0.048, 0.0020, -0.0116};
+pz81_t const pz_ferro{-0.0843, 1.3981, 0.2611, 0.01555, -0.0269, 0.0007, -0.0048};
+
+/// Correlation of Perdew and Zunger with the spin interpolation of von Barth and Hedin.
+struct lda_c_pz_t
+{
+    PBE_INLINE void
+    eval(double rs__, double& e__, double& de__) const
+    {
+        double srs = std::sqrt(rs__);
+        pz_para.eval(rs__, srs, 1.0 / srs, vlog(rs__), e__, de__);
+    }
+
+    /// Energy and its derivatives with respect to rs and zeta; f(zeta) and its derivative are input.
+    PBE_INLINE void
+    eval(double rs__, double z__, double fz__, double dfz__, double& e__, double& de__, double& dz__) const
+    {
+        double srs  = std::sqrt(rs__);
+        double isrs = 1.0 / srs;
+        double lrs  = vlog(rs__);
+        double e0, de0, e1, de1;
+        pz_para.eval(rs__, srs, isrs, lrs, e0, de0);
+        pz_ferro.eval(rs__, srs, isrs, lrs, e1, de1);
+        e__  = e0 + (e1 - e0) * fz__;
+        de__ = de0 + (de1 - de0) * fz__;
+        dz__ = (e1 - e0) * dfz__;
+    }
+};
+
+/// Correlation of Perdew and Wang.
+struct lda_c_pw_t
+{
+    pw92_t para, ferro, alpha;
+    /* second derivative of f(zeta) at zero */
+    double ddf0;
+
+    PBE_INLINE void
+    eval(double rs__, double& e__, double& de__) const
+    {
+        double srs = std::sqrt(rs__);
+        para.eval(rs__, srs, 1.0 / srs, e__, de__);
+    }
+
+    PBE_INLINE void
+    eval(double rs__, double z__, double fz__, double dfz__, double& e__, double& de__, double& dz__) const
+    {
+        double srs  = std::sqrt(rs__);
+        double isrs = 1.0 / srs;
+        double e0, de0, e1, de1, ma, dma;
+        para.eval(rs__, srs, isrs, e0, de0);
+        ferro.eval(rs__, srs, isrs, e1, de1);
+        /* minus spin stiffness */
+        alpha.eval(rs__, srs, isrs, ma, dma);
+        double z3 = z__ * z__ * z__;
+        double z4 = z3 * z__;
+        double ca = fz__ * (1.0 - z4) / ddf0;
+        double c1 = fz__ * z4;
+        e__       = e0 - ma * ca + (e1 - e0) * c1;
+        de__      = de0 - dma * ca + (de1 - de0) * c1;
+        dz__      = -ma * (dfz__ * (1.0 - z4) - 4.0 * z3 * fz__) / ddf0 + (e1 - e0) * (dfz__ * z4 + 4.0 * z3 * fz__);
+    }
+};
+
+template <typename F>
+void
+lda_correlation(F const& f__, double dthr__, int n__, double const* rho__, double* e__, double* vrho__)
+{
+    double const crs = std::cbrt(0.75 / pi);
+    F const f        = f__;
+
+    #pragma omp simd
+    for (int i = 0; i < n__; i++) {
+        double rs = crs * vicbrt(std::max(rho__[i], dthr__));
+        double eps, deps;
+        f.eval(rs, eps, deps);
+        double on = rho__[i] < dthr__ ? 0.0 : 1.0;
+        e__[i]    = on * eps;
+        vrho__[i] = on * (eps - rs / 3 * deps);
+    }
+}
+
+template <typename F>
+void
+lda_correlation(F const& f__, double dthr__, double zthr__, int n__, double const* rho_up__, double const* rho_dn__,
+                double* e__, double* vrho_up__, double* vrho_dn__)
+{
+    double const crs = std::cbrt(0.75 / pi);
+    double const cf  = 1.0 / (2.0 * std::cbrt(2.0) - 2.0);
+    F const f        = f__;
+
+    #pragma omp simd
+    for (int i = 0; i < n__; i++) {
+        double r0   = std::max(rho_up__[i], dthr__);
+        double r1   = std::max(rho_dn__[i], dthr__);
+        double ntot = r0 + r1;
+        /* the same treatment of the polarisation as in the correlation of PBE below */
+        double in   = 1.0 / ntot;
+        double opz  = 2.0 * r0 * in;
+        double omz  = 2.0 * r1 * in;
+        double z    = (r0 - r1) * in;
+        double on_p = opz <= zthr__ ? 0.0 : 1.0;
+        double on_m = omz <= zthr__ ? 0.0 : 1.0;
+        double cp   = std::max(opz, zthr__);
+        double cm   = std::max(omz, zthr__);
+        double ip13 = vicbrt(cp);
+        double im13 = vicbrt(cm);
+        double p13  = cp * ip13 * ip13;
+        double m13  = cm * im13 * im13;
+        double fz   = cf * (p13 * cp + m13 * cm - 2.0);
+        double dfz  = cf * (4.0 / 3) * (on_p * p13 - on_m * m13);
+        double rs   = crs * vicbrt(ntot);
+        double eps, deps, epsz;
+        f.eval(rs, z, fz, dfz, eps, deps, epsz);
+        double on    = rho_up__[i] + rho_dn__[i] < dthr__ ? 0.0 : 1.0;
+        e__[i]       = on * eps;
+        vrho_up__[i] = on * (eps - rs / 3 * deps + epsz * omz);
+        vrho_dn__[i] = on * (eps - rs / 3 * deps - epsz * opz);
+    }
+}
+
+/// Call function x__ for the exchange or c__(functional) for the correlation.
+template <typename X, typename C>
+bool
+dispatch_lda(xc_func_type const& f__, X&& x__, C&& c__)
+{
+#if XC_MAJOR_VERSION >= 7
+    switch (f__.info->number) {
+        case XC_LDA_X: {
+            x__();
+            return true;
+        }
+        case XC_LDA_C_PZ: {
+            c__(lda_c_pz_t{});
+            return true;
+        }
+        case XC_LDA_C_PW: {
+            auto p = pw_para;
+            auto f = pw_ferro;
+            auto a = pw_alpha;
+            p.a    = 0.031091;
+            f.a    = 0.015545;
+            a.a    = 0.016887;
+            c__(lda_c_pw_t{p, f, a, 1.709921});
+            return true;
+        }
+        case XC_LDA_C_PW_MOD: {
+            c__(lda_c_pw_t{pw_para, pw_ferro, pw_alpha, 1.709920934161365617563962776245});
+            return true;
+        }
+    }
+#endif
+    /* another functional or a version of Libxc with other rules for small densities */
+    return false;
+}
+
+} // namespace
+
+bool
+evaluate_lda(xc_func_type const& f__, int n__, double const* rho__, double* e__, double* vrho__)
+{
+    double const dthr = f__.dens_threshold;
+    return dispatch_lda(
+            f__, [&]() { lda_exchange(dthr, n__, rho__, e__, vrho__); },
+            [&](auto const& c__) { lda_correlation(c__, dthr, n__, rho__, e__, vrho__); });
+}
+
+bool
+evaluate_lda(xc_func_type const& f__, int n__, double const* rho_up__, double const* rho_dn__, double* e__,
+             double* vrho_up__, double* vrho_dn__)
+{
+    double const dthr = f__.dens_threshold;
+    return dispatch_lda(
+            f__, [&]() { lda_exchange(dthr, n__, rho_up__, rho_dn__, e__, vrho_up__, vrho_dn__); },
+            [&](auto const& c__) {
+                lda_correlation(c__, dthr, f__.zeta_threshold, n__, rho_up__, rho_dn__, e__, vrho_up__, vrho_dn__);
+            });
+}
 
 void
 exchange(exchange_t const& p__, int n__, double const* rho__, double const* sigma__, double* e__, double* vrho__,

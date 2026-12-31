@@ -31,6 +31,7 @@ set(_SOURCES
   "hamiltonian/diagonalize.cpp"
   "hamiltonian/local_operator.cpp"
   "hamiltonian/non_local_operator.cpp"
+  "density/compact_mixer.cpp"
   "density/density.cpp"
   "density/kinetic_density.cpp"
   "density/augmentation_operator.cpp"
@@ -107,6 +108,7 @@ set(_SOURCES
   "stacked/crystal.cpp"
   "stacked/crystal_bands.cpp"
   "stacked/geometry_optimizer.cpp"
+  "stacked/nonlocal_forces.cpp"
   "stacked/stream.cpp"
   "stacked/valence_density.cpp"
   )

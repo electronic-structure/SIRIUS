@@ -32,6 +32,7 @@
 #include "radial/radial_integrals.hpp"
 #include "density/augmentation_operator.hpp"
 #include "lapw/step_function.hpp"
+#include "symmetry/symmetry_pw_table.hpp"
 
 #ifdef SIRIUS_GPU
 extern "C" void
@@ -242,8 +243,14 @@ class Simulation_context : public Simulation_parameters
     /// 1D phase factors of the symmetry operations.
     mdarray<std::complex<double>, 3> sym_phase_factors_;
 
+    /// Table for the symmetrization of plane-wave coefficients; empty if it is not applicable.
+    std::unique_ptr<Symmetry_pw_table> symmetry_pw_table_;
+
     /// Phase factors for atom types.
     mdarray<std::complex<double>, 2> phase_factors_t_;
+
+    /// Keep beta-projectors of all atoms in memory.
+    bool store_beta_projectors_{true};
 
     /// Lattice coordinats of G-vectors in a GPU-friendly ordering.
     mdarray<int, 2> gvec_coord_;
@@ -584,6 +591,40 @@ class Simulation_context : public Simulation_parameters
         return gvec_phase_factor(gvec().gvec(gvec_index_t::global(ig__)), ia__);
     }
 
+    /// Phase factors \f$ e^{i {\bf G} {\bf r}_{\alpha}} \f$ of one atom for a list of local G-vectors.
+    inline void
+    gvec_phase_factors(int ia__, int n__, int const* igloc__, double* re__, double* im__) const
+    {
+        /* raw pointers and real numbers: the compiler can use gather instructions */
+        int const* G     = &gvec().gvec_array()(0, 0);
+        double const* px = reinterpret_cast<double const*>(&phase_factors_(0, 0, ia__));
+        double const* py = reinterpret_cast<double const*>(&phase_factors_(1, 0, ia__));
+        double const* pz = reinterpret_cast<double const*>(&phase_factors_(2, 0, ia__));
+        #pragma omp simd
+        for (int i = 0; i < n__; i++) {
+            int x      = 6 * G[3 * igloc__[i]];
+            int y      = 6 * G[3 * igloc__[i] + 1];
+            int z      = 6 * G[3 * igloc__[i] + 2];
+            double are = px[x] * py[y] - px[x + 1] * py[y + 1];
+            double aim = px[x] * py[y + 1] + px[x + 1] * py[y];
+            re__[i]    = are * pz[z] - aim * pz[z + 1];
+            im__[i]    = are * pz[z + 1] + aim * pz[z];
+        }
+    }
+
+    /// False if beta-projectors of all atoms are not kept by k-points, but generated when they are needed.
+    bool
+    store_beta_projectors() const
+    {
+        return store_beta_projectors_;
+    }
+
+    void
+    store_beta_projectors(bool store__)
+    {
+        store_beta_projectors_ = store__;
+    }
+
     inline auto const&
     gvec_coord() const
     {
@@ -607,6 +648,13 @@ class Simulation_context : public Simulation_parameters
     sym_phase_factors() const
     {
         return sym_phase_factors_;
+    }
+
+    /// Return nullptr if the general implementation has to be used.
+    inline auto const*
+    symmetry_pw_table() const
+    {
+        return symmetry_pw_table_.get();
     }
 
     inline bool

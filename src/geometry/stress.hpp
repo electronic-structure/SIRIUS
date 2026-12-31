@@ -103,6 +103,9 @@ class Stress
 
     r3::matrix<double> stress_nonloc_;
 
+    /// Sum over k-points for the nonlocal stress if it was computed elsewhere, see nonlocal_sum().
+    mdarray<double, 2> nonlocal_sum_;
+
     r3::matrix<double> stress_us_;
 
     r3::matrix<double> stress_xc_;
@@ -347,6 +350,13 @@ class Stress
     stress_kin() const
     {
         return stress_kin_;
+    }
+
+    /// Set contributions (9, atom) of all k-points; the next call of calc_stress_nonloc() takes them.
+    void
+    nonlocal_sum(mdarray<double, 2>&& sum__)
+    {
+        nonlocal_sum_ = std::move(sum__);
     }
 
     r3::matrix<double>
