@@ -62,7 +62,7 @@ def existing(ncu, metrics, folder):
     if not good:
         return metrics
     if len(good) < len(metrics):
-        print("not on this GPU: " + ", ".join(m for m in metrics if m not in good))
+        print("not in the list of ncu: " + ", ".join(m for m in metrics if m not in good))
     return good
 
 
@@ -134,12 +134,15 @@ def main():
         print("no counters: ncu is not in this installation of CUDA")
         return
     end = time.time() + seconds
-    metrics = ["--metrics", ",".join(existing(ncu, list(METRICS.values()) + [STALL_METRIC % k for k in STALLS], folder))]
-    # The first way measures only our kernels, each once for each size of a launch. If it finds nothing, the second one takes
-    # the first launches of the program, whatever they are, and writes to the screen instead of a file.
+    metrics = list(METRICS.values()) + [STALL_METRIC % k for k in STALLS]
+    good = existing(ncu, metrics, folder)
+    # The first way measures only our kernels, each once for each size of a launch. If it finds nothing, the next one does the
+    # same without the metrics which ncu does not know, and the last one takes the first launches of the program, whatever
+    # they are, and writes to the screen instead of a file.
     ways = [["--log-file", "OUT", "--kernel-name-base", "demangled", "--kernel-name", "regex:" + KERNELS, "--filter-mode",
-             "per-launch-config", "--launch-count", "1"] + metrics,
-            ["--launch-count", "60"] + metrics]
+             "per-launch-config", "--launch-count", "1", "--metrics", ",".join(m)]
+            for m in ([metrics] if len(good) == len(metrics) else [metrics, good])]
+    ways.append(["--launch-count", "60", "--metrics", ",".join(good)])
     header = False
     for method, box, bands, kpoints in RUNS:
         # ncu keeps a lock and settings of the user in these folders
