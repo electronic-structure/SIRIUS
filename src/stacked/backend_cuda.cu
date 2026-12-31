@@ -783,8 +783,9 @@ class Backend_cuda : public Backend
     }
 
     /// Kernels for planes need the whole plane in shared memory.
-    /** The potential takes many short kernels: at least two blocks should run on a processor at the same time.
-     *  This is decided by the box of the job alone, results do not depend on the other jobs. */
+    /** With two spin components the potential needs so many registers that a single plane does not keep a processor busy
+     *  (same time as lines at a box of 100 on a GH200); with one it is 25% faster than lines there.
+     *  This is decided by the box and spin of the job alone, results do not depend on the other jobs. */
     bool
     use_planes(Band_job const& job__, bool density__) const
     {
@@ -794,7 +795,8 @@ class Backend_cuda : public Backend
         size_t const bytes =
                 sizeof(zc) * plane_shared_size(plane_size(job__.box[0], job__.box[1]).second, job__.nspin, density__);
         size_t const most = max_shared_;
-        return bytes <= ((density__ || fft_ == fft_planes || fft_ == fft_planes_general) ? most : most / 2);
+        bool const whole  = density__ || job__.nspin == 1 || fft_ == fft_planes || fft_ == fft_planes_general;
+        return bytes <= (whole ? most : most / 2);
     }
 
     /// Short kernels for planes work for all usual spheres and boxes; this also depends on the job alone.
@@ -1377,8 +1379,9 @@ class Backend_cuda : public Backend
         if (eig_ != eig_auto) {
             return eig_;
         }
-        /* the Jacobi solver is made for small sizes; above 512 one matrix gives enough work */
-        return n__ <= 32 ? eig_jacobi : (n__ <= 512 ? eig_batched : eig_single);
+        /* The Jacobi solver is made for small sizes. On a GH200 20 matrices of n = 864 together are 2.8 times faster than
+           one after another (28 of n = 600: 3.8 times), larger ones were not measured. */
+        return n__ <= 32 ? eig_jacobi : (n__ <= 1536 ? eig_batched : eig_single);
     }
 
     /// Size to which a matrix is extended. Depends only on n, so that a job does not feel its neighbours.

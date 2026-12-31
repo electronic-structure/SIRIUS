@@ -192,6 +192,42 @@ initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__, s
 void
 diagonalize(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__ = 0);
 
+/// The same method for a stack which never ends: crystals enter before any step and leave as soon as they are finished.
+/** Most problems need 1 to 3 steps and a few up to 20. A closed stack goes through its last steps with a few problems, which
+ *  do not fill the device, while the finished ones wait. Each problem makes the same steps as in a closed stack, the
+ *  results are the same. */
+class Open_band_solver
+{
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+  public:
+    explicit Open_band_solver(Backend& backend__);
+    ~Open_band_solver();
+
+    /// Take one more request, for starting functions (init) or for bands. The request must not move until it is returned.
+    void
+    add(Band_request& request__, bool init__);
+
+    /// Make one step for all problems which have memory; returns the requests which are finished.
+    /** \param [in] max_work  Limit of the work space; it is allocated when problems come into an empty solver, and
+     *                        returned when the last one has left. */
+    std::vector<Band_request*>
+    step(size_t max_work__);
+
+    /// Number of band problems in work.
+    int
+    num_problems() const;
+
+    bool
+    empty() const;
+
+    /// Forget all requests; this is also possible after an error.
+    void
+    clear();
+};
+
 /// A request to add up the valence density of one crystal from its wave-functions and occupancies.
 struct Density_request
 {

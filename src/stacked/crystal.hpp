@@ -158,6 +158,11 @@ class Crystal
     bool loose_{false};
     bool scf_converged_{false};
     bool wf_from_saved_{false};
+    /* for the open stack: the request in work, is it for the starting functions; the next stage must be computed without
+       the open stack */
+    Band_request request_;
+    bool request_init_{false};
+    bool apart_{false};
     int num_scf_steps_{0};
 
     /* relaxation */
@@ -259,6 +264,8 @@ class Crystal
     /// Count work of the device which was repeated after an error; the first error is written into the result.
     void
     count_repeat(std::string const& name__, std::string const& reason__);
+    Band_request
+    band_request() const;
     void
     next(stage_t stage__, phase_t phase__);
 
@@ -296,6 +303,24 @@ class Crystal
     /// Do one device stage for all crystals of the list; all of them must be waiting for this stage.
     static void
     run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__, size_t max_work__ = 0);
+
+    /// The next stage needs run_device() while there is no crystal in the open stack: after an error or without memory.
+    bool
+    apart() const
+    {
+        return apart_;
+    }
+
+    /// Put crystals which wait for one of the stages open, move or bands into a stack which is in work.
+    /** Returns those which did not enter; they have failed or are apart now. */
+    static std::vector<Crystal*>
+    join_bands(Backend& backend__, Open_band_solver& solver__, std::vector<Crystal*> const& crystals__);
+
+    /// One step of this stack; in_work__ are all crystals in it. Returns those which have left it.
+    /** Crystals with new starting functions stay and continue with their bands. */
+    static std::vector<Crystal*>
+    step_bands(Backend& backend__, Open_band_solver& solver__, std::vector<Crystal*> const& in_work__,
+               size_t max_work__);
 
     /// Give up (the reason goes to the result); the caller must continue until the stage is done.
     void

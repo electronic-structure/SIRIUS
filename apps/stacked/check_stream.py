@@ -327,7 +327,8 @@ def memory(args):
     for i in range(args.repeat):
         for j in jobs_of(args):
             jobs.append(dict(j, id="%s-%i" % (j["id"], i)))
-    p, out = run_stream(args, "memory", jobs, list(args.options) + ["--no_watch"], wait=False)
+    # not all of them at once, or there is nothing to compare: they would be finished together
+    p, out = run_stream(args, "memory", jobs, ["--max_active=4"] + list(args.options) + ["--no_watch"], wait=False)
     samples = []
     while p.poll() is None:
         time.sleep(1)

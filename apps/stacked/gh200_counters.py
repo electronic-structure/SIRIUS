@@ -17,8 +17,11 @@ something, not the sum over the kernels.
 
 import csv, glob, os, re, shlex, shutil, signal, subprocess, sys, time
 
-# versions of the kernels, box, bands; each run is short, the important ones come first
-RUNS = (("planes", 45, 60), ("planes_general", 45, 60), ("planes", 72, 200), ("planes_general", 72, 200))
+# versions of the kernels, box, bands, k-points; each run is short, the important ones come first
+RUNS = (("planes", 45, 60, 16), ("planes", 72, 200, 4), ("planes_general", 45, 60, 16), ("planes_general", 72, 200, 4))
+# MB of the GPU for the test. ncu saves all memory which a kernel could change and restores it before each repetition. With the
+# usual 85% of the GPU there is no room for the copy on the device, it goes to the host for each kernel.
+MEMORY = 6000
 KERNELS = "Plane_|Fft_plane_|Fft_yz_|[Gg][Ee][Mm][Mm]"
 STALLS = {"long_scoreboard": "device memory or L1", "short_scoreboard": "shared memory", "barrier": "barrier",
           "math_pipe_throttle": "arithmetic units busy", "mio_throttle": "memory queue full", "wait": "fixed latency",
@@ -90,7 +93,7 @@ def main():
     end = time.time() + seconds
     metrics = ",".join(list(METRICS.values()) + [STALL_METRIC % k for k in STALLS])
     header = False
-    for method, box, bands in RUNS:
+    for method, box, bands, kpoints in RUNS:
         limit = min(end - time.time() - 8, seconds / 2)
         if limit < 10:
             print("no time left for the other runs")
@@ -100,13 +103,15 @@ def main():
         if os.path.exists(out):
             os.remove(out)
         # ncu keeps a lock and settings of the user in these folders
-        env = dict(os.environ, SIRIUS_STACKED_FFT=method, TMPDIR=folder, HOME=folder)
+        env = dict(os.environ, SIRIUS_STACKED_FFT=method, SIRIUS_STACKED_GPU_MEMORY=str(MEMORY), TMPDIR=folder,
+                   HOME=folder)
+        start = time.time()
         command = shlex.split(os.environ.get("LAUNCH", "")) + [
             ncu, "--csv", "--print-fp", "--print-units", "base", "--print-metric-name", "name", "--log-file", out,
             "--kernel-name-base", "demangled", "--kernel-name", "regex:" + KERNELS,
             "--filter-mode", "per-launch-config", "--launch-count", "1", "--metrics", metrics,
-            test, "--no_tests", "--bench", "--crystals=4", "--repeat=1", "--kpoints=8", "--box=%i" % box,
-            "--bands=%i" % bands]
+            test, "--no_tests", "--bench", "--crystals=1", "--repeat=1", "--kpoints=%i" % kpoints,
+            "--box=%i" % box, "--bands=%i" % bands]
         stopped = False
         with open(text, "w") as f:
             p = subprocess.Popen(command, env=env, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
@@ -128,6 +133,9 @@ def main():
                   "banks\nin shared memory per cycle; then: what the warps do or wait for")
             print("%-22s %-36s %8s %6s %6s %7s %6s %6s %6s %8s" %
                   ("version, box", "kernel", "ms", "TB/s", "of max", "warps", "SM on", "IPC", "DP", "conflicts"))
+        # one line for each kernel when it is ready
+        count = sum(x.startswith("==PROF== Profiling") for x in lines)
+        print("%s, box %i: %i launches were measured in %.0f s" % (method, box, count, time.time() - start))
         if not (os.path.exists(out) and table("%s, %i" % (method, box), out)):
             why = [x for x in lines if x.startswith("==ERROR==")] or [x for x in lines if x.startswith("==WARNING==")]
             print("no counters: " + ("stopped after %.0f s" % limit if stopped else

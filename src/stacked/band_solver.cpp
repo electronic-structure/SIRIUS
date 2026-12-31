@@ -27,6 +27,7 @@
 #include <cmath>
 #include <deque>
 #include <limits>
+#include <list>
 #include <map>
 #include <set>
 #include "context/simulation_context.hpp"
@@ -187,10 +188,16 @@ class Arena
 };
 
 /// One k-point of a crystal: band problems which share projectors.
+struct Problem;
+struct Task;
+
 struct Group
 {
     Impl* c{nullptr};
     Band_request* req{nullptr};
+    Task* task{nullptr};
+    /* starting functions only: the subspace is diagonalized once */
+    bool init{false};
     int ik{0};
     Problem_size size;
     Work_layout layout;
@@ -199,7 +206,10 @@ struct Group
     complex_t* memory{nullptr};
     Arena* arena{nullptr};
     complex_t* projectors{nullptr};
+    std::vector<Problem*> problems;
     int num_active{0};
+    /* how often there was no memory for it */
+    int num_skipped{0};
 };
 
 /// State of one band problem.
@@ -292,6 +302,17 @@ struct Problem
 
 using Problems = std::vector<Problem*>;
 
+/// All band problems of one request.
+struct Task
+{
+    Band_request* req{nullptr};
+    bool init{false};
+    std::deque<Group> groups;
+    std::deque<Problem> problems;
+    /* groups which are not finished */
+    int num_left{0};
+};
+
 inline Gemm_job
 make_gemm(char op_a__, char op_b__, int m__, int n__, int k__, complex_t alpha__, complex_t const* a__, int lda__,
           complex_t const* b__, int ldb__, complex_t beta__, complex_t* c__, int ldc__)
@@ -320,10 +341,15 @@ class Stacked_solver
 {
   private:
     Backend& b_;
-    /* starting functions only: the subspace is diagonalized once */
-    bool init_{false};
-    /* limit for the work arrays in bytes or 0 */
-    size_t max_work_{0};
+    /* requests come and go all the time, otherwise all are known at the start */
+    bool open_{false};
+    std::list<Task> tasks_;
+    std::deque<Group*> waiting_;
+    /* problems which already have a subspace */
+    Problems active_;
+    /* memory for the work arrays; the free memory can be in pieces between arrays of crystals */
+    std::vector<std::unique_ptr<Arena>> arena_;
+    std::vector<Band_request*> finished_;
     /* small numbers of all problems, exchanged with the device in one call */
     Device_array<complex_t> exchange_;
     std::vector<complex_t> exchange_host_;
@@ -1075,7 +1101,7 @@ class Stacked_solver
             kd.becp_valid[p->ispn]  = false;
             kd.orthonormal[p->ispn] = false;
             for (int j = 0; j < p->nb; j++) {
-                kd.kp->band_energy(j, p->ispn, init_ ? 0 : p->eval[j]);
+                kd.kp->band_energy(j, p->ispn, p->g->init ? 0 : p->eval[j]);
             }
         }
         b_.gemm(rotate);
@@ -1091,8 +1117,7 @@ class Stacked_solver
 
     /// Divide memory of a k-point and set its starting functions.
     void
-    enter(Group& g__, std::vector<Problem>& problems__, Problems& active__, std::vector<Projector_job>& beta__,
-          std::vector<Copy_job>& hubbard__)
+    enter(Group& g__, Problems& active__, std::vector<Projector_job>& beta__, std::vector<Copy_job>& hubbard__)
     {
         auto& c        = *g__.c;
         auto& l        = g__.layout;
@@ -1102,14 +1127,12 @@ class Stacked_solver
         ptr += align(c.projectors_size(g__.ik));
         c.projector_jobs(g__.ik, g__.projectors, beta__, hubbard__);
         std::vector<complex_t> start;
-        if (init_) {
+        if (g__.init) {
             start = kd.start.empty() ? starting_functions(c, g__.ik) : std::move(kd.start);
             kd.start.clear();
         }
-        for (auto& p : problems__) {
-            if (p.g != &g__) {
-                continue;
-            }
+        for (auto q : g__.problems) {
+            auto& p  = *q;
             p.m      = g__.size.m;
             p.np     = g__.size.np;
             p.nb     = g__.size.nb;
@@ -1130,7 +1153,7 @@ class Stacked_solver
             ptr += l.total;
             p.eval.assign(p.nb, 0);
             p.eval_old.assign(p.nb, 1e10);
-            if (init_) {
+            if (g__.init) {
                 p.n = l.block;
                 b_.copy_to_device(p.phi, start.data(), static_cast<size_t>(p.m) * p.n * sizeof(complex_t));
             } else {
@@ -1140,231 +1163,334 @@ class Stacked_solver
         }
     }
 
+    /// Allocate memory for the work arrays when no problem is in work.
+    void
+    allocate(size_t max_work__)
+    {
+        arena_.clear();
+        size_t total{0};
+        size_t largest{0};
+        for (auto g : waiting_) {
+            total += g->num_elements;
+            largest = std::max(largest, g->num_elements);
+        }
+        /* a part of the memory is left for buffers of the backend */
+        size_t limit = b_.available();
+        if (max_work__) {
+            limit = std::min(limit, max_work__);
+        }
+        size_t rest = static_cast<size_t>(0.85 * limit) / sizeof(complex_t);
+        if (!open_) {
+            rest = std::min(total, rest);
+        }
+        size_t size = rest;
+        size_t largest_piece{0};
+        while (rest && arena_.size() < 32) {
+            size = std::min(size, rest);
+            /* pieces in which not a single problem fits are useless */
+            if (!arena_.empty() && size < largest) {
+                break;
+            }
+            try {
+                arena_.push_back(std::make_unique<Arena>(b_, size));
+                largest_piece = std::max(largest_piece, size);
+                rest -= size;
+            } catch (std::bad_alloc const&) {
+                size = size / 4 * 3;
+                if (size < 1024) {
+                    throw;
+                }
+            }
+        }
+        for (auto g : waiting_) {
+            if (g->req->error.empty() && g->num_elements > largest_piece) {
+                std::stringstream s;
+                s << "not enough device memory: one k-point needs " << (g->num_elements * sizeof(complex_t) >> 20)
+                  << " MB, " << (largest_piece * sizeof(complex_t) >> 20) << " MB are available";
+                g->req->error = s.str();
+            }
+        }
+    }
+
+    /// Give memory to as many waiting problems as possible.
+    Problems
+    enter_waiting()
+    {
+        Problems entered;
+        std::vector<Projector_job> beta;
+        std::vector<Copy_job> hubbard;
+        for (auto it = waiting_.begin(); it != waiting_.end();) {
+            auto& g = **it;
+            if (!g.req->error.empty()) {
+                g.task->num_left--;
+                it = waiting_.erase(it);
+                continue;
+            }
+            for (size_t i = 0; i < arena_.size() && !g.memory; i++) {
+                g.memory = arena_[i]->allocate(g.num_elements);
+                g.arena  = arena_[i].get();
+            }
+            if (g.memory) {
+                this->enter(g, entered, beta, hubbard);
+                it = waiting_.erase(it);
+            } else {
+                /* smaller ones, which always come, must not keep a large one out for ever */
+                if (open_ && ++g.num_skipped > 20) {
+                    break;
+                }
+                it++;
+            }
+        }
+        if (!beta.empty()) {
+            b_.make_projectors(beta);
+        }
+        if (!hubbard.empty()) {
+            b_.copy(hubbard);
+        }
+        std::vector<Copy_job> copy;
+        for (auto p : entered) {
+            if (p->g->init) {
+                continue;
+            }
+            auto& c = *p->g->c;
+            copy.push_back(make_copy(p->m, c.psi_ptr(p->g->ik, p->ispn), p->m, p->nb, p->phi, p->m));
+            /* In the same geometry the wave-functions of the previous call are still orthonormal. They are
+               orthogonalized from time to time to stop the accumulation of rounding errors. */
+            auto& kd       = c.k[p->g->ik];
+            p->orthonormal = kd.orthonormal[p->ispn] && ++kd.num_reused[p->ispn] % 16;
+            if (p->orthonormal && p->np) {
+                copy.push_back(make_copy(p->np, c.becp_ptr(p->g->ik, p->ispn), p->np, p->nb, p->bphi, p->np));
+            }
+        }
+        if (!copy.empty()) {
+            b_.copy(copy);
+        }
+        return entered;
+    }
+
+    /// Answer of a request, all problems of which are finished.
+    void
+    complete(Task& t__)
+    {
+        auto& req     = *t__.req;
+        auto& c       = req.crystal->impl();
+        req.converged = req.error.empty();
+        for (auto& p : t__.problems) {
+            req.num_h_applied += p.num_h;
+            req.num_unconverged += p.num_unconverged;
+            req.avg_num_iter += static_cast<double>(p.step) / c.k.size();
+            req.converged = req.converged && p.converged;
+        }
+        c.ctx.num_loc_op_applied(static_cast<int>(req.num_h_applied));
+        if (!t__.init) {
+            c.ctx.num_itsol_steps(static_cast<int>(std::round(req.avg_num_iter * c.k.size())));
+        } else if (req.error.empty()) {
+            c.has_wave_functions = true;
+            /* the first diagonalization must treat all bands as occupied */
+            for (auto& kd : c.k) {
+                for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
+                    for (int j = 0; j < c.num_bands; j++) {
+                        kd.kp->band_occupancy(j, ispn, c.settings.max_occupancy);
+                    }
+                }
+            }
+        }
+        finished_.push_back(&req);
+    }
+
   public:
-    Stacked_solver(Backend& backend__, bool init__, size_t max_work__)
+    Stacked_solver(Backend& backend__, bool open__)
         : b_{backend__}
-        , init_{init__}
-        , max_work_{max_work__}
+        , open_{open__}
     {
     }
 
+    /// Take one more request. It must stay at its place in memory until step() returns it.
     void
-    solve(std::vector<Band_request>& requests__)
+    add(Band_request& req__, bool init__)
     {
-        std::deque<Group> groups;
-        std::vector<Problem> problems;
-
-        for (auto& req : requests__) {
-            req.error           = "";
-            req.converged       = false;
-            req.num_unconverged = 0;
-            req.avg_num_iter    = 0;
-            req.num_h_applied   = 0;
-            auto& c             = req.crystal->impl();
-            if (!c.has_potential) {
-                req.error = "potential is not set";
-                continue;
-            }
-            if (!init_ && !c.has_wave_functions) {
-                req.error = "wave-functions are not initialized";
-                continue;
-            }
-            for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
-                Group g;
-                g.c    = &c;
-                g.req  = &req;
-                g.ik   = ik;
-                g.size = c.problem_size(ik);
-                if (g.size.m < g.size.nb) {
-                    req.error = "number of bands is larger than the number of plane-waves";
-                    break;
-                }
-                if (init_) {
-                    int n          = std::min(c.num_starting_functions(), g.size.m);
-                    g.layout       = Work_layout(g.size, std::max(n, g.size.nb), std::max(n, g.size.nb), false);
-                    g.layout.block = n;
-                } else {
-                    g.layout = Work_layout(g.size, subspace_capacity(c.ctx, g.size), g.size.nb, true);
-                }
-                g.num_active   = c.num_spin_steps;
-                g.num_elements = g.layout.total * c.num_spin_steps + align(c.projectors_size(ik));
-                groups.push_back(g);
-            }
+        req__.error           = "";
+        req__.converged       = false;
+        req__.num_unconverged = 0;
+        req__.avg_num_iter    = 0;
+        req__.num_h_applied   = 0;
+        auto& c               = req__.crystal->impl();
+        tasks_.emplace_back();
+        auto& t = tasks_.back();
+        t.req   = &req__;
+        t.init  = init__;
+        if (!c.has_potential) {
+            req__.error = "potential is not set";
+            return;
         }
-        size_t total{0};
-        size_t largest{0};
-        for (auto& g : groups) {
-            total += g.num_elements;
-            largest = std::max(largest, g.num_elements);
-            for (int ispn = 0; ispn < g.c->num_spin_steps; ispn++) {
+        if (!init__ && !c.has_wave_functions) {
+            req__.error = "wave-functions are not initialized";
+            return;
+        }
+        for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
+            Group g;
+            g.c    = &c;
+            g.req  = &req__;
+            g.task = &t;
+            g.init = init__;
+            g.ik   = ik;
+            g.size = c.problem_size(ik);
+            if (g.size.m < g.size.nb) {
+                req__.error = "number of bands is larger than the number of plane-waves";
+                break;
+            }
+            if (init__) {
+                int n          = std::min(c.num_starting_functions(), g.size.m);
+                g.layout       = Work_layout(g.size, std::max(n, g.size.nb), std::max(n, g.size.nb), false);
+                g.layout.block = n;
+            } else {
+                g.layout = Work_layout(g.size, subspace_capacity(c.ctx, g.size), g.size.nb, true);
+            }
+            g.num_active   = c.num_spin_steps;
+            g.num_elements = g.layout.total * c.num_spin_steps + align(c.projectors_size(ik));
+            t.groups.push_back(g);
+        }
+        for (auto& g : t.groups) {
+            for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
                 Problem p;
                 p.g    = &g;
                 p.ispn = ispn;
-                if (!init_) {
-                    auto& kp = *g.c->k[g.ik].kp;
+                if (!init__) {
+                    auto& kp = *c.k[g.ik].kp;
                     for (int j = 0; j < g.size.nb; j++) {
-                        bool empty = std::abs(kp.band_occupancy(j, ispn)) < g.c->settings.min_occupancy;
-                        p.tol.push_back(g.req->tolerance + (empty ? g.req->empty_tolerance : 0));
+                        bool empty = std::abs(kp.band_occupancy(j, ispn)) < c.settings.min_occupancy;
+                        p.tol.push_back(req__.tolerance + (empty ? req__.empty_tolerance : 0));
                     }
                 }
-                problems.push_back(p);
+                t.problems.push_back(p);
+                g.problems.push_back(&t.problems.back());
+            }
+            waiting_.push_back(&g);
+            t.num_left++;
+        }
+    }
+
+    /// One step of the method for all problems which have memory. Returns the requests which are finished now.
+    std::vector<Band_request*>
+    step(size_t max_work__)
+    {
+        if (active_.empty() && !waiting_.empty()) {
+            size_t largest{0};
+            for (auto& a : arena_) {
+                largest = std::max(largest, a->size());
+            }
+            if (std::any_of(waiting_.begin(), waiting_.end(), [&](Group* g) { return g->num_elements > largest; })) {
+                this->allocate(max_work__);
+            }
+        }
+        auto entered = this->enter_waiting();
+
+        if (!active_.empty()) {
+            this->residuals(active_);
+        }
+
+        Problems next, finished;
+        for (auto p : active_) {
+            if (!p->failed()) {
+                (p->done ? finished : next).push_back(p);
+            }
+        }
+        next.insert(next.end(), entered.begin(), entered.end());
+        if (!next.empty()) {
+            this->expand(next);
+        }
+        for (auto p : next) {
+            if (p->g->init && !p->failed()) {
+                p->done      = true;
+                p->converged = true;
+                finished.push_back(p);
+            }
+        }
+        if (!finished.empty()) {
+            this->finish(finished);
+        }
+
+        /* return memory */
+        Problems all = active_;
+        all.insert(all.end(), entered.begin(), entered.end());
+        active_.clear();
+        for (auto p : all) {
+            if (p->failed() || p->done) {
+                auto& g = *p->g;
+                if (--g.num_active == 0) {
+                    b_.discard(g.memory, g.num_elements * sizeof(complex_t));
+                    g.arena->deallocate(g.memory, g.num_elements);
+                    g.task->num_left--;
+                }
+            } else {
+                active_.push_back(p);
             }
         }
 
-        if (total) {
-            /* a part of the memory is left for buffers of the backend */
-            size_t limit = b_.available();
-            if (max_work_) {
-                limit = std::min(limit, max_work_);
-            }
-            size_t rest = std::min(total, static_cast<size_t>(0.85 * limit) / sizeof(complex_t));
-            size_t size = rest;
-            /* the free memory can be in pieces between arrays of crystals */
-            std::vector<std::unique_ptr<Arena>> arena;
-            size_t largest_piece{0};
-            while (rest && arena.size() < 32) {
-                size = std::min(size, rest);
-                /* pieces in which not a single problem fits are useless */
-                if (!arena.empty() && size < largest) {
-                    break;
-                }
-                try {
-                    arena.push_back(std::make_unique<Arena>(b_, size));
-                    largest_piece = std::max(largest_piece, size);
-                    rest -= size;
-                } catch (std::bad_alloc const&) {
-                    size = size / 4 * 3;
-                    if (size < 1024) {
-                        throw;
-                    }
-                }
-            }
-
-            std::deque<Group*> waiting;
-            for (auto& g : groups) {
-                if (g.req->error.empty() && g.num_elements > largest_piece) {
-                    std::stringstream s;
-                    s << "not enough device memory: one k-point needs " << (g.num_elements * sizeof(complex_t) >> 20)
-                      << " MB, " << (largest_piece * sizeof(complex_t) >> 20) << " MB are available";
-                    g.req->error = s.str();
-                }
-                waiting.push_back(&g);
-            }
-
-            /* problems which already have a subspace, and those which are about to get one */
-            Problems active;
-            while (!waiting.empty() || !active.empty()) {
-                Problems entered;
-                std::vector<Projector_job> beta;
-                std::vector<Copy_job> hubbard;
-                for (auto it = waiting.begin(); it != waiting.end();) {
-                    auto& g = **it;
-                    if (!g.req->error.empty()) {
-                        it = waiting.erase(it);
-                        continue;
-                    }
-                    for (size_t i = 0; i < arena.size() && !g.memory; i++) {
-                        g.memory = arena[i]->allocate(g.num_elements);
-                        g.arena  = arena[i].get();
-                    }
-                    if (g.memory) {
-                        this->enter(g, problems, entered, beta, hubbard);
-                        it = waiting.erase(it);
-                    } else {
-                        it++;
-                    }
-                }
-                if (!beta.empty()) {
-                    b_.make_projectors(beta);
-                }
-                if (!hubbard.empty()) {
-                    b_.copy(hubbard);
-                }
-                if (!init_ && !entered.empty()) {
-                    std::vector<Copy_job> copy;
-                    for (auto p : entered) {
-                        auto& c = *p->g->c;
-                        copy.push_back(make_copy(p->m, c.psi_ptr(p->g->ik, p->ispn), p->m, p->nb, p->phi, p->m));
-                        /* In the same geometry the wave-functions of the previous call are still orthonormal. They are
-                           orthogonalized from time to time to stop the accumulation of rounding errors. */
-                        auto& kd       = c.k[p->g->ik];
-                        p->orthonormal = kd.orthonormal[p->ispn] && ++kd.num_reused[p->ispn] % 16;
-                        if (p->orthonormal && p->np) {
-                            copy.push_back(
-                                    make_copy(p->np, c.becp_ptr(p->g->ik, p->ispn), p->np, p->nb, p->bphi, p->np));
-                        }
-                    }
-                    b_.copy(copy);
-                }
-
-                if (!active.empty()) {
-                    this->residuals(active);
-                }
-
-                Problems next, finished;
-                for (auto p : active) {
-                    if (!p->failed()) {
-                        (p->done ? finished : next).push_back(p);
-                    }
-                }
-                next.insert(next.end(), entered.begin(), entered.end());
-                this->expand(next);
-                if (init_) {
-                    for (auto p : next) {
-                        if (!p->failed()) {
-                            p->done      = true;
-                            p->converged = true;
-                            finished.push_back(p);
-                        }
-                    }
-                }
-                if (!finished.empty()) {
-                    this->finish(finished);
-                }
-
-                /* return memory */
-                Problems all = active;
-                all.insert(all.end(), entered.begin(), entered.end());
-                active.clear();
-                for (auto p : all) {
-                    if (p->failed() || p->done) {
-                        if (--p->g->num_active == 0) {
-                            b_.discard(p->g->memory, p->g->num_elements * sizeof(complex_t));
-                            p->g->arena->deallocate(p->g->memory, p->g->num_elements);
-                        }
-                    } else {
-                        active.push_back(p);
-                    }
-                }
+        /* waiting problems of requests which have failed */
+        for (auto it = waiting_.begin(); it != waiting_.end();) {
+            if ((*it)->req->error.empty()) {
+                it++;
+            } else {
+                (*it)->task->num_left--;
+                it = waiting_.erase(it);
             }
         }
+        for (auto it = tasks_.begin(); it != tasks_.end();) {
+            if (it->num_left == 0) {
+                this->complete(*it);
+                it = tasks_.erase(it);
+            } else {
+                it++;
+            }
+        }
+        if (tasks_.empty()) {
+            /* nothing is left in work: crystals and densities can have the memory */
+            arena_.clear();
+            exchange_.reset();
+        }
+        std::vector<Band_request*> result;
+        result.swap(finished_);
+        return result;
+    }
 
+    /// Number of band problems which take part in the next step or wait for memory.
+    int
+    num_problems() const
+    {
+        int n = static_cast<int>(active_.size());
+        for (auto g : waiting_) {
+            n += static_cast<int>(g->problems.size());
+        }
+        return n;
+    }
+
+    bool
+    empty() const
+    {
+        return tasks_.empty();
+    }
+
+    /// Forget all requests, also after an error of the device.
+    void
+    clear()
+    {
+        active_.clear();
+        waiting_.clear();
+        tasks_.clear();
+        finished_.clear();
+        arena_.clear();
+        exchange_.reset();
+    }
+
+    void
+    solve(std::vector<Band_request>& requests__, bool init__, size_t max_work__)
+    {
         for (auto& req : requests__) {
-            req.converged = req.error.empty();
+            this->add(req, init__);
         }
-        for (auto& p : problems) {
-            auto& req = *p.g->req;
-            req.num_h_applied += p.num_h;
-            req.num_unconverged += p.num_unconverged;
-            req.avg_num_iter += static_cast<double>(p.step) / p.g->c->k.size();
-            req.converged = req.converged && p.converged;
-        }
-        for (auto& req : requests__) {
-            auto& c = req.crystal->impl();
-            c.ctx.num_loc_op_applied(static_cast<int>(req.num_h_applied));
-            if (!init_) {
-                c.ctx.num_itsol_steps(static_cast<int>(std::round(req.avg_num_iter * c.k.size())));
-            } else if (req.error.empty()) {
-                c.has_wave_functions = true;
-                /* the first diagonalization must treat all bands as occupied */
-                for (auto& kd : c.k) {
-                    for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
-                        for (int j = 0; j < c.num_bands; j++) {
-                            kd.kp->band_occupancy(j, ispn, c.settings.max_occupancy);
-                        }
-                    }
-                }
-            }
+        while (!this->empty()) {
+            this->step(max_work__);
         }
     }
 };
@@ -1434,13 +1560,55 @@ solver_work_bytes(Simulation_context const& ctx__, Problem_size size__)
 void
 initialize_subspace(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__)
 {
-    Stacked_solver(backend__, true, max_work__).solve(requests__);
+    Stacked_solver(backend__, false).solve(requests__, true, max_work__);
 }
 
 void
 diagonalize(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__)
 {
-    Stacked_solver(backend__, false, max_work__).solve(requests__);
+    Stacked_solver(backend__, false).solve(requests__, false, max_work__);
+}
+
+struct Open_band_solver::Impl : public Stacked_solver
+{
+    using Stacked_solver::Stacked_solver;
+};
+
+Open_band_solver::Open_band_solver(Backend& backend__)
+    : impl_(std::make_unique<Impl>(backend__, true))
+{
+}
+
+Open_band_solver::~Open_band_solver() = default;
+
+void
+Open_band_solver::add(Band_request& request__, bool init__)
+{
+    impl_->add(request__, init__);
+}
+
+std::vector<Band_request*>
+Open_band_solver::step(size_t max_work__)
+{
+    return impl_->step(max_work__);
+}
+
+int
+Open_band_solver::num_problems() const
+{
+    return impl_->num_problems();
+}
+
+bool
+Open_band_solver::empty() const
+{
+    return impl_->empty();
+}
+
+void
+Open_band_solver::clear()
+{
+    impl_->clear();
 }
 
 } // namespace sirius::stacked

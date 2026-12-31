@@ -51,10 +51,28 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 - Stacks: bands are computed when a quarter of the active crystals is ready (`--min_stack`), density when all crystals
   of the last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
   nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
-- `--stacks=2` keeps two stacks in work: two device threads, each with its own backend (CUDA stream) and half of the
-  device memory. A crystal stays with one of them. While the device works on one stack the thread of the other one
-  prepares launches. A crystal gets the same answer with one and with two stacks
-  (checked on the CPU stand-in to the last bit, not yet on a GPU). The default is one.
+- `--stacks=2` (the default) keeps two stacks in work: two device threads, each with its own backend (CUDA stream) and
+  half of the device memory. A crystal stays with one of them. While the device works on one stack the thread of the other
+  one prepares launches. A crystal gets the same answer with one and with two stacks
+  (checked on the CPU stand-in to the last bit). If a crystal needs more than half of the device, no other one enters, and
+  when the device is empty a single stack gets all of it for the rest of the run ("one stack after" in the summary).
+- Measured on one GH200 with 72 host threads, crystals of 1 to 5 atoms, SCF, forces and stress, steady state:
+
+  | `--max_active` | `--min_stack` | `--stacks` | crystals per hour | SM active, % |
+  |---:|---:|---:|---:|---:|
+  | 256 | 0.5 | 1 | 136 000 | 45 |
+  | 512 | 0.25 | 1 | 161 000 | 54 |
+  | 512 | 0.25 | 2 | 196 000 | 71 |
+  | 512 | 0.125 | 2 | 196 000 | 72 |
+  | 1024 | 0.25 | 2 | 201 000 | 74 |
+
+  The third line has the default values. The last one needs 124 GB of host memory, the others 62 to 72 GB.
+- `--open_stack=yes` (off, not yet measured on a GPU): crystals enter and leave a stack before each step of the band
+  solver. Band problems need 1 to 3 steps and a few up to 20; without this option a stack makes most of its steps with a
+  few problems and all its crystals wait for the last one. This matters for long lists with relaxations. A crystal makes
+  the same steps and gets the same answer (checked on the CPU and on the stand-in to the last bit). The stack keeps its
+  work space, about a quarter of its memory, while it is not empty. After an error of the device the crystals of the
+  stack are repeated one by one, as always. `gh200_node.sh` compares both ways with the same list.
 - Free memory of the host is kept and given back only if it becomes short (three quarters of the limit). The limit is 80%
   of the memory of the NUMA nodes of the program, one crystal of 1 to 5 atoms takes 0.05 to 0.2 GB. If there are more
   crystals than memory, fewer of them are in work at once: see "host memory" in the summary.
@@ -64,7 +82,7 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   wait on the device until memory is given back.
 - Large crystals (24 to 60 atoms) have 10 to 130 k-points: one of them already fills a stack. Several must still be in work,
   because the device would wait for the host part of a single one. Estimates, not yet measured on a GPU: the device is the
-  limit and not the host, `--stacks=2` helps if only 4 to 16 crystals fit, and one crystal takes about 5 to 20 GB on the
+  limit and not the host, two stacks help if only 4 to 16 crystals fit, and one crystal takes about 5 to 20 GB on the
   host and 1 to 18 GB on the device.
   `--omp_threads=0` gives idle cores to the crystals in work.
 - The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more

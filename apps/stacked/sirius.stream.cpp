@@ -79,9 +79,11 @@ Options:
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
                         (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
-  --stacks=N            stacks which are in work on the device at the same time (default 1); each has its own thread and
-                        its own part of the device memory
-  --max_active=N        most crystals on the device at once, all stacks together (default 256)
+  --stacks=N            stacks which are in work on the device at the same time (default 2); each has its own thread and
+                        its own part of the device memory; one for the rest of the run after a crystal which needs more
+  --open_stack=yes|no   crystals enter and leave a stack before each step of the band solver and not only when all of
+                        them are finished; the results are the same (default no)
+  --max_active=N        most crystals on the device at once, all stacks together (default 512)
   --min_stack=X         compute bands when this part of the active crystals is ready (default 0.25)
   --max_wait=S          but do not let the device wait longer than S seconds while host threads are idle (default 1)
   --device_memory=GB    limit of the device memory (default: all that is free)
@@ -188,6 +190,11 @@ parse_options(int argn__, char** argv__)
             o.stream.num_device_threads = std::max(1, static_cast<int>(number()));
         } else if (key == "--stacks") {
             o.stream.num_stacks = std::max(1, static_cast<int>(number()));
+        } else if (key == "--open_stack") {
+            if (val != "yes" && val != "no") {
+                bad_usage("--open_stack must be yes or no");
+            }
+            o.stream.open_stack = val == "yes";
         } else if (key == "--max_active") {
             o.stream.max_active = std::max(1, static_cast<int>(number()));
         } else if (key == "--min_stack") {
@@ -695,7 +702,8 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 double n = s.num_band_calls;
                 std::cout << ", average stack " << s.num_band_problems / n << " band problems ("
                           << s.num_band_crystals / n << " crystals) in " << s.num_band_calls << " calls, largest "
-                          << s.max_band_problems << ", device busy "
+                          << s.max_band_problems
+                          << (options.open_stack ? " (a call is one step of the open stack)" : "") << ", device busy "
                           << 100 * s.device_busy / (s.device_busy + s.device_idle + 1e-10) << "%";
                 /* The device is the limit if the thread mostly waits for it (or for host threads); time outside of the
                  * backend is host work which keeps the device idle. */
@@ -712,6 +720,10 @@ compute(Options const& o__, std::set<std::string> const& only__)
                           << d.num_waits / n << ", copies " << d.num_copies / n << ", MB to device "
                           << d.bytes_to_device / n / 1e6 << ", MB to host " << d.bytes_to_host / n / 1e6
                           << "; peak memory " << d.bytes_peak / 1e9 << " GB";
+                if (s.united > 0) {
+                    std::cout << std::setprecision(1) << "\none stack after " << s.united
+                              << " s: a crystal needed more than its part of the device memory";
+                }
             }
             /* something was wrong, also if all crystals are fine in the end */
             if (s.num_repeated) {

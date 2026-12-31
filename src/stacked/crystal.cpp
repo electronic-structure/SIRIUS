@@ -1727,11 +1727,32 @@ Crystal::finish()
 
 /* ------------------------------------------------- device stages ------------------------------------------------- */
 
+Band_request
+Crystal::band_request() const
+{
+    auto& itso = ctx_->cfg().iterative_solver();
+    Band_request r;
+    r.crystal         = bands_.get();
+    r.tolerance       = solver_tol_;
+    r.empty_tolerance = solver_tol_;
+    if (itso.type() == "davidson") {
+        r.empty_tolerance = std::max(solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
+    }
+    if (relax_start_.loose_scf) {
+        /* Wave-functions from the previous point can have residuals below the default limit (1e-6) from the first
+         * step on; then they are never improved, the density looks converged and forces have an error of 1e-6. */
+        r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, 0.1 * scf_density_tol_));
+    }
+    r.num_steps = itso.num_steps();
+    return r;
+}
+
 void
 Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> const& crystals__, size_t max_work__)
 {
     auto t0 = clock_t::now();
     for (auto c : crystals__) {
+        c->apart_ = false;
         c->timers_["wait_device"] += std::chrono::duration<double>(t0 - c->ready_since_).count();
     }
 
@@ -1784,23 +1805,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         }
     };
 
-    auto band_request = [](Crystal& c) {
-        auto& itso = c.ctx_->cfg().iterative_solver();
-        Band_request r;
-        r.crystal         = c.bands_.get();
-        r.tolerance       = c.solver_tol_;
-        r.empty_tolerance = c.solver_tol_;
-        if (itso.type() == "davidson") {
-            r.empty_tolerance = std::max(c.solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
-        }
-        if (c.relax_start_.loose_scf) {
-            /* Wave-functions from the previous point can have residuals below the default limit (1e-6) from the first
-             * step on; then they are never improved, the density looks converged and forces have an error of 1e-6. */
-            r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, 0.1 * c.scf_density_tol_));
-        }
-        r.num_steps = itso.num_steps();
-        return r;
-    };
+    auto band_request = [](Crystal& c) { return c.band_request(); };
 
     /* An error of the bands is always the error of one crystal. One repetition alone, from new starting functions, tells
      * if its potential is good and the error came from the stack; it is counted and the first error stays in the result. */
@@ -1943,6 +1948,117 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
     for (auto c : crystals__) {
         c->timers_["device_" + to_string(stage__)] += t;
     }
+}
+
+std::vector<Crystal*>
+Crystal::join_bands(Backend& backend__, Open_band_solver& solver__, std::vector<Crystal*> const& crystals__)
+{
+    std::vector<Crystal*> out;
+    auto const t0 = clock_t::now();
+    for (auto c : crystals__) {
+        c->timers_["wait_device"] += std::chrono::duration<double>(t0 - c->ready_since_).count();
+        c->ready_since_ = t0;
+        bool const open = c->stage_ == stage_t::open;
+        try {
+            if (open) {
+                try {
+                    c->bands_->to_device(backend__);
+                } catch (std::bad_alloc const&) {
+                    /* the free memory is in pieces: the stack has to give back its part */
+                    c->bands_->release_device();
+                    c->apart_ = true;
+                    out.push_back(c);
+                    continue;
+                }
+            } else {
+                c->bands_->upload();
+            }
+            c->request_      = c->band_request();
+            c->request_init_ = open && !c->wf_from_saved_;
+            if (open && !c->request_init_) {
+                c->bands_->upload();
+            }
+            c->wf_from_saved_ = false;
+            solver__.add(c->request_, c->request_init_);
+        } catch (std::bad_alloc const&) {
+            c->fail("not enough memory on the device");
+            out.push_back(c);
+        } catch (std::exception const& e) {
+            c->fail(e.what());
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::vector<Crystal*>
+Crystal::step_bands(Backend& backend__, Open_band_solver& solver__, std::vector<Crystal*> const& in_work__,
+                    size_t max_work__)
+{
+    std::vector<Crystal*> out;
+    auto leave = [&](Crystal& c) {
+        c.timers_["device_bands"] += std::chrono::duration<double>(clock_t::now() - c.ready_since_).count();
+        out.push_back(&c);
+    };
+    std::vector<Band_request*> finished;
+    try {
+        finished = solver__.step(max_work__);
+    } catch (std::exception const& e) {
+        /* nobody knows whose error it was: all are repeated one by one */
+        std::string const reason = std::string("the whole stack: ") + e.what();
+        solver__.clear();
+        for (auto c : in_work__) {
+            c->count_repeat("stack_repeated", reason);
+            if (c->request_init_) {
+                try {
+                    std::vector<Band_request> r{c->band_request()};
+                    initialize_subspace(backend__, r, max_work__);
+                    if (!r[0].error.empty()) {
+                        throw std::runtime_error(r[0].error);
+                    }
+                } catch (std::exception const& e1) {
+                    c->fail(e1.what());
+                }
+            }
+            if (!c->failed_) {
+                c->apart_ = true;
+                c->next(stage_t::bands, phase_t::occupancies);
+            }
+            leave(*c);
+        }
+        return out;
+    }
+    for (auto r : finished) {
+        auto it = std::find_if(in_work__.begin(), in_work__.end(), [r](Crystal* c) { return &c->request_ == r; });
+        if (it == in_work__.end()) {
+            throw std::runtime_error("stacked engine: unknown request");
+        }
+        auto& c = **it;
+        if (c.request_init_) {
+            /* starting functions are ready */
+            c.request_init_ = false;
+            try {
+                if (!r->error.empty()) {
+                    throw std::runtime_error(r->error);
+                }
+                c.bands_->upload();
+                c.request_ = c.band_request();
+                solver__.add(c.request_, false);
+                continue;
+            } catch (std::exception const& e) {
+                c.fail(e.what());
+            }
+        } else if (!r->error.empty()) {
+            c.count_repeat("bands_repeated", r->error);
+            c.apart_ = true;
+            c.next(stage_t::bands, phase_t::occupancies);
+        } else {
+            c.counters_["h_applied"] += r->num_h_applied;
+            c.next(stage_t::host, phase_t::occupancies);
+        }
+        leave(c);
+    }
+    return out;
 }
 
 } // namespace sirius::stacked
