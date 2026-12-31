@@ -22,8 +22,9 @@
  *  - one index is read for all points of a short transform which follow each other at a constant distance;
  *  - pointers are read once and not in each turn of a loop.
  *
- *  The floating-point operations are the same and in the same order. Transforms along x and y must have at least two
- *  stages (more than 10 points).
+ *  The floating-point operations are the same and in the same order; the compiler may join other pairs of them to fused
+ *  ones, then the last digits are different. Transforms along x and y must have at least two stages (more than 10
+ *  points).
  */
 
 #ifndef __STACKED_GPU_FFT_PLANE_HPP__
