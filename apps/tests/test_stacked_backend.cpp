@@ -2570,6 +2570,116 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
     std::fflush(stdout);
 }
 
+/// All kernels for the native transforms give the same: many lengths, shifted spheres and spheres with holes.
+static void
+test_plane_kernels(std::string const& name__)
+{
+    struct Case
+    {
+        Sphere_data sphere;
+        std::vector<int> index;
+        int nspin;
+        std::vector<complex_t> psi;
+        std::vector<double> ekin;
+        std::vector<double> v;
+        std::vector<complex_t> hpsi;
+        std::vector<double> rho;
+    };
+    int const bands = 3;
+    std::vector<Case> cases;
+    /* one, two and three stages; 128, 256 and 512 threads */
+    std::vector<std::array<int, 3>> const boxes({{12, 16, 8},
+                                                 {15, 45, 6},
+                                                 {45, 45, 5},
+                                                 {48, 54, 4},
+                                                 {75, 20, 6},
+                                                 {64, 64, 4},
+                                                 {27, 96, 4},
+                                                 {100, 80, 4},
+                                                 {10, 24, 6},
+                                                 {24, 9, 6}});
+    for (auto const& box : boxes) {
+        for (int nspin : {1, 2}) {
+            /* 0: around the origin, 1: far from it, 2: with holes */
+            for (int kind : {0, 1, 2}) {
+                Case c{Sphere_data(box), {}, nspin, {}, {}, {}, {}, {}};
+                for (int i : c.sphere.index) {
+                    int const x = i % box[0];
+                    int const y = i / box[0] % box[1];
+                    int const z = i / (box[0] * box[1]);
+                    if (kind == 1) {
+                        c.index.push_back((x + 5) % box[0] + box[0] * ((y + 7) % box[1] + box[1] * z));
+                    } else if (kind == 0 || (x != 2 && y != 1)) {
+                        c.index.push_back(i);
+                    }
+                }
+                size_t const nr = size_t(box[0]) * box[1] * box[2];
+                c.psi           = random_vector<complex_t>(c.index.size() * nspin * bands);
+                c.ekin          = random_vector<double>(c.index.size());
+                c.v             = random_vector<double>(nr * nspin * nspin);
+                cases.push_back(c);
+            }
+        }
+    }
+    double diff{0};
+    for (std::string method : {"planes_general", "planes", "lines"}) {
+        Environment env({{"SIRIUS_STACKED_FFT", method}});
+        auto backend = make_backend(name__);
+        auto& b      = *backend;
+        std::vector<Pair<int>> index;
+        std::vector<Pair<double>> ekin, v, rho;
+        std::vector<Pair<complex_t>> psi, hpsi;
+        std::vector<Local_job> local;
+        std::vector<Density_job> density;
+        for (auto const& c : cases) {
+            index.emplace_back(b, c.index);
+            ekin.emplace_back(b, c.ekin);
+            v.emplace_back(b, c.v);
+            rho.emplace_back(b, std::vector<double>(c.v.size(), 0.0));
+            psi.emplace_back(b, c.psi);
+            hpsi.emplace_back(b, std::vector<complex_t>(c.psi.size(), 0.0));
+            size_t const nr = c.v.size() / (c.nspin * c.nspin);
+            Local_job j;
+            j.box       = c.sphere.box;
+            j.ngk       = static_cast<int>(c.index.size());
+            j.nvec      = bands;
+            j.nspin     = c.nspin;
+            j.box_index = index.back().d.data();
+            j.ekin      = ekin.back().d.data();
+            j.psi       = psi.back().d.data();
+            j.hpsi      = hpsi.back().d.data();
+            j.ld_psi = j.ld_hpsi = j.ngk * c.nspin;
+            Density_job d;
+            d.box       = j.box;
+            d.ngk       = j.ngk;
+            d.nvec      = bands;
+            d.nspin     = c.nspin;
+            d.box_index = j.box_index;
+            d.psi       = j.psi;
+            d.ld_psi    = j.ld_psi;
+            d.weight    = {0.5, 0.0, 1.5};
+            for (int i = 0; i < c.nspin * c.nspin; i++) {
+                j.v[i]   = v.back().d.data() + nr * i;
+                d.rho[i] = rho.back().d.data() + nr * i;
+            }
+            local.push_back(j);
+            density.push_back(d);
+        }
+        b.apply_local(local);
+        b.add_density(density);
+        for (size_t i = 0; i < cases.size(); i++) {
+            auto const h = hpsi[i].get();
+            auto const r = rho[i].get();
+            if (cases[i].hpsi.empty()) {
+                cases[i].hpsi = h;
+                cases[i].rho  = r;
+            }
+            diff = std::max({diff, relative_diff(h, cases[i].hpsi), relative_diff(r, cases[i].rho)});
+        }
+    }
+    report("kernels for planes and lines", diff, 1e-13);
+}
+
 /// Kernels for planes against kernels for lines and the library, and the size of the chunks.
 static void
 scan_fft(std::string const& name__, bool small__, int repeat__)
@@ -2584,6 +2694,7 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
                                          {"planes, 512 MB", "planes", "512"},
                                          {"planes, 128 MB", "planes", "128"},
                                          {"planes, 32 MB", "planes", "32"},
+                                         {"general planes", "planes_general", "2048"},
                                          {"lines, 2 GB", "lines", "2048"},
                                          {"lines, 128 MB", "lines", "128"},
                                          {"library, 2 GB", "cufft", "2048"}});
@@ -2802,6 +2913,9 @@ main(int argn, char** argv)
                 }
             }
         }
+    }
+    if (!args.exist("no_tests") && args.value<std::string>("backend", "cpu") == "cuda") {
+        test_plane_kernels("cuda");
     }
     for (bool small : {true, false}) {
         if (args.exist(small ? "scan_small" : "scan")) {

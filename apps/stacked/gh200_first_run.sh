@@ -65,7 +65,7 @@ elif ! nvidia-smi -L 2> /dev/null | grep -q GPU; then
     need "nvidia-smi does not see a GPU: run this on a compute node, inside of an allocation with a GPU"
 fi
 for f in src/stacked/backend_cuda.cu apps/tests/test_stacked_backend.cpp src/core/cmd_args.cpp \
-    verification/test04/sirius.json; do
+    apps/stacked/gh200_counters.py verification/test04/sirius.json; do
     [ -f "$root/$f" ] || need "$root/$f does not exist: the repository is not complete"
 done
 stream="${SIRIUS_STREAM:-}"
@@ -378,6 +378,15 @@ PY
             fi
         done
     done
+fi
+
+# ------------------------------------------------------------------------------------------------------- counters
+# what limits the kernels; only for information, therefore at the end and never a problem
+seconds=$(($(left) - 30))
+if [ $seconds -ge 30 ]; then
+    title "counters of the GPU"
+    LAUNCH="$LAUNCH" python3 "$root/apps/stacked/gh200_counters.py" "$test_bin" "$work" $((seconds < 120 ? seconds : 120)) \
+        2>&1 | clean | tee -a "$log"
 fi
 
 # --------------------------------------------------------------------------------------------------------- summary
