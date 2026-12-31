@@ -33,6 +33,7 @@
 #include "density/augmentation_operator.hpp"
 #include "lapw/step_function.hpp"
 #include "symmetry/symmetry_pw_table.hpp"
+#include "symmetry/symmetry_rg_table.hpp"
 
 #ifdef SIRIUS_GPU
 extern "C" void
@@ -245,6 +246,12 @@ class Simulation_context : public Simulation_parameters
 
     /// Table for the symmetrization of plane-wave coefficients; empty if it is not applicable.
     std::unique_ptr<Symmetry_pw_table> symmetry_pw_table_;
+
+    /// Atoms and lattice are symmetric to nearly machine precision, not only within the tolerance of spglib.
+    bool exact_symmetry_{false};
+
+    /// Equivalent points of the regular grid; empty if they are not used.
+    std::unique_ptr<Symmetry_rg_table> symmetry_rg_table_;
 
     /// Phase factors for atom types.
     mdarray<std::complex<double>, 2> phase_factors_t_;
@@ -655,6 +662,20 @@ class Simulation_context : public Simulation_parameters
     symmetry_pw_table() const
     {
         return symmetry_pw_table_.get();
+    }
+
+    /// Stars of G-vectors for symmetric functions that depend on positions of atoms; nullptr if they can't be used.
+    inline auto const*
+    symmetry_stars() const
+    {
+        return exact_symmetry_ ? symmetry_pw_table_.get() : nullptr;
+    }
+
+    /// Return nullptr if there are no equivalent points or if they are not known.
+    inline auto const*
+    symmetry_rg_table() const
+    {
+        return symmetry_rg_table_.get();
     }
 
     inline bool

@@ -337,14 +337,20 @@ class Density : public Field4D
     generate_pseudo_core_charge_density();
 
     /// Second half of generate_valence(): from the contributions of all k-points to the density on the fine grid.
+    /** Without augment__ the augmentation charge is left out. */
     void
-    complete_valence();
+    complete_valence(bool augment__ = true);
+
+    /// Add extra charge to the average density and compare it with the number of electrons.
+    void
+    finish_average_density();
 
     /// Second half of generate(): kinetic density, core contribution, symmetrization and PAW density.
+    /** With augment__ the augmentation charge is added here, from the symmetrized density matrix. */
     template <typename T>
     void
     complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
-             bool transform_to_rg__, bool paw__);
+             bool transform_to_rg__, bool paw__, bool augment__ = false);
 
   public:
     /// Meta-GGA enables tau automatically. Other callers can request its storage explicitly.
@@ -500,7 +506,7 @@ class Density : public Field4D
 
     /// Generate augmentation charge density.
     mdarray<std::complex<double>, 2>
-    generate_rho_aug() const;
+    generate_rho_aug(bool stars__ = false) const;
 
     /// Return core leakage for a specific atom symmetry class
     inline auto

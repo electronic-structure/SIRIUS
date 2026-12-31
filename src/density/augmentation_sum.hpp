@@ -24,6 +24,7 @@
 #ifndef __AUGMENTATION_SUM_HPP__
 #define __AUGMENTATION_SUM_HPP__
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "core/fft/gvec.hpp"
 #include "core/la/linalg.hpp"
 #include "radial/radial_integrals.hpp"
+#include "symmetry/symmetry_pw_table.hpp"
 #include "unit_cell/atom_type.hpp"
 
 namespace sirius {
@@ -77,12 +79,32 @@ class Augmentation_sum
     /// Weight of a pair of projectors: 1 for equal and 2 for different ones.
     std::vector<double> weight_;
 
-    /// Local G-vectors ordered by shells and the first G-vector of each shell.
-    std::vector<int> gvec_order_;
-    std::vector<int> shell_begin_;
+    /// A set of G-vectors.
+    struct gvec_set_t
+    {
+        /* local index of G-vectors ordered by shells and the first G-vector of each shell */
+        std::vector<int> order;
+        std::vector<int> shell_begin;
+        /* real spherical harmonics (with the sign of (-i)^l) for G-vectors ordered by shells */
+        mdarray<double, 2> rlm;
+    };
 
-    /// Real spherical harmonics (with the sign of (-i)^l) for G-vectors ordered by shells.
-    mdarray<double, 2> rlm_;
+    /// All local G-vectors.
+    gvec_set_t all_;
+
+    /// One G-vector of each star, see set_stars().
+    gvec_set_t stars_;
+
+    /// Element of a symmetrization matrix for functions of (l, m) and of the atom; row and column are m + (2l+1) * atom.
+    struct sym_term_t
+    {
+        int row;
+        int col;
+        double w;
+    };
+
+    /// These matrices for each l, for the scalar and for the magnetic component.
+    std::array<std::vector<std::vector<sym_term_t>>, 2> sym_terms_;
 
     /// Number of shells that are treated together.
     static constexpr int block_size_{64};
@@ -90,7 +112,7 @@ class Augmentation_sum
     int
     num_shells() const
     {
-        return static_cast<int>(shell_begin_.size()) - 1;
+        return static_cast<int>(all_.shell_begin.size()) - 1;
     }
 
     /// Radial integrals (or their derivatives) from the tables.
@@ -110,6 +132,20 @@ class Augmentation_sum
   public:
     Augmentation_sum(Atom_type const& atom_type__, fft::Gvec const& gvec__, Radial_integrals_aug<false> const& ri__);
 
+    /// Prepare sums over one G-vector of each star.
+    /** \param [in] table  Stars of G-vectors.
+     *  \param [in] sym    Symmetry operations.
+     *  \param [in] rotm   Rotation matrices of real spherical harmonics for each operation and l. */
+    void
+    set_stars(Symmetry_pw_table const& table__, Crystal_symmetry const& sym__,
+              std::vector<std::vector<mdarray<double, 2>>> const& rotm__);
+
+    bool
+    has_stars() const
+    {
+        return !stars_.order.empty();
+    }
+
     /// Values of Q(G) at a given local G-vector.
     std::vector<std::complex<double>>
     values(int igloc__) const;
@@ -117,10 +153,11 @@ class Augmentation_sum
     /// Compute \f$ S_{j}({\bf G}) = \sum_{i} w_i n_{ij} Q_i({\bf G}) \f$ and call f__(n, igloc, S) for blocks of G-vectors.
     /** The function gets the number of G-vectors, their local indices and S(j, n). The index j counts atoms and then the
      *  components of the density matrix dm__(xi12, atom, component). The function is called by several threads with
-     *  different G-vectors. */
+     *  different G-vectors. With stars__ only the first G-vector of each star is taken. */
     void
     sum_projectors(mdarray<double, 3> const& dm__,
-                   std::function<void(int, int const*, std::complex<double> const*)> const& f__) const;
+                   std::function<void(int, int const*, std::complex<double> const*)> const& f__,
+                   bool stars__ = false) const;
 
     /// The same with \f$ \Omega\, \partial Q_i({\bf G}) / \partial G_{\nu} \f$; S has the additional last index nu.
     void
@@ -128,9 +165,12 @@ class Augmentation_sum
                          std::function<void(int, int const*, std::complex<double> const*)> const& f__) const;
 
     /// Compute \f$ d_{ij} = {\rm Re} \sum_{\bf G} Q_i^{*}({\bf G}) v_{j}({\bf G}) \f$.
-    /** The function f__(n, igloc, v) returns v(j, n) for n G-vectors; j has the order of the last two indices of d__. */
+    /** The function f__(n, igloc, v) returns v(j, n) for n G-vectors; j has the order of the last two indices of d__.
+     *  With stars__ the function is called for the first G-vector of each star and has to multiply v with the size of the
+     *  star; the result is symmetrized. This gives the same sum if v is a symmetric scalar or collinear magnetic field. */
     void
-    sum_gvec(std::function<void(int, int const*, std::complex<double>*)> const& f__, mdarray<double, 3>& d__) const;
+    sum_gvec(std::function<void(int, int const*, std::complex<double>*)> const& f__, mdarray<double, 3>& d__,
+             bool stars__ = false) const;
 };
 
 } // namespace sirius

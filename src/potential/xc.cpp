@@ -766,44 +766,30 @@ Potential::xc_rg_blocks(Density const& density__)
         }
     }
 
-    blocks([&](int i0, int n) {
-        using block_t = std::array<double, nb>;
-        std::array<block_t, 2> rho_b;
+    using block_t = std::array<double, nb>;
+
+    /* sums of all functionals for a block of points */
+    struct Result
+    {
+        double* e;
+        std::array<double*, 2> v;
+        std::array<double*, 3> vsigma;
+        /* without weights, for the XC stress */
+        std::array<double*, 3> vsigma1;
+    };
+
+    auto evaluate = [&](int n, double const* up, double const* dn, std::array<block_t, 3> const& sigma, Result& r) {
         std::array<block_t, 2> v;
-        std::array<block_t, 2> vsum;
-        std::array<block_t, 3> sigma;
         std::array<block_t, 3> vs;
-        std::array<block_t, 3> vssum;
         block_t e;
-        block_t esum;
-
-        double const* up = rho_b[0].data();
-        double const* dn = rho_b[1].data();
-        if (gga) {
-            up = &rho_s(i0, 0);
-            dn = &rho_s(i0, ns - 1);
-            for (int k = 0; k < nsigma; k++) {
-                /* up-up, up-dn and dn-dn products */
-                int is1 = (k == 2) ? 1 : 0;
-                int is2 = (k == 0) ? 0 : 1;
-                #pragma omp simd
-                for (int i = 0; i < n; i++) {
-                    sigma[k][i] = grad(i0 + i, 0, is1) * grad(i0 + i, 0, is2) +
-                                  grad(i0 + i, 1, is1) * grad(i0 + i, 1, is2) +
-                                  grad(i0 + i, 2, is1) * grad(i0 + i, 2, is2);
-                }
-                std::fill(vssum[k].begin(), vssum[k].begin() + n, 0);
-                /* sum of functionals without weights for the XC stress */
-                std::fill(&vsigma_[k]->value(i0), &vsigma_[k]->value(i0) + n, 0);
-            }
-        } else {
-            rhomin_block[i0 / nb] = get_rho(i0, n, rho_b[0].data(), rho_b[1].data());
-        }
-        std::fill(esum.begin(), esum.begin() + n, 0);
+        std::fill(r.e, r.e + n, 0);
         for (int is = 0; is < ns; is++) {
-            std::fill(vsum[is].begin(), vsum[is].begin() + n, 0);
+            std::fill(r.v[is], r.v[is] + n, 0);
         }
-
+        for (int k = 0; gga && k < nsigma; k++) {
+            std::fill(r.vsigma[k], r.vsigma[k] + n, 0);
+            std::fill(r.vsigma1[k], r.vsigma1[k] + n, 0);
+        }
         for (auto& ixc : xc_func_) {
             double const w = ixc.weight();
             if (ixc.is_lda()) {
@@ -820,53 +806,168 @@ Potential::xc_rg_blocks(Density const& density__)
                                 vs[0].data(), vs[1].data(), vs[2].data(), e.data());
                 }
                 for (int k = 0; k < nsigma; k++) {
-                    double* s = &vsigma_[k]->value(i0);
+                    double* s1 = r.vsigma1[k];
+                    double* s  = r.vsigma[k];
                     #pragma omp simd
                     for (int i = 0; i < n; i++) {
-                        s[i] += vs[k][i];
-                        vssum[k][i] += w * vs[k][i];
+                        s1[i] += vs[k][i];
+                        s[i] += w * vs[k][i];
                     }
                 }
             }
             #pragma omp simd
             for (int i = 0; i < n; i++) {
-                esum[i] += w * e[i];
+                r.e[i] += w * e[i];
             }
             for (int is = 0; is < ns; is++) {
+                double* vsum = r.v[is];
                 #pragma omp simd
                 for (int i = 0; i < n; i++) {
-                    vsum[is][i] += w * v[is][i];
+                    vsum[i] += w * v[is][i];
                 }
             }
         }
-        std::copy(esum.begin(), esum.begin() + n, exc + i0);
+    };
+
+    /* products of gradients (up-up, up-dn, dn-dn) at the point point__(i) */
+    auto get_sigma = [&](int n, auto&& point__, std::array<block_t, 3>& sigma) {
+        for (int k = 0; k < nsigma; k++) {
+            int const is1 = (k == 2) ? 1 : 0;
+            int const is2 = (k == 0) ? 0 : 1;
+            #pragma omp simd
+            for (int i = 0; i < n; i++) {
+                int const ir = point__(i);
+                sigma[k][i]  = grad(ir, 0, is1) * grad(ir, 0, is2) + grad(ir, 1, is1) * grad(ir, 1, is2) +
+                               grad(ir, 2, is1) * grad(ir, 2, is2);
+            }
+        }
+    };
+
+    /* store the results of a block, except for the energy and for vsigma1, which are there already */
+    auto store = [&](int i0, int n, double const* up, double const* dn, Result const& r) {
         if (!gga) {
-            put_potential(i0, n, up, dn, vsum[0].data(), vsum[1].data());
+            put_potential(i0, n, up, dn, r.v[0], r.v[1]);
             return;
         }
         for (int is = 0; is < ns; is++) {
-            std::copy(vsum[is].begin(), vsum[is].begin() + n, &v_s(i0, is));
+            std::copy(r.v[is], r.v[is] + n, &v_s(i0, is));
         }
         /* replace gradients by the vector fields, divergence of which is a part of the potential */
+        double const* s0 = r.vsigma[0];
+        double const* s1 = r.vsigma[1];
+        double const* s2 = r.vsigma[2];
         for (int x : {0, 1, 2}) {
             double* gu = &grad(i0, x, 0);
             if (ns == 1) {
                 #pragma omp simd
                 for (int i = 0; i < n; i++) {
-                    gu[i] *= 2 * vssum[0][i];
+                    gu[i] *= 2 * s0[i];
                 }
             } else {
                 double* gd = &grad(i0, x, 1);
                 #pragma omp simd
                 for (int i = 0; i < n; i++) {
-                    double u = 2 * gu[i] * vssum[0][i] + gd[i] * vssum[1][i];
-                    double d = 2 * gd[i] * vssum[2][i] + gu[i] * vssum[1][i];
+                    double u = 2 * gu[i] * s0[i] + gd[i] * s1[i];
+                    double d = 2 * gd[i] * s2[i] + gu[i] * s1[i];
                     gu[i]    = u;
                     gd[i]    = d;
                 }
             }
         }
-    });
+    };
+
+    /* where evaluate() puts the results for a block that starts at i0 */
+    auto block_result = [&](int i0, std::array<block_t, 5>& buf) {
+        Result r{exc + i0, {buf[0].data(), buf[1].data()}, {buf[2].data(), buf[3].data(), buf[4].data()}, {}};
+        for (int k = 0; gga && k < nsigma; k++) {
+            r.vsigma1[k] = &vsigma_[k]->value(i0);
+        }
+        return r;
+    };
+
+    /* functionals are the most expensive part: for a symmetric density take one point of each group of equivalent points */
+    auto const* table = ctx_.symmetry_rg_table();
+    mdarray<double, 2> rho_g;
+    if (table) {
+        if (!gga) {
+            rho_s = mdarray<double, 2>({np, ns});
+            blocks([&](int i0, int n) { rhomin_block[i0 / nb] = get_rho(i0, n, &rho_s(i0, 0), &rho_s(i0, ns - 1)); });
+        }
+        rho_g = mdarray<double, 2>({table->num_groups(), ns});
+        double rhomax{0};
+        for (int is = 0; is < ns; is++) {
+            for (int i = 0; i < table->num_groups(); i++) {
+                rho_g(i, is) = rho_s(table->points()[i], is);
+                rhomax       = std::max(rhomax, rho_g(i, is));
+            }
+        }
+        /* the density of the core and the first density are only as symmetric as the positions of atoms */
+        for (int is = 0; is < ns; is++) {
+            if (table && !table->is_symmetric(&rho_s(0, is), &rho_g(0, is), 1e-12 * rhomax)) {
+                table = nullptr;
+            }
+        }
+    }
+
+    if (table) {
+        int const ngr = table->num_groups();
+        /* energy, potential, vsigma and vsigma1 of all groups */
+        mdarray<double, 2> f({ngr, 1 + ns + (gga ? 2 * nsigma : 0)});
+        #pragma omp parallel for schedule(static)
+        for (int k0 = 0; k0 < ngr; k0 += nb) {
+            int const n = std::min(nb, ngr - k0);
+            std::array<block_t, 3> sigma;
+            if (gga) {
+                int const* p = &table->points()[k0];
+                get_sigma(n, [p](int i) { return p[i]; }, sigma);
+            }
+            Result r{&f(k0, 0), {&f(k0, 1), &f(k0, ns)}, {}, {}};
+            for (int k = 0; gga && k < nsigma; k++) {
+                r.vsigma[k]  = &f(k0, 1 + ns + k);
+                r.vsigma1[k] = &f(k0, 1 + ns + nsigma + k);
+            }
+            evaluate(n, &rho_g(k0, 0), &rho_g(k0, ns - 1), sigma, r);
+        }
+        blocks([&](int i0, int n) {
+            std::array<block_t, 5> buf;
+            auto r         = block_result(i0, buf);
+            int const* grp = &table->group()[i0];
+            auto copy      = [&](int j, double* dst) {
+                double const* src = &f(0, j);
+                #pragma omp simd
+                for (int i = 0; i < n; i++) {
+                    dst[i] = src[grp[i]];
+                }
+            };
+            copy(0, r.e);
+            for (int is = 0; is < ns; is++) {
+                copy(1 + is, r.v[is]);
+            }
+            for (int k = 0; gga && k < nsigma; k++) {
+                copy(1 + ns + k, r.vsigma[k]);
+                copy(1 + ns + nsigma + k, r.vsigma1[k]);
+            }
+            store(i0, n, &rho_s(i0, 0), &rho_s(i0, ns - 1), r);
+        });
+    } else {
+        blocks([&](int i0, int n) {
+            std::array<block_t, 2> rho_b;
+            std::array<block_t, 3> sigma;
+            std::array<block_t, 5> buf;
+            double const* up = rho_b[0].data();
+            double const* dn = rho_b[1].data();
+            if (gga) {
+                up = &rho_s(i0, 0);
+                dn = &rho_s(i0, ns - 1);
+                get_sigma(n, [i0](int i) { return i0 + i; }, sigma);
+            } else {
+                rhomin_block[i0 / nb] = get_rho(i0, n, rho_b[0].data(), rho_b[1].data());
+            }
+            auto r = block_result(i0, buf);
+            evaluate(n, up, dn, sigma, r);
+            store(i0, n, up, dn, r);
+        });
+    }
 
     for (auto e : rhomin_block) {
         rhomin = std::min(rhomin, e);

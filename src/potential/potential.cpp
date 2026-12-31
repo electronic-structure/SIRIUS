@@ -427,7 +427,7 @@ Potential::generate(Density const& density__, bool use_symmetry__, bool transfor
     }
 
     if (!ctx_.full_potential()) {
-        generate_d_mtrx();
+        generate_d_mtrx(use_symmetry__);
         generate_PAW_effective_potential(density__);
         if (ctx_.verbosity() >= 4) {
             rte::ostream out(ctx_.out(), "potential");

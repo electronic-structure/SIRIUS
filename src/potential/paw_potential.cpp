@@ -44,6 +44,72 @@ Potential::init_PAW()
     }
 }
 
+/// Function of an atom rotated by a symmetry operation (matrices of real spherical harmonics for each l), times s__.
+static Flm
+rotate(std::vector<mdarray<double, 2>> const& rotm__, double s__, Flm const& f__)
+{
+    int const nr = static_cast<int>(f__.size(1));
+    Flm result(static_cast<int>(f__.size(0)), f__.radial_grid());
+    result.zero();
+    for (int l = 0; l * l < static_cast<int>(f__.size(0)); l++) {
+        for (int m2 = 0; m2 < 2 * l + 1; m2++) {
+            for (int m1 = 0; m1 < 2 * l + 1; m1++) {
+                double const w = s__ * rotm__[l](m1, m2);
+                /* most elements are zero for the operations which are used here */
+                if (std::abs(w) < 1e-14) {
+                    continue;
+                }
+                for (int ir = 0; ir < nr; ir++) {
+                    result(l * l + m1, ir) += w * f__(l * l + m2, ir);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+/// True if the functions are equal at each radial point, apart from rounding errors.
+static bool
+is_equal(Flm const& a__, Flm const& b__)
+{
+    for (int ir = 0; ir < static_cast<int>(a__.size(1)); ir++) {
+        double fmax{0};
+        double diff{0};
+        for (int lm = 0; lm < static_cast<int>(a__.size(0)); lm++) {
+            fmax = std::max(fmax, std::abs(a__(lm, ir)));
+            diff = std::max(diff, std::abs(a__(lm, ir) - b__(lm, ir)));
+        }
+        if (!(diff <= 1e-11 * fmax + 1e-14)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Find an operation that moves the atom ia__ to the atom ja__ and the points of the angular grid to each other.
+/** Points of the Lebedev grids are only permuted if Cartesian axes are mapped to Cartesian axes. */
+static int
+find_operation(Crystal_symmetry const& sym__, int ia__, int ja__)
+{
+    for (int isym = 0; isym < sym__.size(); isym++) {
+        auto const& op = sym__[isym].spg_op;
+        if (op.sym_atom[ia__] != ja__) {
+            continue;
+        }
+        bool ok{true};
+        for (int i : {0, 1, 2}) {
+            for (int j : {0, 1, 2}) {
+                double const x = std::abs(op.Rc(i, j));
+                ok             = ok && (x < 1e-12 || std::abs(x - 1) < 1e-12);
+            }
+        }
+        if (ok) {
+            return isym;
+        }
+    }
+    return -1;
+}
+
 void
 Potential::generate_PAW_effective_potential(Density const& density)
 {
@@ -60,10 +126,53 @@ Potential::generate_PAW_effective_potential(Density const& density)
     paw_hartree_total_energy_ = 0.0;
 
     /* calculate xc and hartree for atoms */
+    bool const find_equivalent = ctx_.use_symmetry() && comm_.size() == 1 && ctx_.num_mag_dims() != 3 &&
+                                 ctx_.cfg().settings().sht_coverage() == 0 && !ctx_.cb().external_xc_;
+    /* atoms for which the potential was computed and their Hartree energies */
+    std::vector<std::pair<int, double>> done;
+    /* Take the potential from an equivalent atom: XC on the angular grid is the most expensive part. */
+    auto copy_from_equivalent = [&](int ja, std::vector<Flm const*> const& ae, std::vector<Flm const*> const& ps) {
+        auto const& sym = unit_cell_.symmetry();
+        for (auto [ia, e] : done) {
+            int const isym = find_operation(sym, ia, ja);
+            if (isym < 0) {
+                continue;
+            }
+            auto const& rotm = ctx_.rotm_rlm()[isym];
+            auto rho_ae      = density.paw_ae_density(ia);
+            auto rho_ps      = density.paw_ps_density(ia);
+            bool equal{true};
+            auto sign = [&](int j) { return j ? sym[isym].spin_rotation(2, 2) : 1.0; };
+            for (int j = 0; j < static_cast<int>(ae.size()) && equal; j++) {
+                equal = is_equal(*ae[j], rotate(rotm, sign(j), *rho_ae[j])) &&
+                        is_equal(*ps[j], rotate(rotm, sign(j), *rho_ps[j]));
+            }
+            if (!equal) {
+                continue;
+            }
+            for (int j = 0; j < static_cast<int>(ae.size()); j++) {
+                auto& v_ae = paw_potential_->ae_component(j);
+                auto& v_ps = paw_potential_->ps_component(j);
+                v_ae[ja] += rotate(rotm, sign(j), v_ae[ia]);
+                v_ps[ja] += rotate(rotm, sign(j), v_ps[ia]);
+            }
+            (*paw_ae_exc_)[ja] += rotate(rotm, 1, (*paw_ae_exc_)[ia]);
+            (*paw_ps_exc_)[ja] += rotate(rotm, 1, (*paw_ps_exc_)[ia]);
+            paw_hartree_total_energy_ += e;
+            return true;
+        }
+        return false;
+    };
     for (auto it : unit_cell_.spl_num_paw_atoms()) {
-        auto ia = unit_cell_.paw_atom_index(it.i);
-        paw_hartree_total_energy_ +=
-                calc_PAW_local_potential(ia, density.paw_ae_density(ia), density.paw_ps_density(ia));
+        auto ia     = unit_cell_.paw_atom_index(it.i);
+        auto rho_ae = density.paw_ae_density(ia);
+        auto rho_ps = density.paw_ps_density(ia);
+        if (find_equivalent && copy_from_equivalent(ia, rho_ae, rho_ps)) {
+            continue;
+        }
+        double const e = calc_PAW_local_potential(ia, rho_ae, rho_ps);
+        paw_hartree_total_energy_ += e;
+        done.emplace_back(ia, e);
     }
     comm_.allreduce(&paw_hartree_total_energy_, 1);
 

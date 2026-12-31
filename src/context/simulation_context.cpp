@@ -955,6 +955,45 @@ Simulation_context::print_info(std::ostream& out__) const
     }
 }
 
+/// Check that symmetry operations map the lattice and the atoms to themselves with an error close to machine precision.
+/** Sums over one G-vector of each star have an error of first order in the deviation from symmetry. */
+static bool
+is_symmetry_exact(Unit_cell const& uc__)
+{
+    double const eps{1e-11};
+    auto const& a = uc__.lattice_vectors();
+    for (int isym = 0; isym < uc__.symmetry().size(); isym++) {
+        auto const& op = uc__.symmetry()[isym].spg_op;
+        /* rotation of lattice vectors must conserve their scalar products */
+        r3::matrix<double> R;
+        for (int i : {0, 1, 2}) {
+            for (int j : {0, 1, 2}) {
+                R(i, j) = op.R(i, j);
+            }
+        }
+        auto a1 = dot(a, R);
+        auto m0 = dot(transpose(a), a);
+        auto m1 = dot(transpose(a1), a1);
+        for (int i : {0, 1, 2}) {
+            for (int j : {0, 1, 2}) {
+                if (std::abs(m1(i, j) - m0(i, j)) > eps * std::sqrt(m0(i, i) * m0(j, j))) {
+                    return false;
+                }
+            }
+        }
+        for (int ia = 0; ia < uc__.num_atoms(); ia++) {
+            auto v = dot(R, uc__.atom(ia).position()) + op.t - uc__.atom(op.sym_atom[ia]).position();
+            for (int x : {0, 1, 2}) {
+                v[x] -= std::round(v[x]);
+            }
+            if (dot(a, v).length() > eps) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /** The update of the lattice vectors or atomic positions has an impact on many quantities which have to be
     recomputed in the correct order. First, the unit cell is updated and the new reciprocal lattice vectors
     are obtained. Then the G-vectors are computed (if this is the first call to update()) or recomputed with a
@@ -1214,9 +1253,21 @@ Simulation_context::update()
             }
         }
         symmetry_pw_table_.reset();
+        symmetry_rg_table_.reset();
+        exact_symmetry_ = is_symmetry_exact(unit_cell());
         if (this->comm().size() == 1 && this->num_mag_dims() != 3 && unit_cell().symmetry().size() > 1) {
             symmetry_pw_table_ = std::make_unique<Symmetry_pw_table>(unit_cell().symmetry(), gvec_sym(),
                                                                      sym_phase_factors_, this->num_mag_dims());
+            if (!full_potential()) {
+                symmetry_rg_table_ = std::make_unique<Symmetry_rg_table>(
+                        unit_cell().symmetry(), std::array<int, 3>{fft_grid()[0], fft_grid()[1], fft_grid()[2]});
+                /* one operation of order 2 leaves a little more than half of the points */
+                if (3 * static_cast<size_t>(symmetry_rg_table_->num_groups()) >
+                            2 * static_cast<size_t>(fft_grid().num_points()) ||
+                    symmetry_rg_table_->num_groups() == 0) {
+                    symmetry_rg_table_.reset();
+                }
+            }
         }
     }
 
@@ -1316,6 +1367,9 @@ Simulation_context::update()
                 augmentation_op_[iat] = std::make_unique<Augmentation_operator>(unit_cell().atom_type(iat), gvec(),
                                                                                 *ri_.aug_, *ri_.aug_djl_);
                 augmentation_op_[iat]->generate_pw_coeffs();
+                if (symmetry_stars() && this->processing_unit() == device_t::CPU) {
+                    augmentation_op_[iat]->sum().set_stars(*symmetry_stars(), unit_cell().symmetry(), rotm_rlm());
+                }
             } else {
                 augmentation_op_[iat] = nullptr;
             }

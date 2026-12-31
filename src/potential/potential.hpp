@@ -69,7 +69,7 @@ class Potential : public Field4D
     add_external_projector_d_mtrx(int ia__, mdarray<double, 3>& result__) const;
     void
     generate_d_mtrx(std::vector<Periodic_function<double> const*> const& fields__,
-                    std::vector<mdarray<double, 3>>& result__) const;
+                    std::vector<mdarray<double, 3>>& result__, bool symmetric__ = false) const;
     void
     xc_external(Density const& density__);
 
@@ -583,9 +583,11 @@ class Potential : public Field4D
      *  \f]
      *  This allows the use of a <b>dgemm</b> instead of a <b>zgemm</b> when \f$  D_{\xi \xi'}^{\alpha} \f$ matrix
      *  is calculated for all atoms of the same type.
+     *
+     *  If the potential and the magnetic field are symmetric (symmetric__ is true), the sum over G-vectors can be reduced.
      */
     void
-    generate_d_mtrx();
+    generate_d_mtrx(bool symmetric__ = false);
 
     void
     check_potential_continuity_at_mt();

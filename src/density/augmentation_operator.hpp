@@ -251,6 +251,13 @@ class Augmentation_operator
         return *sum_;
     }
 
+    auto&
+    sum()
+    {
+        RTE_ASSERT(sum_ != nullptr);
+        return *sum_;
+    }
+
     /// Plane-wave coefficients; only if the work is done on a device.
     auto const&
     q_pw() const

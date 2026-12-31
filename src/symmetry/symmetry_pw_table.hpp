@@ -45,6 +45,9 @@ class Symmetry_pw_table
     /// Coefficients for the scalar and for the magnetic component.
     std::array<std::vector<std::complex<double>>, 2> term_c_;
 
+    /// First G-vector of each star.
+    std::vector<int> star_ig_;
+
     std::vector<int> member_ig_;
     std::array<std::vector<std::complex<double>>, 2> member_c_;
 
@@ -108,6 +111,7 @@ class Symmetry_pw_table
                         is_done[ig1] = 1;
                     }
                 }
+                star_ig_.push_back(igloc);
                 stars_.push_back({static_cast<int>(term_ig_.size()), static_cast<int>(member_ig_.size())});
             }
         }
@@ -118,7 +122,6 @@ class Symmetry_pw_table
     apply(int j__, std::complex<double>* f__) const
     {
         auto const* tc = term_c_[j__].data();
-        auto const* mc = member_c_[j__].data();
         /* If the set of G-vectors is reduced and there is no inversion, G and -G belong to different stars, but the terms
          * of both stars are the same coefficients. No coefficient can be changed until all the sums are done. */
         std::vector<std::complex<double>> sum(stars_.size());
@@ -137,10 +140,38 @@ class Symmetry_pw_table
             }
             sum[k] = std::complex<double>(re, ti);
         }
+        this->expand(j__, sum.data(), f__);
+    }
+
+    int
+    num_stars() const
+    {
+        return static_cast<int>(stars_.size());
+    }
+
+    /// First G-vector of each star.
+    auto const&
+    star_gvec() const
+    {
+        return star_ig_;
+    }
+
+    /// Number of G-vectors in a star; the stars have no common G-vectors and contain all of them.
+    int
+    star_size(int k__) const
+    {
+        return stars_[k__].end_members - (k__ ? stars_[k__ - 1].end_members : 0);
+    }
+
+    /// Get all coefficients of a symmetric function from the ones at star_gvec().
+    void
+    expand(int j__, std::complex<double> const* sum__, std::complex<double>* f__) const
+    {
+        auto const* mc = member_c_[j__].data();
         int im{0};
         for (size_t k = 0; k < stars_.size(); k++) {
-            double re = sum[k].real();
-            double ti = sum[k].imag();
+            double re = sum__[k].real();
+            double ti = sum__[k].imag();
             for (; im < stars_[k].end_members; im++) {
                 f__[member_ig_[im]] = std::complex<double>(mc[im].real() * re - mc[im].imag() * ti,
                                                            mc[im].real() * ti + mc[im].imag() * re);

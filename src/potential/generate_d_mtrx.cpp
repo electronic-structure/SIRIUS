@@ -23,14 +23,14 @@ mul_veff_with_phase_factors_gpu(int num_atoms__, int num_gvec_loc__, std::comple
 #endif
 
 void
-Potential::generate_d_mtrx()
+Potential::generate_d_mtrx(bool symmetric__)
 {
     PROFILE("sirius::Potential::generate_d_mtrx");
     std::vector<Periodic_function<double> const*> fields;
     for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
         fields.push_back(&component(j));
     }
-    generate_d_mtrx(fields, d_mtrx_);
+    generate_d_mtrx(fields, d_mtrx_, symmetric__);
     external_uspp_d_mtrx_.clear();
     if (ctx_.cb().external_xc_ && !external_projector_d_mtrx_.empty()) {
         external_uspp_d_mtrx_.resize(unit_cell_.num_atoms());
@@ -98,7 +98,7 @@ Potential::add_external_projector_d_mtrx(int ia__, mdarray<double, 3>& result__)
 
 void
 Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& fields__,
-                           std::vector<mdarray<double, 3>>& result__) const
+                           std::vector<mdarray<double, 3>>& result__, bool symmetric__) const
 {
     /* local number of G-vectors */
     int gvec_count = ctx_.gvec().count();
@@ -127,6 +127,9 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
         }
     }
 
+    /* number of G-vectors in a star for the first one of them */
+    std::vector<double> weight;
+
     for (int iat = 0; iat < unit_cell_.num_atom_types(); iat++) {
         auto& atom_type = unit_cell_.atom_type(iat);
         /* number of beta-projector functions */
@@ -154,7 +157,16 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
             case device_t::CPU: {
                 int na = atom_type.num_atoms();
                 int nv = ctx_.num_mag_dims() + 1;
-                ctx_.augmentation_op(iat).sum().sum_gvec(
+                auto const& sum  = ctx_.augmentation_op(iat).sum();
+                bool const stars = symmetric__ && sum.has_stars();
+                if (stars && weight.empty()) {
+                    auto const& table = *ctx_.symmetry_stars();
+                    weight.resize(gvec_count, 0);
+                    for (int k = 0; k < table.num_stars(); k++) {
+                        weight[table.star_gvec()[k]] = table.star_size(k);
+                    }
+                }
+                sum.sum_gvec(
                         [&](int n, int const* igloc, std::complex<double>* v) {
                             std::vector<double> phase(2 * n);
                             double* re = phase.data();
@@ -162,6 +174,13 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
                             for (int i = 0; i < na; i++) {
                                 /* V(G) * exp(i * G * r_{alpha}) */
                                 ctx_.gvec_phase_factors(atom_type.atom_id(i), n, igloc, re, im);
+                                if (stars) {
+                                    #pragma omp simd
+                                    for (int j = 0; j < n; j++) {
+                                        re[j] *= weight[igloc[j]];
+                                        im[j] *= weight[igloc[j]];
+                                    }
+                                }
                                 for (int iv = 0; iv < nv; iv++) {
                                     auto const* f = reinterpret_cast<double const*>(&fields__[iv]->rg().f_pw_local(0));
                                     auto* vj      = reinterpret_cast<double*>(v + i + na * iv);
@@ -175,7 +194,7 @@ Potential::generate_d_mtrx(std::vector<Periodic_function<double> const*> const& 
                                 }
                             }
                         },
-                        d_tmp);
+                        d_tmp, stars);
                 break;
             }
             case device_t::GPU: {

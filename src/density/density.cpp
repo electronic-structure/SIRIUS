@@ -1303,7 +1303,7 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
 template <typename T>
 void
 Density::complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
-                  bool transform_to_rg__, bool paw__)
+                  bool transform_to_rg__, bool paw__, bool augment__)
 {
     if (kinetic_density_) {
         auto tau = generate_smooth_kinetic_density<T>(ks__);
@@ -1436,6 +1436,24 @@ Density::complete(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
         if (ctx_.hubbard_constrained_calculation()) {
             occupation_matrix_->calculate_constraints_and_error();
         }
+    }
+
+    if (augment__) {
+        /* the density matrix is symmetric now, therefore one G-vector of each star is enough */
+        auto rho_aug      = generate_rho_aug(true);
+        auto const& table = *ctx_.symmetry_stars();
+        std::vector<std::complex<double>> f(table.num_stars());
+        std::vector<std::complex<double>> f_all(ctx_.gvec().count());
+        for (int iv = 0; iv < ctx_.num_mag_dims() + 1; iv++) {
+            for (int k = 0; k < table.num_stars(); k++) {
+                f[k] = rho_aug(table.star_gvec()[k], iv);
+            }
+            table.expand(iv, f.data(), f_all.data());
+            for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
+                this->component(iv).rg().f_pw_local(ig) += f_all[ig];
+            }
+        }
+        finish_average_density();
     }
 
     if (paw__) {
@@ -1661,8 +1679,11 @@ Density::generate_from_smooth_valence(K_point_set const& ks__, bool symmetrize__
     if (ctx_.full_potential()) {
         RTE_THROW("smooth valence density is defined only for pseudopotentials");
     }
-    complete_valence();
-    complete<double>(ks__, nullptr, symmetrize__, true, !only_pw__, !only_pw__);
+    /* the augmentation charge of a symmetric density matrix is computed faster */
+    bool const augment_later =
+            symmetrize__ && unit_cell_.augment() && ctx_.symmetry_stars() && ctx_.processing_unit() == device_t::CPU;
+    complete_valence(!augment_later);
+    complete<double>(ks__, nullptr, symmetrize__, true, !only_pw__, !only_pw__, augment_later);
 }
 
 void
@@ -1688,7 +1709,7 @@ Density::zero_valence(bool only_pw__)
 }
 
 void
-Density::complete_valence()
+Density::complete_valence(bool augment__)
 {
     for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ia++) {
         ctx_.comm().allreduce(density_matrix(ia).at(memory_t::host), static_cast<int>(density_matrix(ia).size()));
@@ -1718,34 +1739,39 @@ Density::complete_valence()
         }
     }
 
-    if (!ctx_.full_potential()) {
+    if (!ctx_.full_potential() && augment__) {
         augment();
+        finish_average_density();
+    }
+}
 
-        /* remove extra chanrge */
-        if (ctx_.gvec().comm().rank() == 0) {
-            rho().rg().f_pw_local(0) += ctx_.cfg().parameters().extra_charge() / ctx_.unit_cell().omega();
-        }
+void
+Density::finish_average_density()
+{
+    /* remove extra chanrge */
+    if (ctx_.gvec().comm().rank() == 0) {
+        rho().rg().f_pw_local(0) += ctx_.cfg().parameters().extra_charge() / ctx_.unit_cell().omega();
+    }
 
-        if (env::print_hash()) {
-            auto h = mdarray<std::complex<double>, 1>({ctx_.gvec().count()}, &rho().rg().f_pw_local(0)).hash();
-            print_hash("rho", h, ctx_.out());
-        }
+    if (env::print_hash()) {
+        auto h = mdarray<std::complex<double>, 1>({ctx_.gvec().count()}, &rho().rg().f_pw_local(0)).hash();
+        print_hash("rho", h, ctx_.out());
+    }
 
-        double nel = rho().rg().f_0().real() * unit_cell_.omega();
-        /* check the number of electrons */
-        if (std::abs(nel - unit_cell_.num_electrons()) > 1e-8 && ctx_.comm().rank() == 0) {
-            std::stringstream s;
-            s << "wrong unsymmetrized density" << std::endl
-              << "  obtained value : " << std::scientific << nel << std::endl
-              << "  target value : " << std::scientific << unit_cell_.num_electrons() << std::endl
-              << "  difference : " << std::scientific << std::abs(nel - unit_cell_.num_electrons()) << std::endl;
-            RTE_WARNING(s);
-        }
+    double nel = rho().rg().f_0().real() * unit_cell_.omega();
+    /* check the number of electrons */
+    if (std::abs(nel - unit_cell_.num_electrons()) > 1e-8 && ctx_.comm().rank() == 0) {
+        std::stringstream s;
+        s << "wrong unsymmetrized density" << std::endl
+          << "  obtained value : " << std::scientific << nel << std::endl
+          << "  target value : " << std::scientific << unit_cell_.num_electrons() << std::endl
+          << "  difference : " << std::scientific << std::abs(nel - unit_cell_.num_electrons()) << std::endl;
+        RTE_WARNING(s);
     }
 }
 
 mdarray<std::complex<double>, 2>
-Density::generate_rho_aug() const
+Density::generate_rho_aug(bool stars__) const
 {
     PROFILE("sirius::Density::generate_rho_aug");
 
@@ -1795,7 +1821,8 @@ Density::generate_rho_aug() const
             int na = atom_type.num_atoms();
             int nv = ctx_.num_mag_dims() + 1;
             ctx_.augmentation_op(iat).sum().sum_projectors(
-                    dm, [&](int n, int const* igloc, std::complex<double> const* s) {
+                    dm,
+                    [&](int n, int const* igloc, std::complex<double> const* s) {
                         std::vector<double> phase(2 * n);
                         double* re = phase.data();
                         double* im = phase.data() + n;
@@ -1814,7 +1841,8 @@ Density::generate_rho_aug() const
                                 }
                             }
                         }
-                    });
+                    },
+                    stars__);
             continue;
         }
 
