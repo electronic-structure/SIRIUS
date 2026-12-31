@@ -42,14 +42,20 @@ The gain is the second divided by the first for the same work, with the faster o
 with a time in all ways count**, nothing is scaled; the others are named with the reason.
 
 A short list has a start and a tail in which the GPU is not full, a long one has not. They are in the time and are also printed; half
-of what they cost is in the error. For sirius.scf the error has the spread of the processes and the time in which not all of them
-work. If there is time left, the list of the class is calculated again in another order, 0.7 of the difference is in the error too
-(the deviation of one run, estimated from two), with one stack (`--stacks=1`),
-and the classes 9-16 and 24-60 with the open stack (`--open_stack=yes`, not the default), with the difference of the energies.
+of what they cost is in the error. The list of a class has at least 18 crystals if there is time, of the largest ones about half
+fit on the device at once. For sirius.scf the error has the spread of the processes and the time in which not all of them work.
+
+Two tables show where the time of the lists goes: use of the device threads and of the host cores in the start, the full part and the
+tail; and for one crystal the seconds of each stage of an SCF iteration on the host, on the device and in waiting, next to what
+is done once: set-up, forces and stress. If there is time left, the lists are calculated again with idle host cores for the crystals
+(`--omp_threads=0`) and with the open stack (`--open_stack=yes`), which are not the defaults, with the difference of the energies.
 
 Five crystals have hundreds of k-points: one iteration of sirius.scf takes so long that there is no time for it. They have a coarser
 grid **in all programs** (`GRIDS` in `larger_cells.py`), marked with * in the table: CrRh2Se4 and F8Mg2Sr2 6x6x4, Al8Mn4Sc 5x5x4,
 Cr2Mn2O12Y4 4x4x3, In8Lu10Ni4 3x2x6. Bands, plane waves and atoms are the same.
+
+Br6Cr2Cs2 has 55 bands in all programs. Without an entry in the input there would be 54, which cuts through two bands with the same
+energy: then each program is free to take another one, and after a few iterations their energies differ by 0.01 Ha.
 
 Host memory: a run is stopped if the module has less than 8 GB of free memory, from the NUMA node of its cores. The resident memory
 of the processes (VmRSS), the same without counting shared pages twice (Pss), and what the node has lost are printed next to each other.
@@ -57,8 +63,13 @@ of the processes (VmRSS), the same without counting shared pages twice (Pss), an
 The run begins with a trial of each way for the smallest crystal. If sirius.stream or sirius.scf fails there, the long runs are
 not started; if only several sirius.scf fail, the rest goes on without them.
 
-In the end the crystals with less than 24 atoms are calculated up to convergence in both programs, and energy, forces and stress are
-compared.
+The first SCF iterations need more solver steps than the last ones, and a calculation has a start, forces and stress. Therefore three
+crystals are also calculated up to convergence: Al2O8P2, Au4Br4 and CsCu3O2, each in 8 sirius.scf at once and copies of all three in
+one list in sirius.stream. "Whole calculations per hour" has everything from the start to the end of the program. The three are not
+random: they are small and converge in both programs in about 20 iterations.
+
+In the end the other crystals with less than 24 atoms are calculated up to convergence in both programs, and energy, forces and
+stress are compared.
 
 ## Changes and settings
 
@@ -85,7 +96,7 @@ alone does not say how much work a crystal is: a small metal with 200 k-points n
 | CsCu3O2 | mp-aaabfmmx | 6 | insulator | fast | 5x5x4 | 34 | 37 | 11699 | 0.4 |
 | CrRh2Se4 | mp-aaacjirk | 7 | magnetic | fine | 12x12x8 | 640 | 46 | 3867 | 3.1 |
 | Au4Br4 | mp-aaabctpe | 8 | insulator | fast | 5x5x2 | 24 | 62 | 7968 | 0.3 |
-| Br6Cr2Cs2 | mp-aaaabofj | 10 | magnetic | fast | 4x4x4 | 24 | 54 | 10067 | 0.3 |
+| Br6Cr2Cs2 | mp-aaaabofj | 10 | magnetic | fast | 4x4x4 | 24 | 55 | 10067 | 0.3 |
 | Al2O8P2 | mp-aaaaatgy | 12 | insulator | fast | 5x5x4 | 54 | 42 | 4859 | 0.3 |
 | F8Mg2Sr2 | mp-aaackifi | 12 | insulator | fine | 11x11x8 | 360 | 50 | 5692 | 2.4 |
 | Al8Mn4Sc | mp-aaaabtzl | 13 | metal | fine | 10x10x7 | 392 | 57 | 11916 | 6.9 |

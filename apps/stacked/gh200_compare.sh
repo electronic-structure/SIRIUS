@@ -19,8 +19,10 @@ The same list of crystals (energies and relaxations of the cell, same settings) 
   N processes   N copies of sirius.scf share the GPU through NVIDIA MPS, each takes the next crystal of the list
 All of them get the same host cores. sirius.scf keeps the plane waves of the first cell in a relaxation, therefore it is
 started again from the last cell until the cell does not change; the rate without this is printed as well.
-Before each run of sirius.scf short trials choose the fastest way to use it: on the GPU, on the GPU with eigen-values on
-the host, on the CPU; with few processes also with fewer threads.
+sirius.scf gets its fastest way: on the GPU, on the GPU with eigen-values on the host, on the CPU; with few processes also
+with fewer threads. Each way calculates the first crystals of the same list, about three for each process and all kinds, and
+the crystals per hour follow from the average time of each kind. The best way calculates the whole list, and also the
+second one if it is not more than 10% slower and there is time: the better result counts.
 Run gh200_first_run.sh before: it tells if sirius.stream works on this machine.
 
 Needed: a GPU, NVIDIA MPS, python3, sirius.scf and sirius.stream compiled with SIRIUS_USE_CUDA=ON and
@@ -37,6 +39,7 @@ Environment variables:
   GH200_CORES           number of host cores (default: all, but not more than 72)
   GH200_STREAM_OPTIONS  more options for sirius.stream (default: none)
   GH200_MINUTES         time for everything (default: 57)
+  GH200_TRIAL_SECONDS   longest time for the first crystals in each way (default: 150, less if the time is short)
   GH200_WORK            folder for temporary files (default: a new one in /dev/shm, removed at the end)
   GH200_PART            only these runs, for example \"stream 1 4\": stream and numbers of processes. There is no
                   comparison at the end, the results stay in GH200_WORK; made for gh200_node.sh
@@ -61,7 +64,7 @@ if [ -n "$GH200_PART" ]; then
 fi
 crystals="${GH200_CRYSTALS:-192}"
 minutes="${GH200_MINUTES:-57}"
-trial_seconds="${GH200_TRIAL_SECONDS:-40}"
+trial_seconds="${GH200_TRIAL_SECONDS:-150}"
 # only one GPU is used, also if the node has more
 gpu="${CUDA_VISIBLE_DEVICES%%,*}"
 gpu="${gpu:-0}"
@@ -200,9 +203,8 @@ cat > "$work/tool.py" << 'PY'
 """Parts of gh200_compare.sh: list of crystals, copies of sirius.scf, tables."""
 import json, os, re, shlex, shutil, signal, subprocess, sys, threading, time
 
-# SCF steps of sirius.scf for these inputs, they give the progress of an unfinished crystal in the trials
-STEPS = {"test27": 15, "test05": 25, "test01": 14, "test04": 14}
 KBAR = 2.94210119e5
+KINDS = ["test27", "relax_test04", "test05", "test01", "relax_test01", "test04"]
 
 
 def kind(name):
@@ -221,14 +223,12 @@ def read(name):
     return r
 
 
-def make_list(root, name, num, trial):
+def make_list(root, name, num):
     """LiCoO2 (Hubbard correction), NiO (magnetic), SrVO3 and LiF; relaxations of the cells of LiF (cube with 8 atoms) and
     SrVO3. The cell of LiF with 2 atoms is not used: sirius.scf does not keep its symmetry and ends in a wrong cell."""
-    kinds = ["test27", "test05", "test01", "test04"] if trial else \
-        ["test27", "relax_test04", "test05", "test01", "relax_test01", "test04"]
     with open(name, "w") as f:
         for i in range(num):
-            k = kinds[i % len(kinds)]
+            k = KINDS[i % len(KINDS)]
             folder = os.path.join(root, "verification", k.replace("relax_", ""))
             d = json.load(open(os.path.join(folder, "sirius.json")))
             uc = d["unit_cell"]
@@ -413,8 +413,9 @@ def copies(a):
     jobs = read(a[0])
     num, trial = int(a[5]), int(a[9])
     if trial:
-        # every copy starts with another kind
-        jobs = [jobs[i % len(jobs)] for i in range(num * 50)]
+        # complete sets of the six kinds; with few copies the relaxations are last, they need most of the time
+        jobs = jobs[:6 * max(1, num // 2)]
+        jobs = sorted(jobs, key=lambda j: j["task"] == "relax_cell") if num < 6 else jobs
     c = Copies(jobs, a[2], a[3], [int(x) for x in a[4].split(",")], num, int(a[6]), a[7])
     elapsed = c.run(float(a[8]))
     with open(a[1], "w") as f:
@@ -422,17 +423,15 @@ def copies(a):
         for r in c.results:
             f.write(json.dumps(r) + "\n")
     if trial:
-        bad = [r for r in c.results if r["status"] == "failed"]
-        work = sum(1 if r["status"] == "ok" else min(1, r["steps"] / STEPS[kind(r["id"])]) for r in c.results
-                   if r["status"] != "failed")
+        # without VCSQNM only the relaxations fail
+        bad = [r for r in c.results if r["status"] == "failed" and not r["id"].startswith("relax")]
         unit = {r.get("unit") for r in c.results if r["status"] == "ok"}
         if bad:
             print("0 failed: %s" % bad[0]["reason"])
         elif a[7] != "cpu" and unit == {"cpu"}:
             print("0 failed: this sirius.scf does not use the GPU")
         else:
-            print("%.1f crystals per hour (%i finished, parts of others are counted)" %
-                  (work * 3600 / elapsed, sum(r["status"] == "ok" for r in c.results)))
+            print("%i of %i crystals in %.0f s" % (sum(r["status"] == "ok" for r in c.results), len(jobs), elapsed))
     else:
         n = {}
         for r in c.results:
@@ -484,6 +483,27 @@ def rates(jobs, results, elapsed, num, seconds="seconds"):
             bound = "<"
         mean += share[k] * sum(t) / len(t)
     return plain, num * 3600 / mean if mean else 0, bound
+
+
+def choose(names):
+    """order of the ways to use sirius.scf from the files of their trials: number of the way, crystals per hour, the fastest
+    first. Only kinds which all of them have finished are compared"""
+    runs = {}
+    for i, name in enumerate(names):
+        r = read(name)
+        if r:
+            t = {}
+            for x in r[1:]:
+                if x["status"] == "ok":
+                    t.setdefault(kind(x["id"]), []).append(x["seconds"])
+            runs[i] = r[0]["num"], t
+    # a way without any finished crystal can't be compared, it is the last one
+    good = {i: x for i, x in runs.items() if x[1]}
+    same = [k for k in KINDS if all(k in t for _, t in good.values())] if good else []
+    rate = {i: 3600 * n * len(same) / sum(sum(t[k]) / len(t[k]) for k in same) if i in good and same else 0
+            for i, (n, t) in runs.items()}
+    for i in sorted(rate, key=lambda i: -rate[i]):
+        print("%i %.1f %i" % (i, rate[i], len(same)))
 
 
 def summary(work, name, processes):
@@ -591,18 +611,24 @@ def cores(num, gpu):
 if __name__ == "__main__":
     what, a = sys.argv[1], sys.argv[2:]
     if what == "list":
-        make_list(a[0], a[1], int(a[2]), int(a[3]))
+        make_list(a[0], a[1], int(a[2]))
     elif what == "cores":
         print(cores(int(a[0]), a[1]))
     elif what == "copies":
         copies(a)
+    elif what == "choose":
+        choose(a)
+    elif what == "better":
+        # exit code 0: the second file has more crystals per hour in a long run than the third one
+        x, y = [rates(read(a[0]), r[1:], r[0]["elapsed"], r[0]["num"])[1] for r in (read(a[1]), read(a[2]))]
+        print("%.1f and %.1f crystals per hour: the better run counts" % (y, x))
+        sys.exit(not x > y)
     elif what == "summary":
         sys.exit(summary(*a))
 PY
 core_list="$($LAUNCH python3 "$work/tool.py" cores "${GH200_CORES:-0}" "$gpu" 2> /dev/null | tail -1)"
 num_cores=$(echo "$core_list" | tr ',' '\n' | grep -c .)
-if [ "$num_cores" = 0 ] || ! python3 "$work/tool.py" list "$root" "$work/list.jsonl" "$crystals" 0 ||
-    ! python3 "$work/tool.py" list "$root" "$work/trial.jsonl" 4 1; then
+if [ "$num_cores" = 0 ] || ! python3 "$work/tool.py" list "$root" "$work/list.jsonl" "$crystals"; then
     say "STOP: can't write the list of crystals or find the host cores"
     exit 1
 fi
@@ -706,41 +732,42 @@ for n in $processes; do
         runs=$((runs - 1))
         continue
     fi
-    if [ "$(left)" -lt $((5 * trial_seconds)) ]; then
+    ways=(gpu:0 gpu+lapack:0 cpu:0)
+    # many threads do not always help
+    [ $((num_cores / n)) -gt 16 ] && ways+=(gpu:8)
+    # not more than half of the time for the trials, the rest is for the list
+    longest=$(($(left) / runs / 2 / ${#ways[@]}))
+    [ $longest -lt "$trial_seconds" ] || longest=$trial_seconds
+    if [ $longest -lt 10 ]; then
         say "SKIPPED: no time left"
         problem "sirius.scf with $n processes was skipped, no time left"
         continue
     fi
-    ways="gpu:0 gpu+lapack:0 cpu:0"
-    # many threads do not always help
-    [ $((num_cores / n)) -gt 16 ] && ways="$ways gpu:8"
-    best=""
-    best_rate=-1
+    files=()
     gpu_failed=0
-    for w in $ways; do
+    for i in "${!ways[@]}"; do
+        w="${ways[i]}"
         name="trial: scf x $n, ${w%:*}"
         [ "${w#*:}" = 0 ] || name="$name, ${w#*:} threads"
+        files[i]="$work/trial_$n.$i"
         mark start "$name"
         # no $(copies ...): the script could not stop it when it is interrupted
-        copies "$work/trial.jsonl" "$work/trial.out" "$n" "${w#*:}" "${w%:*}" "$trial_seconds" 1 > "$work/out"
+        copies "$work/list.jsonl" "${files[i]}" "$n" "${w#*:}" "${w%:*}" "$longest" 1 > "$work/out"
         mark end "$name"
         result="$(cat "$work/out")"
         threads=${w#*:}
         [ "$threads" = 0 ] && threads=$((num_cores / n > 0 ? num_cores / n : 1))
         say "trial, $(printf '%-10s' "${w%:*}") $threads threads: $result"
-        rate="$(echo "$result" | awk 'NR == 1 {print $1 + 0}')"
         if echo "$result" | grep -q "failed:"; then
-            rate=-1
+            rm -f "${files[i]}"
             [ "${w#*:}" = 0 ] && [ "${w%:*}" = gpu ] && gpu_failed=1
             problem "sirius.scf with $n processes: trial of ${w%:*} has failed"
         fi
         if echo "$result" | grep -q "WARNING:"; then problem "sirius.scf with $n processes has perhaps not used MPS"; fi
-        if awk "BEGIN {exit !(($rate) > ($best_rate))}"; then
-            best="$w"
-            best_rate="$rate"
-        fi
     done
-    if [ -z "$best" ]; then
+    # number of the way, crystals per hour, number of kinds; the fastest first
+    mapfile -t order < <(python3 "$work/tool.py" choose "${files[@]}")
+    if [ ${#order[@]} = 0 ]; then
         say "sirius.scf does not work in any way"
         problem "sirius.scf with $n processes: all trials have failed"
         runs=$((runs - 1))
@@ -752,22 +779,44 @@ for n in $processes; do
         runs=$((runs - 1))
         continue
     fi
-    # the rest of the time is shared by the runs which are still to be done, each of them needs trials before
-    limit=$((($(left) - 30 - (runs - 1) * (4 * trial_seconds + 30)) / runs))
-    if [ $limit -lt 10 ]; then
-        say "SKIPPED: no time left"
-        problem "sirius.scf with $n processes was skipped, no time left"
-        continue
-    fi
-    say "fastest: ${best%:*}; now the list for at most $limit s"
-    start_smi "$work/scf_$n.smi"
-    mark start "compare: scf x $n, ${best%:*}"
-    copies "$work/list.jsonl" "$work/scf_$n.jsonl" "$n" "${best#*:}" "${best%:*}" "$limit" 0 > "$work/out"
-    code=$?
-    mark end "compare: scf x $n, ${best%:*}"
-    stop_smi
-    clean < "$work/out" | tee -a "$log"
-    [ $code = 0 ] || problem "sirius.scf with $n processes: see above"
+    text="crystals per hour from the average times of the kinds which all ways have finished"
+    for x in "${order[@]}"; do
+        read -r i rate kinds <<< "$x"
+        text="$text, ${ways[i]%:*}$([ "${ways[i]#*:}" = 0 ] || echo " with ${ways[i]#*:} threads"): $rate"
+    done
+    say "$text ($kinds of 6 kinds)"
+    [ "$kinds" -gt 0 ] || say "WARNING: the time was too short to compare the ways, gpu is taken"
+    best_rate=""
+    for x in "${order[@]:0:2}"; do
+        read -r i rate kinds <<< "$x"
+        w="${ways[i]}"
+        # the rest of the time is shared by the runs which are still to be done
+        limit=$(($(left) / runs - 30))
+        if [ -n "$best_rate" ]; then
+            # the second one, if it can be the best as well
+            awk "BEGIN {exit !($rate > 0.9 * $best_rate)}" && [ $limit -gt $((seconds + seconds / 5)) ] || break
+        elif [ $limit -lt 10 ]; then
+            say "SKIPPED: no time left"
+            problem "sirius.scf with $n processes was skipped, no time left"
+            break
+        fi
+        say "$([ -z "$best_rate" ] && echo fastest || echo "nearly as fast"): ${w%:*}; now the list for at most $limit s"
+        start_smi "$work/new.smi"
+        mark start "compare: scf x $n, ${w%:*}"
+        t0=$SECONDS
+        copies "$work/list.jsonl" "$work/new.jsonl" "$n" "${w#*:}" "${w%:*}" "$limit" 0 > "$work/out"
+        code=$?
+        seconds=$((SECONDS - t0))
+        mark end "compare: scf x $n, ${w%:*}"
+        stop_smi
+        clean < "$work/out" | tee -a "$log"
+        [ $code = 0 ] || problem "sirius.scf with $n processes: see above"
+        if [ -z "$best_rate" ] || python3 "$work/tool.py" better "$work/list.jsonl" "$work/new.jsonl" "$work/scf_$n.jsonl"; then
+            mv "$work/new.jsonl" "$work/scf_$n.jsonl"
+            mv "$work/new.smi" "$work/scf_$n.smi"
+        fi
+        best_rate=${best_rate:-$rate}
+    done
     runs=$((runs - 1))
 done
 

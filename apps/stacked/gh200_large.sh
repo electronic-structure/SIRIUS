@@ -19,7 +19,9 @@ How well is the GPU used at each size of the crystals by sirius.stream, one siri
                 Each crystal in several sirius.scf at the same time, in one, and a list of copies of it in sirius.stream, then all
                 crystals of the class in sirius.stream. This is a fixed work, its time is that of the GPU from the first to the
                 last SCF iteration. SCF iterations per GPU-second with an error, SCF runs per hour, energy, use of the GPU
-  check         crystals which converge: same energy, forces, stress?
+                Tables show where the time of these lists goes: start, tail, set-up, stages on the host, use of the host cores
+  whole         three small crystals up to convergence with forces and stress: whole calculations per hour in both programs
+  check         other crystals which converge: same energy, forces, stress?
   cells         inputs of GH200_CELLS_DIR: some SCF iterations of each cell alone, of several copies at once, with one spin,
                 and in one and several sirius.scf
 A crystal which does not converge is a line in the table. Problems are only: other results in the two programs, a crash, a
@@ -36,11 +38,11 @@ Environment variables:
   SIRIUS_SCF, SIRIUS_STREAM   programs (default: searched in PATH and in build folders of this repository)
   LAUNCH                      put before each program that uses MPI, only if they do not start alone
   GH200_WORK                  folder for temporary files (default: a new one in /dev/shm, removed at the end)
-  GH200_PART                  for gh200_node.sh, each part on another module: 1: small, check; 2: large, cells (default: both)
+  GH200_PART                  for gh200_node.sh, each part on another module: 1: small, whole, check; 2: large, cells (default: both)
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
   GH200_CELLS_SECONDS         time for each of the runs (default: what GH200_MINUTES leaves, 900 without it). Each part needs
-                              25 to 29 minutes for a time of each crystal in each way
+                              29 to 31 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)
@@ -81,7 +83,7 @@ for x in "${GH200_CELLS_SECONDS:-1}" "${GH200_CELLS_ITERATIONS:-1}" "${GH200_CEL
 done
 case "$GH200_PART" in "" | [12]) ;; *) stop "GH200_PART must be 1 or 2" ;; esac
 for x in $GH200_CELLS_RUNS; do
-    case "$x" in small | large | check | cells) ;; *) stop "there is no run $x" ;; esac
+    case "$x" in small | large | whole | check | cells) ;; *) stop "there is no run $x" ;; esac
 done
 # find_program PROGRAM FOLDER VALUE
 find_program() {
