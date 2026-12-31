@@ -37,8 +37,8 @@ PARTS = {"": "sizes cells", "1": "sizes", "2": "cells"}
 CLASSES = ((2, 8, 4, 8, 500, 10, (3, 3, 8, 8)), (9, 16, 4, 8, 200, 8, (4, 4, 8, 9)), (17, 23, 4, 4, 100, 6, (6, 6, 9, 11)),
            (24, 60, 3, 3, 30, 5, (6, 6, 6, 8)))
 # ways to calculate the crystals of a class: folder, options of sirius.stream or number of processes of sirius.scf, 0 is the
-# number of the class
-WAYS = (("stream", ()), ("stream_2", ("--stacks=2",)), ("scf", 1), ("scf", 0))
+# number of the class; the first one has the default settings, the gain is calculated with it
+WAYS = (("stream", ()), ("stream_1", ("--stacks=1",)), ("scf", 1), ("scf", 0))
 # a sirius.scf is not started again after so many failures without a success between them
 FAILURES = 3
 # largest number of seconds for each of the trials before the long runs
@@ -349,7 +349,8 @@ def trials(gpu, jobs):
 
 def run_sizes(gpu, jobs, seconds):
     """for each class of the number of atoms: the same crystals, with the same settings and the same largest number of SCF
-    iterations, in sirius.stream with one and two stacks, one sirius.scf and several of them. False: a trial has failed"""
+    iterations, in sirius.stream with its default settings and with one stack, one sirius.scf and several of them. False: a
+    trial has failed"""
     end, small = time.time() + seconds, []
     good = trials(gpu, jobs)
     if () not in good or not {0, 1} & set(good):
@@ -730,6 +731,12 @@ def progress(log):
     return [[float(x) for x in m.groups()] for m in PROGRESS.finditer(log)]
 
 
+def united(log):
+    """a crystal needs more than its part of the device memory: then sirius.stream goes on with one stack"""
+    m = re.search(r"^one stack after ([\d.]+) s", log, re.M)
+    return ", one stack after %s s" % m.group(1) if m else ""
+
+
 def mixture(steps, times):
     """average of the times for each iteration with the mixture of sirius.stream: a crystal counts as often as it has made an
     SCF iteration of it. Crystals without a time are scaled with their work. Also: crystals with a time and their share"""
@@ -753,12 +760,13 @@ def class_stream(folder):
         return None
     info = json.load(open(folder + "/info"))
     done, left = read(folder + "/out.jsonl"), read(folder + "/out.jsonl.unfinished")
-    rows = [r for r in progress(open(folder + "/log", errors="replace").read()) if r[0] <= info["seconds"]]
+    log = open(folder + "/log", errors="replace").read()
+    rows = [r for r in progress(log) if r[0] <= info["seconds"]]
     # without the end, if all crystals are finished before
     num = len(read(folder + "/in.jsonl"))
     rows = [r for r in rows if r[3] + r[1] < num] or rows
     r = {"steps": {}, "size": {}, "per": None, "use": info["use"], "power": info.get("power"), "num": num,
-         "failed": [x for x in done if x["status"] == "failed"], "stopped": info["stopped"], "done": len(done),
+         "failed": [x for x in done if x["status"] == "failed"], "stopped": info["stopped"], "done": len(done), "united": united(log),
          "its": [x["num_scf_steps"] for x in done if x["status"] in ("ok", "not_converged")],
          "first": {kind(x["id"]): x for x in done if x["id"].endswith("-0")}}
     for x in done + left:
@@ -869,7 +877,7 @@ def sizes_table(work):
         folder, name = os.path.join(base, class_name(lo, hi)), class_name(lo, hi)
         if not os.path.isdir(folder):
             continue
-        s, s2 = class_stream(folder + "/stream"), class_stream(folder + "/stream_2")
+        s, s1 = class_stream(folder + "/stream"), class_stream(folder + "/stream_1")
         runs = sorted((x for x in os.listdir(folder) if x.startswith("scf_")), key=lambda x: int(x[4:]))
         scf = [x for x in (class_scf(os.path.join(folder, y)) for y in runs) if x]
         if not s:
@@ -884,8 +892,8 @@ def sizes_table(work):
                    a.get("num_scf_steps", 0) if a else "-", len(b["times"]) if b else "-",
                    *["%s%s" % (text(y["times"].get(k), "%.3f"), "*" if k in y["host"] else " ") for y in (scf + [
                        {"times": {}, "host": ()}] * 2)[:2]], text(differences(a, b)[0], "%.0e") if both else ""))
-        two = "sirius.stream, stacks=2"
-        for x, program in [(s, "sirius.stream")] + ([(s2, two)] if s2 else []) + [(y, "%i x sirius.scf" % y["num"]) for y in scf]:
+        one = "sirius.stream, stacks=1"
+        for x, program in [(s, "sirius.stream")] + ([(s1, one)] if s1 else []) + [(y, "%i x sirius.scf" % y["num"]) for y in scf]:
             problems = ["stopped: " + x["stopped"]] if x["stopped"] else []
             if x.get("error"):
                 problems.append("MPS can't be started: " + x["error"])
@@ -906,15 +914,15 @@ def sizes_table(work):
             note.append("%s atoms: sirius.stream has finished its list before the end of the time" % name)
         # iterations of a finished run, or the largest number if there was no time to finish one
         its, here = average(s["its"]) or number("GH200_CELLS_LIMIT", most), []
-        for x, program in ((s, "sirius.stream"), (s2, two)):
+        for x, program in ((s, "sirius.stream"), (s1, one)):
             if x:
                 x["hour"] = 3600 / x["per"] / its if x["per"] else None
                 here.append([name, program, x["per"], x["hour"], x["use"], x["power"],
                              "%i at once, device thread busy %.0f%%, device %.1f GB, host %.1f GB" %
-                             (x["once"], x.get("busy", 0) / (2 if x is s2 else 1), x["device"], x["host"]) if "once" in x else ""])
+                             (x["once"], x.get("busy", 0), x["device"], x["host"]) + x["united"] if "once" in x else ""])
         streams = len(here)
-        if s2 and s2["per"] and s["per"]:
-            here[1][6] += ", %.2f times as fast as with one stack" % (s["per"] / s2["per"])
+        if s1 and s1["per"] and s["per"]:
+            here[0][6] += ", %.2f times as fast as with one stack" % (s1["per"] / s["per"])
         for y in scf:
             x, common, _ = mixture(s["steps"], y["times"])
             hour = 3600 / average(y["calc"].values()) if y["calc"] and len(y["calc"]) == len(s["steps"]) else None
@@ -938,7 +946,7 @@ def sizes_table(work):
               (a, program, text(1 / per if per else None), text(per, "%.3f"), text(hour, "%.0f"),
                text(per * power if per and power else None, "%.0f"), text(use, "%.0f"), text(power, "%.0f"), text(gain), text(hours),
                more))
-    print("  <: the faster way to use sirius.scf; gain: sirius.stream (one stack) against it; SCF runs: up to convergence or the largest\n"
+    print("  <: the faster way to use sirius.scf; gain: sirius.stream (default settings) against it; SCF runs: up to convergence or the largest\n"
           "  number of iterations, for sirius.scf with start, forces and stress, -: not all crystals have finished one\n"
           "  use: a kernel is on the GPU, it can be a small one (nvidia-smi); SM active, FP64 active and use of the memory are in the\n"
           "  table of the GPU Saturation Scorer under the same names; J: energy of the GPU\n"
@@ -969,7 +977,8 @@ def cell_run(folder):
     if not os.path.exists(folder + "/info"):
         return None
     info = json.load(open(folder + "/info"))
-    rows = progress(open(folder + "/log", errors="replace").read())
+    log = open(folder + "/log", errors="replace").read()
+    rows = progress(log)
     res = read(folder + "/out.jsonl") + read(folder + "/out.jsonl.unfinished")
     num = len(read(folder + "/in.jsonl"))
     once = max([r[1] for r in rows] or [0])
@@ -979,7 +988,7 @@ def cell_run(folder):
     per = (a[-1][0] - a[0][0]) / (a[-1][4] - a[0][4]) if len(a) > 1 else None
     status = "STOPPED: " + info["stopped"] if info["stopped"] else reason(res[0]) if res else \
         "FAILED: exit code %s, no results" % info.get("code")
-    return {"per": per, "n": max([r[4] for r in rows] or [0]), "once": once, "status": status, "res": res, "info": info,
+    return {"per": per, "n": max([r[4] for r in rows] or [0]), "once": once, "status": status, "res": res, "info": info, "united": united(log),
             "seconds": max([r[0] for r in rows] or [0]),
             "device": max([r[9] for r in rows] or [0]), "host": max([r[11] for r in rows] or [0]),
             "busy": 100 * (a[-1][6] - a[0][6]) / (a[-1][0] - a[0][0]) if per else None}
@@ -1005,7 +1014,8 @@ def cells_table(work):
             status = "" if r["status"] in ("SCF not converged", "ok") else r["status"]
             code = code or status.startswith(("FAILED", "STOPPED"))
             print("%-9s %-26s %9i %11s %8s %8.1f %8.1f %9.1f  %s" %
-                  (x, title, r["n"], text(r["per"]), text(r["busy"], "%.0f"), t.get("setup", 0), r["device"], r["host"], status))
+                  (x, title, r["n"], text(r["per"]), text(r["busy"], "%.0f"), t.get("setup", 0), r["device"], r["host"],
+                   (status + r["united"]).lstrip(", ")))
             if kind == "alone" and r["res"]:
                 energy = r["res"][0].get("energy")
         for name in sorted((y for y in os.listdir(os.path.join(base, x)) if y.startswith("scf_")), key=lambda y: int(y[4:])):

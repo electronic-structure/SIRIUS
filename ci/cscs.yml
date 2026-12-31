@@ -54,7 +54,7 @@ stacked engine gh200:
       - gh200_matrices/
       - gh200_gssr/
   variables:
-    # about 32 minutes for the first part and 14 for the second, the rest is for unpacking and compiling the test
+    # gh200_node.sh ends after 45 minutes: 25 to 28 for the first part, 15 to 17 for the second; the rest is for unpacking
     SLURM_TIMELIMIT: '01:00:00'
     SLURM_NTASKS: 1
     SLURM_GPUS: 4

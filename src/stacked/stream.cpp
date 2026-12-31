@@ -293,8 +293,8 @@ class Stream
         }
         if (next != phase_) {
             stats_.phase[phase_].seconds += seconds_since(phase_start_);
-            phase_start_ = clock_t::now();
-            phase_       = next;
+            phase_start_               = clock_t::now();
+            phase_                     = next;
             stats_.phase[phase_].begin = seconds_since_1970();
         }
     }
@@ -372,8 +372,8 @@ class Stream
     {
         stats_.device_idle += seconds__;
         count_locked(lane__.num_active == 0 ? &Stream_phase::idle_empty
-                     : num_idle_ == 0         ? &Stream_phase::idle_threads
-                                              : &Stream_phase::idle_serial,
+                     : num_idle_ == 0       ? &Stream_phase::idle_threads
+                                            : &Stream_phase::idle_serial,
                      seconds__);
     }
 
@@ -476,7 +476,7 @@ class Stream
     {
         if (e__.active) {
             e__.active = false;
-            auto& lane   = *lanes_[e__.lane];
+            auto& lane = *lanes_[e__.lane];
             lane.used -= e__.memory.stored();
             lane.work -= e__.memory.work;
             lane.num_active--;
@@ -1246,8 +1246,8 @@ class Stream
         if (options_.open_stack) {
             lane__.solver = std::make_unique<Open_band_solver>(*lane__.backend);
         }
-        stats_.united  = seconds_since(start_);
-        uniting_       = false;
+        stats_.united = seconds_since(start_);
+        uniting_      = false;
         admit_locked();
         notify_all();
     }
@@ -1311,8 +1311,8 @@ class Stream
 
         stats_.phase[phase_].begin = seconds_since_1970();
 
-        host_limit_        = options_.host_memory ? options_.host_memory : host_memory() / 10 * 8;
-        stats_.host_limit  = host_limit_;
+        host_limit_       = options_.host_memory ? options_.host_memory : host_memory() / 10 * 8;
+        stats_.host_limit = host_limit_;
 
         /* each worker would take most of the memory of a GPU for itself: only one worker can have its own */
         stack_ = options_.stack != Stream_options::stack_t::no ||

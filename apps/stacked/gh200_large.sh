@@ -16,8 +16,8 @@ How well is the GPU used at each size of the crystals by sirius.stream, one siri
   sizes         First a trial of each way with the smallest crystal, less than a minute: if sirius.stream or sirius.scf does not
                 work, everything stops here. Then classes of 2-8, 9-16, 17-23 and 24-60 atoms: the same crystals, settings and
                 largest number of SCF iterations in the three ways on the same GPU, with cut-offs and k-points for production,
-                sirius.stream also with two stacks. SCF iterations per GPU-second, SCF runs per hour, energy, use of the GPU.
-                Then crystals which converge: same energy, forces, stress?
+                sirius.stream with its default settings and with one stack. SCF iterations per GPU-second, SCF runs per hour,
+                energy, use of the GPU. Then crystals which converge: same energy, forces, stress?
   cells         inputs of GH200_CELLS_DIR: some SCF iterations of each cell alone, of several copies at once, with one spin,
                 and in one and several sirius.scf
 A crystal which does not converge is a line in the table. Problems are only: other results in the two programs, a crash, a

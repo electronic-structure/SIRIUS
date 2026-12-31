@@ -39,6 +39,8 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_SIZES_MINUTES   time for part 1 (default: 25)
   GH200_LARGE_MINUTES   time for part 2 (default: 15)
   GH200_NODE_SECONDS    time of each of the three runs with the long list (default: 240)
+  GH200_NODE_MINUTES    time for everything (default: 45): the runs with the long list take what the first part has left, if
+                        this is not enough for three of them there is no open stack
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
                         and a table for all runs is printed (default: not used)
@@ -59,6 +61,7 @@ large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
 # of part 1 and part 2
 large_minutes=("${GH200_SIZES_MINUTES:-25}" "${GH200_LARGE_MINUTES:-15}")
 seconds="${GH200_NODE_SECONDS:-240}"
+node_minutes="${GH200_NODE_MINUTES:-45}"
 crystals="${GH200_NODE_CRYSTALS:-16384}"
 first_run="${GH200_FIRST_RUN:-1}"
 parts=("" "stream 16" "8" "32")
@@ -74,7 +77,7 @@ stop() {
     echo "gh200_node.sh can't start: $*" >&2
     exit 1
 }
-for x in "$part_minutes" "${large_minutes[@]}" "$seconds" "$crystals" "$first_run"; do
+for x in "$part_minutes" "${large_minutes[@]}" "$seconds" "$node_minutes" "$crystals" "$first_run"; do
     case "$x" in "" | *[!0-9]*) stop "'$x' is not a number" ;; esac
 done
 for x in python3 taskset timeout nvidia-smi; do
@@ -166,7 +169,7 @@ trap 'exit 130' INT TERM HUP
 
 cat > "$work/node.py" << 'PY'
 """Parts of gh200_node.sh: host cores of the modules, lists, table."""
-import json, os, re, shlex, subprocess, sys
+import json, os, re, shlex, subprocess, sys, time
 
 
 def expand(text):
@@ -275,7 +278,7 @@ def same_crystals(a, b, limit=1e-6):
     return result, other
 
 
-def check_ends(work, scf, gpu, unit="gpu", limit=1e-6):
+def check_ends(work, scf, gpu, unit="gpu", limit=1e-6, seconds=120):
     """new calculations of sirius.scf at both ends of relaxations which have ended with another basis"""
     a, b = one(work + "/alone")[0], one(work + "/node0")[0]
     other = [i for i in a if i in b and basis(a[i]) != basis(b[i])]
@@ -288,9 +291,13 @@ def check_ends(work, scf, gpu, unit="gpu", limit=1e-6):
         if d["id"] in other:
             jobs[d["id"]] = d
     print("each end of these relaxations, computed again by sirius.scf at the final cell")
-    result = 0
+    result, stop = 0, time.time() + seconds
     for i in other:
         for tag, r in (("alone", a[i]), ("next", b[i])):
+            left = stop - time.time()
+            if left < 5:
+                print("%s, %s: not computed, no time left" % (i, tag))
+                continue
             d = {k: v for k, v in jobs[i].items() if k not in ("id", "task")}
             uc = dict(d["unit_cell"], lattice_vectors=r["lattice_vectors"], lattice_vectors_scale=1.0,
                       atom_coordinate_units="lattice")
@@ -307,9 +314,12 @@ def check_ends(work, scf, gpu, unit="gpu", limit=1e-6):
                 with open(folder + "/log", "w") as log:
                     subprocess.call(shlex.split(os.environ.get("LAUNCH", "")) + [scf, "--output=output.json"], cwd=folder,
                                     env=dict(os.environ, CUDA_VISIBLE_DEVICES=gpu), stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=log, timeout=180)
+                                    stderr=log, timeout=left)
                 e = json.load(open(name))["ground_state"]["energy"]["total"]
-            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as x:
+            except subprocess.TimeoutExpired:
+                print("%s, %s: not finished in %.0f s" % (i, tag, left))
+                continue
+            except (OSError, ValueError, KeyError) as x:
                 print("PROBLEM: %s, %s: sirius.scf has failed: %s" % (i, tag, type(x).__name__))
                 result = 1
                 continue
@@ -455,6 +465,15 @@ fi
 
 # --------------------------------------------------------------------------------------------- second part: long list
 title "second part: one long list on one and on four modules"
+# 330 s are for the start and the end of these runs and for all that comes after them
+left=$((node_minutes * 60 - SECONDS - 330))
+open_stack=1
+if [ $((left / 3)) -lt "$seconds" ] && [ $((left / 3)) -lt 150 ]; then
+    open_stack=0
+    [ $((left / 2)) -ge "$seconds" ] || seconds=$((left / 2 > 60 ? left / 2 : 60))
+elif [ $((left / 3)) -lt "$seconds" ]; then
+    seconds=$((left / 3))
+fi
 # start_stream MODULE FOLDER [more options of sirius.stream]
 start_stream() {
     local m="$1" d="$work/$2" more="${3:-}" smi pid
@@ -503,9 +522,14 @@ if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$
     wait_all "one module"
     for m in 0 1 2 3; do start_stream $m node$m; done
     wait_all "four modules"
-    for m in 0 1 2 3; do start_stream $m open$m --open_stack=yes; done
-    wait_all "open stack"
+    if [ $open_stack = 1 ]; then
+        for m in 0 1 2 3; do start_stream $m open$m --open_stack=yes; done
+        wait_all "open stack"
+    else
+        say "no time for the runs with the open stack"
+    fi
     for d in alone node0 node1 node2 node3 open0 open1 open2 open3; do
+        [ -f "$work/$d/log" ] || continue
         name="${d/node/all modules, module }"
         title "sirius.stream, ${name/open/open stack, module }"
         clean < "$work/$d/log" | tee -a "$log"

@@ -15,7 +15,7 @@ help_text="First run of the stacked engine on a GPU, made for a GH200. Everythin
   LOG           name of the log file (default: gh200_first_run.log)
 
 Needed: nvcc and a C++ compiler, a GPU, python3 and, unless --no-stream is given, sirius.stream which was compiled with
-SIRIUS_USE_CUDA=ON. The internet is not needed. The part on the GPU stops after 28 minutes at the latest, plus one minute to stop a program.
+SIRIUS_USE_CUDA=ON. The internet is not needed. The part on the GPU stops after 25 minutes at the latest, plus one minute to stop a program.
 
 Environment variables:
   SIRIUS_STREAM   path of sirius.stream (default: searched in PATH and in build folders of this repository)
@@ -44,7 +44,7 @@ log="$(cd "$(dirname "$log")" 2>/dev/null && pwd)/$(basename "$log")"
 work="${GH200_WORK:-${log%.log}.work}"
 arch="${GH200_ARCH:-sm_90}"
 run_seconds="${GH200_RUN_SECONDS:-120}"
-gpu_minutes=28
+gpu_minutes=25
 # the first GPU is used, also if the node has more
 gpu="${CUDA_VISIBLE_DEVICES%%,*}"
 # nproc takes OMP_NUM_THREADS for the number of cores
