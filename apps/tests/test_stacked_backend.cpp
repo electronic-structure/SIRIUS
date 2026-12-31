@@ -702,7 +702,8 @@ test_heevd_mixed(Backend& b__)
         }
         return c;
     };
-    auto const before = count();
+    auto const before   = count();
+    auto const repeated = b__.stats().num_eig_repeated;
     b__.heevd(jobs);
     auto const num_calls = count() - before;
     double diff_eval{0};
@@ -734,7 +735,9 @@ test_heevd_mixed(Backend& b__)
     report("heevd, mixed sizes, number of failures", num_bad, 0);
     char const* merge  = std::getenv("SIRIUS_STACKED_EIG_MERGE");
     char const* method = std::getenv("SIRIUS_STACKED_EIG");
-    if (b__.name() != "cpu" && !method && !(merge && std::string(merge) == "0")) {
+    /* matrices which are repeated one by one count, too */
+    if (b__.name() != "cpu" && b__.stats().num_eig_repeated == repeated && !method &&
+        !(merge && std::string(merge) == "0")) {
         /* sizes after padding: 4 up to 32, 6 up to 128, 4 up to 256, 1 */
         std::printf("%i matrices in %lld calls of the library\n", static_cast<int>(jobs.size()),
                     static_cast<long long>(num_calls));
