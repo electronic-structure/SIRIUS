@@ -553,8 +553,8 @@ class Stream
         }
         bool late = waited__ > options_.max_wait * (num_idle_ ? 1 : 10);
         if (!lane__.solving.empty()) {
-            /* The open stack does not stop, crystals enter it at any time. The density needs a few launches for any number of
-               crystals: wait a little for others while there is something to do. */
+            /* The open stack does not stop, crystals enter it at any time. The density needs a few launches for any
+               number of crystals: wait a little for others while there is something to do. */
             if (ready[stage_t::density]) {
                 auto const now = clock_t::now();
                 if (!lane__.density_waits) {

@@ -196,9 +196,9 @@ void
 diagonalize(Backend& backend__, std::vector<Band_request>& requests__, size_t max_work__ = 0);
 
 /// The same method for a stack which never ends: crystals enter before any step and leave as soon as they are finished.
-/** Most problems need 1 to 3 steps and a few up to 20. A closed stack goes through its last steps with a few problems, which
- *  do not fill the device, while the finished ones wait. Each problem makes the same steps as in a closed stack, the
- *  results are the same. */
+/** Most problems need 1 to 3 steps and a few up to 20. A closed stack goes through its last steps with a few problems,
+ *  which do not fill the device, while the finished ones wait. Each problem makes the same steps as in a closed stack,
+ *  the results are the same. */
 class Open_band_solver
 {
   private:
@@ -209,7 +209,8 @@ class Open_band_solver
     explicit Open_band_solver(Backend& backend__);
     ~Open_band_solver();
 
-    /// Take one more request, for starting functions (init) or for bands. The request must not move until it is returned.
+    /// Take one more request, for starting functions (init) or for bands.
+    /** The request must not move until it is returned. */
     void
     add(Band_request& request__, bool init__);
 
