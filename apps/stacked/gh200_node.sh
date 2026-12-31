@@ -21,7 +21,7 @@ First, side by side, each with its own GPU, host cores, memory, MPS server and f
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
   four modules  one sirius.stream on each module with its quarter of the list, at the same time
-  closed stacks the same with --open_stack=no, which is not the default; the rates and energies are compared
+  open stacks   the same with --open_stack=yes, which is not the default; the rates and energies are compared
 The speed-up is the sum of the rates of the four over the rate of the one, both stopped after the same time.
 Module 0 computes the same crystals twice, and all modules with open and with closed stacks: energies may differ by 1e-6 Ha.
 Relaxations which have ended in different basis sets are listed apart, both ends are computed again by sirius.scf.
@@ -40,7 +40,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_LARGE_MINUTES   time for part 2 (default: 15)
   GH200_NODE_SECONDS    time of each of the three runs with the long list (default: 240)
   GH200_NODE_MINUTES    time for everything (default: 45): the runs with the long list take what the first part has left, if
-                        this is not enough for three of them there are no closed stacks
+                        this is not enough for three of them there are no open stacks
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
                         and a table for all runs is printed (default: not used)
@@ -294,7 +294,7 @@ def check_ends(work, scf, gpu, unit="gpu", limit=1e-6, seconds=120):
     """new calculations of sirius.scf at both ends of relaxations which have ended with another basis"""
     ends = []
     for tags, a, b in ((("alone", "next"), one(work + "/alone")[0], one(work + "/node0")[0]),
-                       (("open", "closed"), together(work, "node", 4), together(work, "closed", 4))):
+                       (("closed", "open"), together(work, "node", 4), together(work, "open", 4))):
         other = sorted((i for i in a if i in b and basis(a[i]) != basis(b[i])),
                        key=lambda i: -abs(a[i]["energy"] - b[i]["energy"]))
         ends += [(i, tag, x[i]) for i in other[:4] for tag, x in zip(tags, (a, b))]
@@ -370,23 +370,23 @@ def table(work, num):
     if not same_crystals(runs[0][1][0], runs[1][1][0], "the same crystal alone and next to the other modules",
                          ("alone", "next"))[0]:
         result = 1
-    # each module has computed the same crystals again with closed stacks
-    closed = [("closed, module %i" % m, one(work + "/closed%i" % m)) for m in range(num)
-              if os.path.exists(work + "/closed%i/log" % m)]
-    for tag, (done, t, steady, use, bad) in closed:
+    # each module has computed the same crystals again with open stacks
+    opened = [("open, module %i" % m, one(work + "/open%i" % m)) for m in range(num)
+              if os.path.exists(work + "/open%i/log" % m)]
+    for tag, (done, t, steady, use, bad) in opened:
         print("%-16s %8i %8.1f %16s %16s %9.0f" % (tag, len(done), t, "%.0f" % (len(done) * 3600 / t) if t else "-",
                                                   "%.0f" % steady if steady else "-", use))
-    if len(closed) == num:
+    if len(opened) == num:
         for title, rate in (("start included", lambda r: len(r[0]) * 3600 / r[1] if r[1] else 0),
                             ("steady state", lambda r: r[2] or 0)):
-            a, b = [[rate(r) for _, r in x] for x in (runs[1:], closed)]
+            a, b = [[rate(r) for _, r in x] for x in (runs[1:], opened)]
             if all(a) and all(b):
-                print("%s: open stacks %.0f, closed stacks %.0f crystals per hour on four modules, ratio %.2f" %
-                      (title, sum(a), sum(b), sum(a) / sum(b)))
-        if not same_crystals(together(work, "node", num), together(work, "closed", num),
-                             "the same crystal with open and with closed stacks", ("open", "closed"))[0]:
+                print("%s: closed stacks %.0f, open stacks %.0f crystals per hour on four modules, ratio %.2f" %
+                      (title, sum(a), sum(b), sum(b) / sum(a)))
+        if not same_crystals(together(work, "node", num), together(work, "open", num),
+                             "the same crystal with open and with closed stacks", ("closed", "open"))[0]:
             result = 1
-    for tag, r in runs + closed:
+    for tag, r in runs + opened:
         for e in r[4][:20]:
             print("%s: %s" % (tag, e))
             result = 1
@@ -485,9 +485,9 @@ fi
 title "second part: one long list on one and on four modules"
 # 330 s are for the start and the end of these runs and for all that comes after them
 left=$((node_minutes * 60 - SECONDS - 330))
-closed_stacks=1
+open_stacks=1
 if [ $((left / 3)) -lt "$seconds" ] && [ $((left / 3)) -lt 150 ]; then
-    closed_stacks=0
+    open_stacks=0
     [ $((left / 2)) -ge "$seconds" ] || seconds=$((left / 2 > 60 ? left / 2 : 60))
 elif [ $((left / 3)) -lt "$seconds" ]; then
     seconds=$((left / 3))
@@ -499,7 +499,7 @@ start_stream() {
     (
         # all runs which go side by side have the same name
         name="node: one module"
-        [ "$2" = alone ] || name="node: four modules${more:+, closed stacks}"
+        [ "$2" = alone ] || name="node: four modules${more:+, open stacks}"
         nvidia-smi -i "${gpus[m]}" --query-gpu=utilization.gpu --format=csv,noheader,nounits -l 2 > "$d/smi" 2> /dev/null &
         smi=$!
         mark start "$name" "$m"
@@ -540,16 +540,16 @@ if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$
     wait_all "one module"
     for m in 0 1 2 3; do start_stream $m node$m; done
     wait_all "four modules"
-    if [ $closed_stacks = 1 ]; then
-        for m in 0 1 2 3; do start_stream $m closed$m --open_stack=no; done
-        wait_all "closed stacks"
+    if [ $open_stacks = 1 ]; then
+        for m in 0 1 2 3; do start_stream $m open$m --open_stack=yes; done
+        wait_all "open stacks"
     else
-        say "no time for the runs with closed stacks"
+        say "no time for the runs with open stacks"
     fi
-    for d in alone node0 node1 node2 node3 closed0 closed1 closed2 closed3; do
+    for d in alone node0 node1 node2 node3 open0 open1 open2 open3; do
         [ -f "$work/$d/log" ] || continue
         name="${d/node/all modules, module }"
-        title "sirius.stream, ${name/closed/closed stacks, module }"
+        title "sirius.stream, ${name/open/open stacks, module }"
         clean < "$work/$d/log" | tee -a "$log"
     done
     title "speed-up of four modules"

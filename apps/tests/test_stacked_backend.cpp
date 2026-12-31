@@ -2944,77 +2944,172 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
     std::fflush(stdout);
 }
 
+/// Matrices for the eigen-solver in the memory of a backend of their own, as a stack has it.
+struct Heevd_stack
+{
+    int n;
+    std::unique_ptr<Backend> backend;
+    Device_array<complex_t> matrix;
+    std::vector<Heevd_job> jobs;
+
+    Heevd_stack(std::string const& name__, int n__, int num__)
+        : n{n__}
+        , backend{make_backend(name__, 0.45)}
+        , matrix(*backend, size_t(n__) * n__ * num__)
+        , jobs(num__)
+    {
+        for (int i = 0; i < num__; i++) {
+            jobs[i].n   = n;
+            jobs[i].lda = n;
+            jobs[i].a   = matrix.data() + size_t(n) * n * i;
+        }
+    }
+
+    /// The solver has replaced the matrices.
+    void
+    fill(std::vector<complex_t> const& a__)
+    {
+        for (auto& e : jobs) {
+            backend->copy_to_device(e.a, a__.data(), a__.size() * sizeof(complex_t));
+        }
+        wait();
+    }
+
+    void
+    wait()
+    {
+        char dummy;
+        backend->copy_to_host(&dummy, matrix.data(), 1);
+    }
+};
+
+/// Milliseconds until all functions, each in its own thread, are ready.
+static double
+time_at_once(std::vector<std::function<void()>> const& list__)
+{
+    auto const t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < list__.size(); i++) {
+        threads.emplace_back(list__[i]);
+    }
+    list__[0]();
+    for (auto& t : threads) {
+        t.join();
+    }
+    return 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 /// Eigen-value problems as large crystals have them: only few of them have the same size.
 /** The solver goes from column to column of a matrix with a few kernels for each, and a small batch keeps only a part of
  *  the device busy with them. How long does a call take if the batch is small, is the solver for single matrices better,
- *  and do two calls from two threads (two stacks) share the device? */
+ *  and do two calls of two stacks share the device? */
 static void
 scan_heevd(std::string const& name__, bool small__, int repeat__)
 {
     std::vector<int> const sizes(small__ ? std::vector<int>({40, 96}) : std::vector<int>({192, 384, 576, 800, 1184}));
     std::vector<int> const batches(small__ ? std::vector<int>({1, 2}) : std::vector<int>({1, 4, 16, 64}));
-    std::printf("\neigen-value problems, ms per call; two calls - twice as many matrices from two threads at once\n");
-    std::printf("%5s %6s %14s %14s %14s %16s\n", "n", "batch", "XsyevBatched", "per matrix", "two calls",
-                "Xsyevd, one each");
+    std::printf(
+            "\neigen-value problems, ms per call; two calls - from two threads at once, each with a batch; on device - "
+            "mean time of each of these two on the device\n");
+    std::printf("%5s %6s %14s %14s %14s %14s %16s\n", "n", "batch", "XsyevBatched", "per matrix", "two calls",
+                "on device", "Xsyevd, one each");
     for (int n : sizes) {
+        auto const a = random_vector<complex_t>(size_t(n) * n);
         for (int num : batches) {
-            size_t const len = size_t(n) * n;
-            if (len * num * sizeof(complex_t) > size_t(1) << 30) {
+            if (a.size() * num * sizeof(complex_t) > size_t(1) << 30) {
                 continue;
             }
-            auto const a = random_vector<complex_t>(len);
-            /* milliseconds of the best call, for all threads together */
+            /* the best call of all threads together, mean time of a call on the device */
             auto run = [&](char const* method__, int num_threads__) {
                 Environment env({{"SIRIUS_STACKED_EIG", method__}});
-                std::vector<std::unique_ptr<Backend>> backend;
-                std::vector<Device_array<complex_t>> matrix;
+                std::vector<std::unique_ptr<Heevd_stack>> stacks;
+                std::vector<std::function<void()>> calls;
                 for (int t = 0; t < num_threads__; t++) {
-                    backend.push_back(make_backend(name__, 0.45));
-                    matrix.emplace_back(*backend[t], len * num);
+                    stacks.push_back(std::make_unique<Heevd_stack>(name__, n, num));
+                    auto* e = stacks.back().get();
+                    calls.push_back([e]() { e->backend->heevd(e->jobs); });
                 }
                 double best{1e10};
                 /* the first call makes tables */
                 for (int r = 0; r <= repeat__; r++) {
-                    for (int t = 0; t < num_threads__; t++) {
-                        for (int i = 0; i < num; i++) {
-                            backend[t]->copy_to_device(matrix[t].data() + len * i, a.data(), len * sizeof(complex_t));
+                    for (auto& e : stacks) {
+                        e->fill(a);
+                        if (r == 1) {
+                            e->backend->reset_stats();
                         }
-                        char dummy;
-                        backend[t]->copy_to_host(&dummy, matrix[t].data(), 1);
                     }
-                    auto solve = [&](int t) {
-                        std::vector<Heevd_job> jobs(num);
-                        for (int i = 0; i < num; i++) {
-                            jobs[i].n   = n;
-                            jobs[i].lda = n;
-                            jobs[i].a   = matrix[t].data() + len * i;
-                        }
-                        backend[t]->heevd(jobs);
-                    };
-                    auto const t0 = std::chrono::steady_clock::now();
-                    std::vector<std::thread> threads;
-                    for (int t = 1; t < num_threads__; t++) {
-                        threads.emplace_back(solve, t);
-                    }
-                    solve(0);
-                    for (auto& t : threads) {
-                        t.join();
-                    }
-                    double const dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    if (r > 0) {
-                        best = std::min(best, dt * 1e3);
-                    }
+                    double const t = time_at_once(calls);
+                    best           = r > 0 ? std::min(best, t) : best;
                 }
-                return best;
+                double on_device{0};
+                for (auto& e : stacks) {
+                    e->wait();
+                    auto const w = e->backend->stats().work[static_cast<int>(work_t::heevd)];
+                    on_device += 1e3 * w.seconds / std::max<double>(1, w.num_calls) / num_threads__;
+                }
+                return std::array<double, 2>({best, on_device});
             };
-            double const one = run("batched", 1);
-            std::printf("%5i %6i %14.2f %14.3f", n, num, one, one / num);
-            std::printf(" %14.2f", run("batched", 2));
+            double const one = run("batched", 1)[0];
+            auto const two   = run("batched", 2);
+            std::printf("%5i %6i %14.2f %14.3f %14.2f %14.2f", n, num, one, one / num, two[0], two[1]);
             if (num <= 4) {
-                std::printf(" %16.2f", run("single", 1));
+                std::printf(" %16.2f", run("single", 1)[0]);
             }
             std::printf("\n");
         }
+    }
+    /* the other stack usually does something else at this time: does it get the part of the device which is free? */
+    std::printf(
+            "\neigen-solver of one stack while the other one applies the local potential (box 72), ms; if the calls "
+            "share the device\nboth together take as long as one of them, otherwise as long as their sum\n");
+    std::printf("%5s %6s %14s %14s %14s\n", "n", "batch", "eigen-solver", "potential", "both together");
+    int const box   = small__ ? 18 : 72;
+    int const bands = small__ ? 2 : 100;
+    for (int n : small__ ? std::vector<int>({40}) : std::vector<int>({384, 800})) {
+        int const num = small__ ? 2 : 16;
+        auto const a  = random_vector<complex_t>(size_t(n) * n);
+        Heevd_stack eig(name__, n, num);
+        auto other = make_backend(name__, 0.45);
+        Sphere_data const sphere({box, box, box}, 0.237, true);
+        int const ngk = static_cast<int>(sphere.index.size());
+        Pair<int> index(*other, sphere.index);
+        Pair<double> v(*other, random_vector<double>(size_t(box) * box * box));
+        Pair<double> ekin(*other, random_vector<double>(ngk));
+        Pair<complex_t> psi(*other, random_vector<complex_t>(size_t(ngk) * bands));
+        Pair<complex_t> hpsi(*other, psi.h);
+        Local_job j;
+        j.box       = sphere.box;
+        j.ngk       = ngk;
+        j.nvec      = bands;
+        j.box_index = index.d.data();
+        j.ekin      = ekin.d.data();
+        j.v[0]      = v.d.data();
+        j.psi       = psi.d.data();
+        j.hpsi      = hpsi.d.data();
+        j.ld_psi = j.ld_hpsi = ngk;
+        int num_calls{1};
+        auto solve = [&]() { eig.backend->heevd(eig.jobs); };
+        auto apply = [&]() {
+            for (int i = 0; i < num_calls; i++) {
+                other->apply_local({j});
+            }
+            char dummy;
+            other->copy_to_host(&dummy, hpsi.d.data(), 1);
+        };
+        auto best = [&](std::vector<std::function<void()>> const& list__) {
+            double t{1e10};
+            for (int r = 0; r <= repeat__; r++) {
+                eig.fill(a);
+                double const x = time_at_once(list__);
+                t              = r > 0 ? std::min(t, x) : t;
+            }
+            return t;
+        };
+        double const t1 = best({solve});
+        /* about the same time for both */
+        num_calls       = std::max(1, static_cast<int>(t1 / best({apply})));
+        double const t2 = best({apply});
+        std::printf("%5i %6i %14.2f %14.2f %14.2f\n", n, num, t1, t2, best({solve, apply}));
     }
     std::fflush(stdout);
 }
