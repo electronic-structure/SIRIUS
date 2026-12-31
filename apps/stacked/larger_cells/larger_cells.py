@@ -869,7 +869,8 @@ def cell_run(folder):
     a = [r for r in rows if r[1] == once and r[4] >= num and not r[3]]
     a = [r for i, r in enumerate(a) if not i or r[4] > a[i - 1][4]]
     per = (a[-1][0] - a[0][0]) / (a[-1][4] - a[0][4]) if len(a) > 1 else None
-    status = "STOPPED: " + info["stopped"] if info["stopped"] else reason(res[0]) if res else "FAILED"
+    status = "STOPPED: " + info["stopped"] if info["stopped"] else reason(res[0]) if res else \
+        "FAILED: exit code %s, no results" % info.get("code")
     return {"per": per, "n": max([r[4] for r in rows] or [0]), "once": once, "status": status, "res": res, "info": info,
             "seconds": max([r[0] for r in rows] or [0]),
             "device": max([r[9] for r in rows] or [0]), "host": max([r[11] for r in rows] or [0]),
