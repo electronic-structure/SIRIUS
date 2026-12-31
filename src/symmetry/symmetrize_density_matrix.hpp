@@ -27,6 +27,9 @@ apply_symmetry_to_density_matrix(mdarray<std::complex<double>, 3> const& dm_ia__
 {
     auto& indexr = indexb__.indexr();
 
+    std::vector<std::complex<double>> tmp;
+    std::vector<std::complex<double>> rot;
+
     /* loop over radial functions */
     for (auto e1 : indexr) {
         /* angular momentum of radial function */
@@ -39,23 +42,46 @@ apply_symmetry_to_density_matrix(mdarray<std::complex<double>, 3> const& dm_ia__
             auto ss2     = am2.subshell_size();
             auto offset2 = indexb__.index_of(e2.idxrf);
 
-            /* apply spatial rotation */
+            auto const& r1 = rotm__[am1.l()];
+            auto const& r2 = rotm__[am2.l()];
+            /* the fourth component is D_du(i,j) = conj(D_ud(j,i)) */
+            int const nc = (num_mag_comp__ == 3) ? 4 : num_mag_comp__;
+            /* apply spatial rotation to the first and then to the second index; for operations of high symmetry most
+             * elements of the matrices are zero */
+            tmp.assign(ss1 * ss2 * nc, 0);
+            rot.assign(ss1 * ss2 * nc, 0);
+            for (int m1p = 0; m1p < ss1; m1p++) {
+                for (int m1 = 0; m1 < ss1; m1++) {
+                    if (std::abs(r1(m1, m1p)) < 1e-15) {
+                        continue;
+                    }
+                    auto const z = std::conj(r1(m1, m1p));
+                    for (int k = 0; k < nc; k++) {
+                        for (int m2p = 0; m2p < ss2; m2p++) {
+                            int i = offset1 + m1p;
+                            int j = offset2 + m2p;
+                            tmp[m2p + ss2 * (m1 + ss1 * k)] +=
+                                    z * (k < 3 ? dm_ia__(i, j, k) : std::conj(dm_ia__(j, i, 2)));
+                        }
+                    }
+                }
+            }
+            for (int m2p = 0; m2p < ss2; m2p++) {
+                for (int m2 = 0; m2 < ss2; m2++) {
+                    if (std::abs(r2(m2, m2p)) < 1e-15) {
+                        continue;
+                    }
+                    auto const z = r2(m2, m2p);
+                    for (int m1k = 0; m1k < ss1 * nc; m1k++) {
+                        rot[m2 + ss2 * m1k] += z * tmp[m2p + ss2 * m1k];
+                    }
+                }
+            }
             for (int m1 = 0; m1 < ss1; m1++) {
                 for (int m2 = 0; m2 < ss2; m2++) {
                     std::array<std::complex<double>, 4> dm_rot_spatial{};
-                    for (int m1p = 0; m1p < ss1; m1p++) {
-                        for (int m2p = 0; m2p < ss2; m2p++) {
-                            int i    = offset1 + m1p;
-                            int j    = offset2 + m2p;
-                            auto rot = std::conj(rotm__[am1.l()](m1, m1p)) * rotm__[am2.l()](m2, m2p);
-                            for (int k = 0; k < num_mag_comp__; k++) {
-                                dm_rot_spatial[k] += rot * dm_ia__(i, j, k);
-                            }
-                            if (num_mag_comp__ == 3) {
-                                /* D_du(i,j) = conj(D_ud(j,i)). */
-                                dm_rot_spatial[3] += rot * std::conj(dm_ia__(j, i, 2));
-                            }
-                        }
+                    for (int k = 0; k < nc; k++) {
+                        dm_rot_spatial[k] = rot[m2 + ss2 * (m1 + ss1 * k)];
                     }
                     /* non-magnetic case */
                     if (num_mag_comp__ == 1) {
