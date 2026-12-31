@@ -21,6 +21,7 @@ First, side by side, each with its own GPU, host cores, memory, MPS server and f
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
   four modules  one sirius.stream on each module with its quarter of the list, at the same time
+  open stack    the same with --open_stack=yes, which is not the default; the rates and energies are compared
 The speed-up is the sum of the rates of the four over the rate of the one, both stopped after the same time.
 
 Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs visible.
@@ -34,7 +35,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)
   GH200_LARGE_MINUTES   time for it (default: 15)
-  GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
+  GH200_NODE_SECONDS    time of each of the three runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
                         and a table for all runs is printed (default: not used)
@@ -250,7 +251,25 @@ def table(work, num):
     if both:
         print("the same crystal alone and next to the other modules: %i crystals, largest difference of the energy %.1e Ha" %
               (len(both), max(abs(a[i]["energy"] - b[i]["energy"]) for i in both)))
-    for tag, r in runs:
+    # the open stack is a trial with the same crystals on each module
+    opened = [("open, module %i" % m, one(work + "/open%i" % m)) for m in range(num)
+              if os.path.exists(work + "/open%i/log" % m)]
+    for tag, (done, t, steady, use, bad) in opened:
+        print("%-15s %9i %8.1f %16s %16s %9.0f" % (tag, len(done), t, "%.0f" % (len(done) * 3600 / t) if t else "-",
+                                                  "%.0f" % steady if steady else "-", use))
+    if len(opened) == num:
+        for title, rate in (("start included", lambda r: len(r[0]) * 3600 / r[1] if r[1] else 0),
+                            ("steady state", lambda r: r[2] or 0)):
+            a, b = [[rate(r) for _, r in x] for x in (runs[1:], opened)]
+            if all(a) and all(b):
+                print("%s: four modules %.0f, with the open stack %.0f crystals per hour, ratio %.2f" %
+                      (title, sum(a), sum(b), sum(b) / sum(a)))
+        d = [abs(r[0][i]["energy"] - o[0][i]["energy"]) for (_, r), (_, o) in zip(runs[1:], opened)
+             for i in r[0] if i in o[0]]
+        if d:
+            print("the same crystal with and without the open stack: %i crystals, largest difference of the energy"
+                  " %.1e Ha, %i above 1e-6 Ha" % (len(d), max(d), sum(x > 1e-6 for x in d)))
+    for tag, r in runs + opened:
         for e in r[4][:20]:
             print("%s: %s" % (tag, e))
             result = 1
@@ -345,14 +364,14 @@ fi
 
 # --------------------------------------------------------------------------------------------- second part: long list
 title "second part: one long list on one and on four modules"
-# start_stream MODULE FOLDER
+# start_stream MODULE FOLDER [more options of sirius.stream]
 start_stream() {
-    local m="$1" d="$work/$2" smi pid
+    local m="$1" d="$work/$2" more="${3:-}" smi pid
     mkdir -p "$d"
     (
         # all runs which go side by side have the same name
         name="node: one module"
-        [ "$2" = alone ] || name="node: four modules"
+        [ "$2" = alone ] || name="node: four modules${more:+, open stack}"
         nvidia-smi -i "${gpus[m]}" --query-gpu=utilization.gpu --format=csv,noheader,nounits -l 2 > "$d/smi" 2> /dev/null &
         smi=$!
         mark start "$name" "$m"
@@ -361,7 +380,7 @@ start_stream() {
             $LAUNCH timeout --foreground -s TERM -k 60 "$seconds" taskset -c "${cores[m]}" "$stream" \
             --input="$work/long.jsonl.$m" --output="$d/out.jsonl" --table_dir="$d/tables" --backend=cuda \
             --threads="$(echo "${cores[m]}" | tr ',' '\n' | wc -l)" --host_memory="$host_memory" --quiet --overwrite \
-            $GH200_STREAM_OPTIONS \
+            $GH200_STREAM_OPTIONS $more \
             > "$d/log" 2>&1 &
         pid=$!
         trap 'kill $pid $smi 2> /dev/null; wait $pid; exit 130' TERM INT
@@ -393,8 +412,11 @@ if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$
     wait_all "one module"
     for m in 0 1 2 3; do start_stream $m node$m; done
     wait_all "four modules"
-    for d in alone node0 node1 node2 node3; do
-        title "sirius.stream, ${d/node/all modules, module }"
+    for m in 0 1 2 3; do start_stream $m open$m --open_stack=yes; done
+    wait_all "open stack"
+    for d in alone node0 node1 node2 node3 open0 open1 open2 open3; do
+        name="${d/node/all modules, module }"
+        title "sirius.stream, ${name/open/open stack, module }"
         clean < "$work/$d/log" | tee -a "$log"
     done
     title "speed-up of four modules"

@@ -67,6 +67,12 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   | 1024 | 0.25 | 2 | 201 000 | 74 |
 
   The third line has the default values. The last one needs 124 GB of host memory, the others 62 to 72 GB.
+- `--open_stack=yes` (off, not yet measured on a GPU): crystals enter and leave a stack before each step of the band
+  solver. Band problems need 1 to 3 steps and a few up to 20; without this option a stack makes most of its steps with a
+  few problems and all its crystals wait for the last one. This matters for long lists with relaxations. A crystal makes
+  the same steps and gets the same answer (checked on the CPU and on the stand-in to the last bit). The stack keeps its
+  work space, about a quarter of its memory, while it is not empty. After an error of the device the crystals of the
+  stack are repeated one by one, as always. `gh200_node.sh` compares both ways with the same list.
 - Free memory of the host is kept and given back only if it becomes short (three quarters of the limit). The limit is 80%
   of the memory of the NUMA nodes of the program, one crystal of 1 to 5 atoms takes 0.05 to 0.2 GB. If there are more
   crystals than memory, fewer of them are in work at once: see "host memory" in the summary.

@@ -784,6 +784,36 @@ solve_all(std::vector<Crystal*> const& crystal__, std::vector<Crystal_bands>& ba
     return e;
 }
 
+/// The same with a stack which crystals enter one after another, every_th__ steps apart.
+static std::vector<std::vector<double>>
+solve_all_open(std::vector<Crystal*> const& crystal__, std::vector<Crystal_bands>& bands__, Backend& backend__,
+               std::vector<std::string>& error__, int every_th__)
+{
+    std::vector<Band_request> req(crystal__.size());
+    stacked::Open_band_solver solver(backend__);
+    size_t num_added{0};
+    size_t num_finished{0};
+    for (int step = 0; num_finished < req.size(); step++) {
+        /* somebody must be there, or nothing happens */
+        while (num_added < req.size() && (solver.empty() || step >= static_cast<int>(num_added) * every_th__)) {
+            auto& r           = req[num_added];
+            r.crystal         = &bands__[num_added++];
+            r.tolerance       = 1e-9;
+            r.empty_tolerance = 1e-6;
+            r.num_steps       = 40;
+            solver.add(r, false);
+        }
+        num_finished += solver.step(std::numeric_limits<size_t>::max()).size();
+    }
+    std::vector<std::vector<double>> e;
+    error__.clear();
+    for (size_t i = 0; i < req.size(); i++) {
+        e.push_back(crystal__[i]->band_energies());
+        error__.push_back(req[i].error);
+    }
+    return e;
+}
+
 /// Little memory, linearly dependent functions, NaNs, a very small basis.
 static void
 test_hard_cases(std::vector<std::string> const& fname__, json const& change__, Backend& backend__)
@@ -873,9 +903,17 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
             std::printf("  one k-point does not fit into %.0f%% of the memory\n", x * 100);
         } else {
             compare("energies with " + std::to_string(static_cast<int>(x * 100)) + "% of memory", e, none, exact);
+            reset();
+            e = solve_all_open(ptr, bands, backend, error, 2);
+            compare("the same, crystals enter one after another", e, none, exact);
         }
     }
     backend.limit = std::numeric_limits<size_t>::max();
+    for (int i : {1, 3}) {
+        reset();
+        compare("a crystal enters every " + std::to_string(i) + " steps", solve_all_open(ptr, bands, backend, error, i),
+                none, exact);
+    }
 
     /* first crystal: zero and equal functions, nearly equal functions */
     {
@@ -913,6 +951,13 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
         std::printf("  error text: %s\n", error[0].c_str());
         report("NaN is reported", error[0].empty(), 0);
         compare("the other crystals", e, 0, exact);
+        if (i) {
+            /* the potential is still wrong */
+            reset();
+            e = solve_all_open(ptr, bands, backend, error, 1);
+            report("NaN is reported, crystals enter one after another", error[0].empty(), 0);
+            compare("the other crystals", e, 0, exact);
+        }
     }
     /* recovers when the numbers are good again */
     reset();

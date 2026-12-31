@@ -50,6 +50,10 @@ struct Stream_options
     /// Upper limit for the number of crystals on the device; the memory of the device or of the host can be the limit before.
     /** On a GH200 512 were 18% faster than 256 with one stack; 1024 were 3% faster than 512 with two stacks. */
     int max_active{512};
+    /// Crystals enter and leave a stack before each step of the band solver, not only when the whole stack is finished.
+    /** Results are the same. Most problems need 1 to 3 steps, some up to 20: a closed stack makes most of its steps with
+     *  few problems. Not yet measured on a GPU, therefore off. */
+    bool open_stack{false};
     /// Limit of the device memory in bytes, 0: what the backend reports as available.
     size_t device_memory{0};
     /// Limit of the (estimated) host memory, 0: 80% of the memory of the NUMA nodes of this process.

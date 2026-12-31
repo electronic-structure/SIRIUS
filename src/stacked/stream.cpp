@@ -17,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
@@ -153,6 +154,8 @@ class Stream
         size_t host_bytes{0};
         /* the item belongs to a worker or to the device thread at the moment */
         bool in_work{false};
+        /* it is in the open stack of its lane (and in_work) */
+        bool solving{false};
         int64_t order{0};
         /* host work: device stage which comes after it and place in the queue; set when the item was put back */
         stage_t coming{stage_t::open};
@@ -168,6 +171,12 @@ class Stream
         Backend_stats stats;
         Backend_stats earlier;
         std::condition_variable cv;
+        /* only with the option open_stack; uses the backend, so it must be deleted before */
+        std::unique_ptr<Open_band_solver> solver;
+        std::vector<Item*> solving;
+        /* the device thread waits for more crystals for the density since then */
+        clock_t::time_point density_since;
+        bool density_waits{false};
         size_t limit{0};
         /* what active crystals store on the device, and work space which they could use */
         size_t used{0};
@@ -368,7 +377,15 @@ class Stream
             }
         }
         /* without the device thread several workers call the solver, each for its own crystal */
-        return stored + (stack_ ? shared_work_bytes(lane__.limit, work, largest) : work) <= lane__.limit;
+        return stored + (stack_ ? work_bytes(lane__, work, largest) : work) <= lane__.limit;
+    }
+
+    /// Work space which crystals of a lane share. An open stack keeps it while crystals come and go.
+    size_t
+    work_bytes(Lane const& lane__, size_t work__, size_t largest__) const
+    {
+        return shared_work_bytes(lane__.limit, options_.open_stack ? std::numeric_limits<size_t>::max() / 4 : work__,
+                                 largest__);
     }
 
     /// The part of the device with the smallest number of crystals which has room for one more, or null.
@@ -492,7 +509,7 @@ class Stream
 
     /// Next work of a device thread or stage_t::done if it has to wait. waited__: how long it waits already.
     stage_t
-    pick_device_locked(Lane const& lane__, double waited__) const
+    pick_device_locked(Lane& lane__, double waited__) const
     {
         std::map<stage_t, int> ready;
         std::map<stage_t, int> coming;
@@ -505,7 +522,7 @@ class Stream
                 num_new += e.in_work && e.coming == stage_t::open;
                 continue;
             }
-            if (e.lane != lane__.index) {
+            if (e.lane != lane__.index || e.solving) {
                 continue;
             }
             if (s == stage_t::host) {
@@ -522,6 +539,23 @@ class Stream
             }
         }
         bool late = waited__ > options_.max_wait * (num_idle_ ? 1 : 10);
+        if (!lane__.solving.empty()) {
+            /* The open stack does not stop, crystals enter it at any time. The density needs a few launches for any number of
+               crystals: wait a little for others while there is something to do. */
+            if (ready[stage_t::density]) {
+                auto const now = clock_t::now();
+                if (!lane__.density_waits) {
+                    lane__.density_waits = true;
+                    lane__.density_since = now;
+                }
+                if (ready[stage_t::density] * 8 >= lane__.num_active ||
+                    std::chrono::duration<double>(now - lane__.density_since).count() > 0.02) {
+                    lane__.density_waits = false;
+                    return stage_t::density;
+                }
+            }
+            return stage_t::bands;
+        }
         /* density needs all crystals of the last band stage, they arrive soon */
         if (ready[stage_t::density] && (!coming[stage_t::density] || late)) {
             return stage_t::density;
@@ -850,11 +884,15 @@ class Stream
 
         /* do not count the start of the backend */
         lane__.backend->reset_stats();
+        if (options_.open_stack) {
+            lane__.solver = std::make_unique<Open_band_solver>(*lane__.backend);
+        }
         auto last_progress = clock_t::now();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
             bool alone{false};
+            bool open{false};
             auto t0 = clock_t::now();
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -872,6 +910,13 @@ class Stream
                         }
                     }
                     stage = pick_device_locked(lane__, std::chrono::duration<double>(clock_t::now() - t0).count());
+                    if (stage != stage_t::done && lane__.solver) {
+                        open = select_open_locked(lane__, stage, list);
+                        if (!open) {
+                            stage = list.at(0)->stage;
+                        }
+                        break;
+                    }
                     if (stage != stage_t::done) {
                         for (auto& e : items_) {
                             if (e.active && e.lane == lane__.index && !e.in_work && e.stage == stage) {
@@ -889,6 +934,17 @@ class Stream
             }
             if (alone) {
                 unite(lane__);
+                continue;
+            }
+            if (open) {
+                step_open(lane__, list);
+                if (options_.progress > 0 && lane__.index == 0 && seconds_since(last_progress) >= options_.progress) {
+                    last_progress = clock_t::now();
+                    print_progress();
+                }
+                timer.clear(1000);
+                warnings.str("");
+                warnings.clear();
                 continue;
             }
             if (list.empty()) {
@@ -930,15 +986,7 @@ class Stream
             double const seconds = seconds_since(t0);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                stats_.device_busy += seconds;
-                count_locked(&Stream_phase::device_busy, seconds);
-                count_locked(&Stream_phase::device_waiting, backend.stats().seconds_waiting - waiting);
-                mean_busy_ += seconds / num_lanes_;
-                mean_waiting_ += (backend.stats().seconds_waiting - waiting) / num_lanes_;
-                lane__.stats = lane__.earlier;
-                add(lane__.stats, backend.stats());
-                stats_.stage_seconds[to_string(stage)] += seconds;
-                stats_.num_calls++;
+                count_device_locked(lane__, stage, seconds, waiting);
                 stats_.num_stacked += crystals.size();
                 if (stage == stage_t::bands) {
                     stats_.num_band_calls++;
@@ -958,6 +1006,7 @@ class Stream
             print_progress();
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        lane__.solver.reset();
         lane__.stats = lane__.earlier;
         add(lane__.stats, lane__.backend->stats());
         add(stats_.device, lane__.stats);
@@ -966,6 +1015,137 @@ class Stream
             num_lanes_--;
             notify_devices();
         }
+    }
+
+    /// Crystals for the next stage of a lane with an open stack. Returns false if they need an ordinary call.
+    bool
+    select_open_locked(Lane& lane__, stage_t stage__, std::vector<Item*>& list__)
+    {
+        bool const bands = stage__ == stage_t::open || stage__ == stage_t::move || stage__ == stage_t::bands;
+        std::vector<Item*> ready;
+        Item* apart{nullptr};
+        for (auto& e : items_) {
+            if (!e.active || e.lane != lane__.index || e.in_work) {
+                continue;
+            }
+            if (e.stage == stage__ ||
+                (bands && (e.stage == stage_t::open || e.stage == stage_t::move || e.stage == stage_t::bands))) {
+                ready.push_back(&e);
+                if (!apart && e.crystal->apart()) {
+                    apart = &e;
+                }
+            }
+        }
+        bool open = bands;
+        if (bands && apart) {
+            /* it needs an ordinary call: until the stack is empty nobody enters */
+            ready.clear();
+            if (lane__.solving.empty()) {
+                ready.push_back(apart);
+                open = false;
+            }
+        }
+        for (auto e : ready) {
+            e->in_work = true;
+            e->coming  = stage_t::done;
+            e->solving = open;
+            if (open) {
+                lane__.solving.push_back(e);
+            }
+        }
+        list__ = std::move(ready);
+        return open;
+    }
+
+    /// New crystals enter the open stack, then it makes one step.
+    void
+    step_open(Lane& lane__, std::vector<Item*>& new__)
+    {
+        auto& backend = *lane__.backend;
+        auto const t0 = clock_t::now();
+        auto start    = backend.stats();
+        size_t max_work{0};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t largest{0};
+            for (auto e : lane__.solving) {
+                largest = std::max(largest, e->memory.largest_work);
+            }
+            max_work = std::min(lane__.limit - std::min(lane__.limit - 1, lane__.used), work_bytes(lane__, 0, largest));
+        }
+        std::vector<Crystal*> out;
+        int num_problems{0};
+        {
+            In_work w(lane__.solving.size() == 1 ? lane__.solving[0]->crystal->id() : std::string());
+            if (stop_) {
+                lane__.solver->clear();
+                for (auto e : lane__.solving) {
+                    e->crystal->cancel("stopped");
+                    out.push_back(e->crystal.get());
+                }
+            } else {
+                std::sort(new__.begin(), new__.end(), [](Item* a, Item* b) { return a->order < b->order; });
+                std::vector<Crystal*> crystals;
+                for (auto e : new__) {
+                    crystals.push_back(e->crystal.get());
+                }
+                out = Crystal::join_bands(backend, *lane__.solver, crystals);
+                crystals.clear();
+                for (auto e : lane__.solving) {
+                    if (std::find(out.begin(), out.end(), e->crystal.get()) == out.end()) {
+                        crystals.push_back(e->crystal.get());
+                    }
+                }
+                num_problems = lane__.solver->num_problems();
+                if (!crystals.empty()) {
+                    auto ready = Crystal::step_bands(backend, *lane__.solver, crystals, max_work);
+                    out.insert(out.end(), ready.begin(), ready.end());
+                }
+            }
+        }
+        std::vector<Item*> ready;
+        for (auto e : lane__.solving) {
+            if (std::find(out.begin(), out.end(), e->crystal.get()) != out.end()) {
+                ready.push_back(e);
+            }
+        }
+        double const seconds = seconds_since(t0);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto e : ready) {
+                e->solving = false;
+            }
+            lane__.solving.erase(
+                    std::remove_if(lane__.solving.begin(), lane__.solving.end(), [](Item* e) { return !e->solving; }),
+                    lane__.solving.end());
+            count_device_locked(lane__, stage_t::bands, seconds, start.seconds_waiting);
+            stats_.num_stacked += ready.size();
+            if (num_problems) {
+                stats_.num_band_calls++;
+                stats_.num_band_crystals += ready.size();
+                stats_.num_band_problems += num_problems;
+                stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
+            }
+        }
+        if (!ready.empty()) {
+            put_back(ready);
+        }
+    }
+
+    /// Add the time of one piece of work of a device thread. waiting__: seconds_waiting of the backend before it.
+    void
+    count_device_locked(Lane& lane__, stage_t stage__, double seconds__, double waiting__)
+    {
+        auto const stats = lane__.backend->stats();
+        stats_.device_busy += seconds__;
+        count_locked(&Stream_phase::device_busy, seconds__);
+        count_locked(&Stream_phase::device_waiting, stats.seconds_waiting - waiting__);
+        mean_busy_ += seconds__ / num_lanes_;
+        mean_waiting_ += (stats.seconds_waiting - waiting__) / num_lanes_;
+        lane__.stats = lane__.earlier;
+        add(lane__.stats, stats);
+        stats_.stage_seconds[to_string(stage__)] += seconds__;
+        stats_.num_calls++;
     }
 
     size_t
@@ -995,12 +1175,16 @@ class Stream
             lane__.earlier.bytes_allocated = 0;
             lane__.stats                   = lane__.earlier;
         }
+        lane__.solver.reset();
         lane__.backend.reset();
         auto backend = make_backend(options_.backend);
         backend->reset_stats();
         std::lock_guard<std::mutex> lock(mutex_);
         lane__.limit   = lane_limit(*backend, 1);
         lane__.backend = std::move(backend);
+        if (options_.open_stack) {
+            lane__.solver = std::make_unique<Open_band_solver>(*lane__.backend);
+        }
         stats_.united  = seconds_since(start_);
         uniting_       = false;
         admit_locked();
