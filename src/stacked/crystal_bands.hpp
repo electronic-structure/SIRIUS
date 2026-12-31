@@ -178,6 +178,9 @@ struct Band_request
     int num_unconverged{0};
     double avg_num_iter{0};
     int64_t num_h_applied{0};
+    /* out: number of matrices which the eigen-solver of the device has refused, and of those solved on the host */
+    int num_eig_repeated{0};
+    int num_eig_host{0};
     /* out: empty if there was no error */
     std::string error;
 };

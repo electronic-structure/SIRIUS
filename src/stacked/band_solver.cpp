@@ -438,6 +438,17 @@ class Stacked_solver
         }
     }
 
+    /// Remember for each crystal how many of its matrices were not solved at once.
+    static void
+    count_repeated(Problems const& list__, std::vector<Heevd_job> const& jobs__)
+    {
+        for (size_t i = 0; i < jobs__.size(); i++) {
+            auto& req = *list__[i]->g->req;
+            req.num_eig_repeated += jobs__[i].num_repeated > 0;
+            req.num_eig_host += jobs__[i].num_repeated > 1;
+        }
+    }
+
     /// Cholesky factorization of the overlap has failed: find the independent directions in new functions.
     void
     remove_dependent(Problems const& list__)
@@ -452,6 +463,7 @@ class Stacked_solver
             jobs.push_back(j);
         }
         b_.heevd(jobs);
+        count_repeated(list__, jobs);
         std::vector<Gemm_job> project, rotate;
         std::vector<Copy_job> copy;
         for (size_t i = 0; i < jobs.size(); i++) {
@@ -828,6 +840,7 @@ class Stacked_solver
         }
         b_.copy(copy);
         b_.heevd(heevd);
+        count_repeated(list__, heevd);
         /* the description takes time: one for each call is enough, and not again and again if everything fails */
         static std::atomic<int> num_described{0};
         bool described = num_described >= 20;
@@ -1309,12 +1322,14 @@ class Stacked_solver
     void
     add(Band_request& req__, bool init__)
     {
-        req__.error           = "";
-        req__.converged       = false;
-        req__.num_unconverged = 0;
-        req__.avg_num_iter    = 0;
-        req__.num_h_applied   = 0;
-        auto& c               = req__.crystal->impl();
+        req__.error            = "";
+        req__.converged        = false;
+        req__.num_unconverged  = 0;
+        req__.avg_num_iter     = 0;
+        req__.num_h_applied    = 0;
+        req__.num_eig_repeated = 0;
+        req__.num_eig_host     = 0;
+        auto& c                = req__.crystal->impl();
         tasks_.emplace_back();
         auto& t = tasks_.back();
         t.req   = &req__;

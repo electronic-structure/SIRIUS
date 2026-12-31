@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include "core/json.hpp"
 #include "core/rte/rte.hpp"
@@ -1143,6 +1144,33 @@ Crystal::same_basis() const
     return same_sphere(2 * ctx_->gk_cutoff(), {0, 0, 0}) && same_sphere(ctx_->pw_cutoff(), {0, 0, 0});
 }
 
+std::array<double, 2>
+Crystal::next_shells() const
+{
+    double const cutoff = ctx_->gk_cutoff();
+    auto b              = ctx_->unit_cell().reciprocal_lattice_vectors();
+    auto grid           = fft::get_min_grid(cutoff, b);
+    double outside{std::numeric_limits<double>::max()};
+    double inside{0};
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        auto vk = kset_->get<double>(ik)->vk();
+        /* one more than the box of the sphere in each direction */
+        for (int i = -grid[0] / 2 - 1; i <= grid[0] / 2 + 1; i++) {
+            for (int j = -grid[1] / 2 - 1; j <= grid[1] / 2 + 1; j++) {
+                for (int k = -grid[2] / 2 - 1; k <= grid[2] / 2 + 1; k++) {
+                    double g = dot(b, r3::vector<double>(i + vk[0], j + vk[1], k + vk[2])).length();
+                    if (g < cutoff) {
+                        inside = std::max(inside, g);
+                    } else {
+                        outside = std::min(outside, g);
+                    }
+                }
+            }
+        }
+    }
+    return {outside / cutoff - 1, 1 - inside / cutoff};
+}
+
 void
 Crystal::save_past_point()
 {
@@ -1663,6 +1691,13 @@ Crystal::make_result()
     result_["volume"]       = uc.omega();
     result_["num_symmetry"] = uc.symmetry().size();
     result_["num_kpoints"]  = kset_->num_kpoints();
+    result_["num_gvec"]     = ctx_->gvec().num_gvec();
+    /* all k-points together: tells if two relaxations have ended in the same basis */
+    int num_gkvec{0};
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        num_gkvec += kset_->get<double>(ik)->num_gkvec();
+    }
+    result_["num_gkvec"] = num_gkvec;
     for (int i : {0, 1, 2}) {
         auto v                        = uc.lattice_vector(i);
         result_["lattice_vectors"][i] = {v[0], v[1], v[2]};
@@ -1687,6 +1722,8 @@ Crystal::make_result()
         result_["num_basis_sets"]     = num_rebuilds_ + 1;
         result_["num_symmetry_start"] = num_sym_first_;
         result_["relaxation"]         = history_;
+        auto e                        = next_shells();
+        result_["next_shell"]         = {{"outside", e[0]}, {"inside", e[1]}};
     }
 }
 
@@ -1726,6 +1763,13 @@ Crystal::finish()
 }
 
 /* ------------------------------------------------- device stages ------------------------------------------------- */
+
+void
+Crystal::count_eig(Band_request const& request__)
+{
+    counters_["eig_repeated"] += request__.num_eig_repeated;
+    counters_["eig_on_host"] += request__.num_eig_host;
+}
 
 Band_request
 Crystal::band_request() const
@@ -1860,12 +1904,13 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                     error = e.what();
                 }
                 for (size_t i = 0; i < list.size(); i++) {
-                    guarded(*list[i], [&](Crystal&) {
+                    guarded(*list[i], [&](Crystal& c) {
                         if (!error.empty()) {
                             std::vector<Band_request> r1{band_request(*list[i])};
                             initialize_subspace(backend__, r1, max_work__);
-                            r[i].error = r1[0].error;
+                            r[i] = r1[0];
                         }
+                        c.count_eig(r[i]);
                         if (!r[i].error.empty()) {
                             throw std::runtime_error(r[i].error);
                         }
@@ -1903,8 +1948,9 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                             }
                         }
                     },
-                    [](Crystal& c, Band_request const& r) {
+                    [&](Crystal& c, Band_request const& r) {
                         c.counters_["h_applied"] += r.num_h_applied;
+                        c.count_eig(r);
                         c.next(stage_t::host, phase_t::occupancies);
                     });
             break;
@@ -2034,6 +2080,7 @@ Crystal::step_bands(Backend& backend__, Open_band_solver& solver__, std::vector<
             throw std::runtime_error("stacked engine: unknown request");
         }
         auto& c = **it;
+        c.count_eig(*r);
         if (c.request_init_) {
             /* starting functions are ready */
             c.request_init_ = false;

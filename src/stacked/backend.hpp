@@ -126,6 +126,8 @@ struct Heevd_job
     int info{0};
     /* out: what is known about a failure; empty after success */
     std::string message;
+    /* out: 0 - solved at once, 1 - by the second solver of the library, 2 - by LAPACK on the host */
+    int num_repeated{0};
 };
 
 /// Solve one problem with LAPACK; the matrix is in the memory of the host.

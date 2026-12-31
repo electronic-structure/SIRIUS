@@ -91,6 +91,9 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
   always has the basis, symmetry and k-points of a new calculation. The SCF loops have the tolerances of the input at each
   geometry and start from the last potential and wave-functions, as in `sirius.scf`.
+  `next_shell` in the result is the isotropic strain which brings the next shell of G+k into the sphere (`outside`,
+  expansion) or takes the last one out (`inside`, compression): if one is small, a relaxation of the same crystal can also
+  end on the other side of this shell, with the energy of the other basis.
 - The entry `relax_start` of the input makes these loops shorter, everything is off by default: `loose_scf` (tolerances
   follow the forces far from the minimum), `move_density` (the density of atoms moves with them), `extrapolate_density`,
   `mixer_history`, and `saved_density` (LDA/GGA pseudopotential calculations by the normal code start in the last basis
