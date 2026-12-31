@@ -1,0 +1,13 @@
+UINT_MAX needs <climits>, which libstdc++ 16 no longer includes indirectly.
+Not fixed upstream (ROCm/rocm-libraries develop, 2026-12-31).
+
+--- a/shared/stinkytofu/src/transforms/asm/StinkyWmmaVgprReorderPass.cpp
++++ b/shared/stinkytofu/src/transforms/asm/StinkyWmmaVgprReorderPass.cpp
+@@ -50,6 +50,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <climits>
+ #include <iostream>
+ #include <map>
+ #include <set>

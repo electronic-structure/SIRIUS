@@ -1,0 +1,12 @@
+diff --git a/shared/rocroller/GPUArchitectureGenerator/isa_spec_manager/amdisa_structures.h b/shared/rocroller/GPUArchitectureGenerator/isa_spec_manager/amdisa_structures.h
+index 00b3537b0557..763ad417118d 100644
+--- a/shared/rocroller/GPUArchitectureGenerator/isa_spec_manager/amdisa_structures.h
++++ b/shared/rocroller/GPUArchitectureGenerator/isa_spec_manager/amdisa_structures.h
+@@ -4,6 +4,7 @@
+ #ifndef AMDISA_STRUCTURES_H_
+ #define AMDISA_STRUCTURES_H_
+ 
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>

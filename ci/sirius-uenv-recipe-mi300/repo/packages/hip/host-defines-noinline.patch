@@ -1,0 +1,16 @@
+diff --git a/projects/clr/hipamd/include/hip/amd_detail/host_defines.h b/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
+index aa343848460a..e132518e650e 100644
+--- a/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
++++ b/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
+@@ -413,7 +413,10 @@ typedef __hip_internal::int64_t __hip_int64_t;
+ 
+ #define __global__
+ 
+-#define __noinline__
++// __noinline__ is deliberately not defined for host compilers. It is a
++// reserved identifier that standard libraries use as an attribute name, e.g.
++// [[__gnu__::__noinline__]] in libstdc++, which an empty macro turns into
++// invalid code.
+ #define __forceinline__ inline
+ 
+ #define __shared__
