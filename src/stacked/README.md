@@ -91,7 +91,9 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   because the device would wait for the host part of a single one. Estimates, not yet measured on a GPU: the device is the
   limit and not the host, two stacks help if only 4 to 16 crystals fit, and one crystal takes about 5 to 20 GB on the
   host and 1 to 18 GB on the device.
-  `--omp_threads=0` gives idle cores to the crystals in work.
+  Cores without work help with the host part of large crystals: one thread for each 100000 points of the fine grid, at most
+  16, and one core is left for each device thread. Small crystals always have one thread. `--omp_threads=1` switches this
+  off, results then have the same bits in each run; the summary prints the threads by the number of atoms.
 - The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more
   active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.
 - Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.

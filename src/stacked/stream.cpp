@@ -497,22 +497,41 @@ class Stream
         }
     }
 
-    /// Number of OpenMP threads for the next work of a worker.
+    /// Number of new crystals for which there will be a worker soon.
     int
-    num_omp_threads_locked()
+    num_expected_locked()
+    {
+        if (!want_job_locked()) {
+            return 0;
+        }
+        return std::min(num_idle_, std::max(1, num_ahead_locked() - num_waiting_locked() - num_reading_));
+    }
+
+    /// Number of OpenMP threads for the next work of a worker; the item is already in work.
+    /** Threads which have nothing else to do help with large crystals: they need so much memory that only a few of them
+     *  are in work. All threads together do not use more cores than there are, and one is left for each device thread. */
+    int
+    num_omp_threads_locked(Item const& item__)
     {
         if (options_.omp_threads) {
             return options_.omp_threads;
         }
-        int num_ready{1};
+        int const useful = item__.crystal->useful_host_threads();
+        if (useful == 1) {
+            return 1;
+        }
+        int num_ready = 1 + num_expected_locked();
+        int num_busy{0};
         std::optional<size_t> room;
         for (auto& e : items_) {
             num_ready += ready_for_host_locked(e, room);
+            num_busy += e.in_work && for_host(e) && &e != &item__;
         }
-        /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
-        int const part = options_.num_workers / std::max(1, num_active_);
-        int const free = (options_.num_workers - num_cores_used_) / num_ready;
-        return std::max(1, std::min({part, free, 16}));
+        int const num_cores = options_.num_workers - (stack_ ? num_lanes_ : 0);
+        /* a fair part for each crystal, also for those which are on the device now */
+        int const part = num_cores / std::max({1, num_active_, num_busy + num_ready});
+        int const free = (num_cores - num_cores_used_) / num_ready;
+        return std::max(1, std::min({part, free, useful}));
     }
 
     /// Host work with the highest priority.
@@ -700,6 +719,13 @@ class Stream
         return size <= *room__;
     }
 
+    /// A few crystals must be ready to replace those which leave the device.
+    int
+    num_ahead_locked() const
+    {
+        return stack_ ? std::max(options_.num_workers, num_active_ / 8) : options_.num_workers;
+    }
+
     /// True if it is worth to prepare one more crystal.
     bool
     want_job_locked()
@@ -712,9 +738,7 @@ class Stream
             /* nobody else can feed a worker, but do not start more crystals than workers */
             return static_cast<int>(items_.size()) + num_reading_ < options_.num_workers;
         }
-        /* a few crystals must be ready to replace those which leave */
-        int ahead = std::max(options_.num_workers, num_active_ / 8);
-        return waiting < ahead && (num_active_ < options_.max_active || waiting < options_.num_workers);
+        return waiting < num_ahead_locked() && (num_active_ < options_.max_active || waiting < options_.num_workers);
     }
 
     void
@@ -912,7 +936,7 @@ class Stream
                 if (item) {
                     item->in_work    = true;
                     item->host_extra = item->crystal->host_wave_functions();
-                    num_threads      = num_omp_threads_locked();
+                    num_threads      = num_omp_threads_locked(*item);
                     num_cores_used_ += num_threads;
                 }
                 /* there can be more */
@@ -960,6 +984,7 @@ class Stream
                 } else {
                     Crystal::run_device(*backend, c.stage(), {&c});
                 }
+                c.count_host_threads(num_threads, seconds_since(start));
                 done = c.stage() == stage_t::done;
                 if (done) {
                     if (c.result().value("reason", std::string()) == "stopped") {

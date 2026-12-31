@@ -70,10 +70,10 @@ struct Stream_options
     /// The device does not wait longer than this (seconds) if there are idle host threads. If all host threads are busy
     /// a wait costs nothing, then it can be 10 times longer.
     double max_wait{1.0};
-    /// Threads per worker in OpenMP regions, 0: more than one if there are fewer crystals on the device than workers.
-    /** Large crystals need so much memory that only a few of them fit. The sums of several threads have other rounding
-     *  errors than those of one thread. */
-    int omp_threads{1};
+    /// Threads per worker in OpenMP regions, 0: cores without work help with crystals which are large enough.
+    /** Large crystals need so much memory that only a few of them fit. Small ones always have one thread. The sums of
+     *  several threads have other rounding errors than those of one thread. */
+    int omp_threads{0};
     /// Print the state of the run after so many seconds, 0: never.
     double progress{0};
     /// Collect timers of the profiler from all threads and print them at the end.

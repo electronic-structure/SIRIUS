@@ -289,6 +289,29 @@ estimate_host_memory(Simulation_context const& ctx__, K_point_set const& kset__,
 
 /* ------------------------------------------------- state machine ------------------------------------------------- */
 
+/// Points of the real-space grid for the density. The setup needs this number, therefore it is taken from the input.
+static double
+estimate_grid_points(nlohmann::json const& input__)
+{
+    try {
+        auto const& uc = input__.at("unit_cell");
+        r3::matrix<double> a;
+        for (int i : {0, 1, 2}) {
+            for (int x : {0, 1, 2}) {
+                a(x, i) = uc.at("lattice_vectors").at(i).at(x).get<double>();
+            }
+        }
+        double const scale = uc.value("lattice_vectors_scale", 1.0);
+        double const omega = std::abs(a.det()) * scale * scale * scale;
+        /* a box around the sphere of G-vectors */
+        double const points = omega * std::pow(input__.at("parameters").at("pw_cutoff").get<double>() / pi, 3);
+        return std::isfinite(points) ? points : 0;
+    } catch (nlohmann::json::exception const&) {
+        /* the setup will report what is wrong */
+        return 0;
+    }
+}
+
 Crystal::Crystal(Job job__)
     : job_(std::move(job__))
     , start_(clock_t::now())
@@ -298,6 +321,7 @@ Crystal::Crystal(Job job__)
     result_["task"]   = to_string(job_.task);
     result_["status"] = "failed";
     history_          = nlohmann::json::array();
+    num_grid_points_  = estimate_grid_points(job_.input);
     if (job_.input.is_object()) {
         /* entries of apps/prerelax, not known to the simulation context */
         if (job_.task != job_task_t::energy && job_.input.contains("relax_hint")) {
@@ -326,6 +350,24 @@ Crystal::Crystal(Job job__)
 Crystal::~Crystal()
 {
     destroy_context();
+}
+
+int
+Crystal::useful_host_threads() const
+{
+    /* Threads need some work, and small crystals keep all threads busy by their number. More than 16 threads do not make
+     * the work of one crystal faster. */
+    double const points_per_thread{1e5};
+    return static_cast<int>(std::min(16.0, std::max(1.0, num_grid_points_ / points_per_thread)));
+}
+
+void
+Crystal::count_host_threads(int num_threads__, double seconds__)
+{
+    host_seconds_ += seconds__;
+    host_thread_seconds_ += num_threads__ * seconds__;
+    result_["host"] = {{"seconds", host_seconds_},
+                       {"threads", host_thread_seconds_ / std::max(host_seconds_, 1e-10)}};
 }
 
 stage_t
