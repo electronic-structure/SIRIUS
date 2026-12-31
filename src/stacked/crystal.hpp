@@ -14,6 +14,7 @@
 #ifndef __STACKED_CRYSTAL_HPP__
 #define __STACKED_CRYSTAL_HPP__
 
+#include <array>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -234,6 +235,12 @@ class Crystal
     geometry() const;
     bool
     same_basis() const;
+
+    /// Isotropic strains of the present cell to the next change of the basis.
+    /** Expansion which brings the next shell of G+k vectors into the sphere, and compression which moves the last one out
+     *  of it; both are positive. */
+    std::array<double, 2>
+    next_shells() const;
     /// Largest distance between neighbouring k-points along the reciprocal vectors, 1/bohr.
     double
     k_spacing() const;

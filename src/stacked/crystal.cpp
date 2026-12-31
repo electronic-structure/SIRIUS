@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include "core/json.hpp"
 #include "core/rte/rte.hpp"
@@ -1110,6 +1111,33 @@ Crystal::same_basis() const
     return same_sphere(2 * ctx_->gk_cutoff(), {0, 0, 0}) && same_sphere(ctx_->pw_cutoff(), {0, 0, 0});
 }
 
+std::array<double, 2>
+Crystal::next_shells() const
+{
+    double const cutoff = ctx_->gk_cutoff();
+    auto b              = ctx_->unit_cell().reciprocal_lattice_vectors();
+    auto grid           = fft::get_min_grid(cutoff, b);
+    double outside{std::numeric_limits<double>::max()};
+    double inside{0};
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        auto vk = kset_->get<double>(ik)->vk();
+        /* one more than the box of the sphere in each direction */
+        for (int i = -grid[0] / 2 - 1; i <= grid[0] / 2 + 1; i++) {
+            for (int j = -grid[1] / 2 - 1; j <= grid[1] / 2 + 1; j++) {
+                for (int k = -grid[2] / 2 - 1; k <= grid[2] / 2 + 1; k++) {
+                    double g = dot(b, r3::vector<double>(i + vk[0], j + vk[1], k + vk[2])).length();
+                    if (g < cutoff) {
+                        inside = std::max(inside, g);
+                    } else {
+                        outside = std::min(outside, g);
+                    }
+                }
+            }
+        }
+    }
+    return {outside / cutoff - 1, 1 - inside / cutoff};
+}
+
 void
 Crystal::save_past_point()
 {
@@ -1661,6 +1689,8 @@ Crystal::make_result()
         result_["num_basis_sets"]     = num_rebuilds_ + 1;
         result_["num_symmetry_start"] = num_sym_first_;
         result_["relaxation"]         = history_;
+        auto e                        = next_shells();
+        result_["next_shell"]         = {{"outside", e[0]}, {"inside", e[1]}};
     }
 }
 
