@@ -17,8 +17,8 @@ How well is the GPU used at each size of the crystals by sirius.stream, one siri
                 work, everything stops here. Then classes of 2-8 and 9-16 atoms (small) and of 17-23 and 24-60 atoms (large): the
                 same crystals, settings and number of SCF iterations in all ways on the same GPU, with cut-offs for production.
                 Each crystal in several sirius.scf at the same time, in one, and a list of copies of it in sirius.stream, then all
-                crystals of the class in sirius.stream. This is a fixed work, its time is that of the GPU from the first to the
-                last SCF iteration. SCF iterations per GPU-second with an error, SCF runs per hour, energy, use of the GPU
+                crystals of the class in sirius.stream. This is a fixed work. Two times: SCF iterations only, and complete
+                calculations with start, forces and stress; with an error, energy and use of the GPU
                 Tables show where the time of these lists goes: start, tail, set-up, stages on the host, use of the host cores
   whole         three small crystals up to convergence with forces and stress: whole calculations per hour in both programs
   check         other crystals which converge: same energy, forces, stress?
@@ -42,7 +42,7 @@ Environment variables:
   GH200_MINUTES               limit for everything, the time of the runs is reduced to it (default: none)
   GH200_CELLS_RUNS            names of the runs, instead of GH200_PART
   GH200_CELLS_SECONDS         time for each of the runs (default: what GH200_MINUTES leaves, 900 without it). Each part needs
-                              29 to 39 minutes for a time of each crystal in each way
+                              36 to 39 minutes for a time of each crystal in each way
   GH200_CELLS_DIR             a folder for each cell with an input of pw.x and pseudo/, see larger_cells/pw_input.py
                               (default: gh200_cells in SCRATCH; without it these runs are skipped)
   GH200_CELLS_SCF             order of the cells (default: \"cell60 cell41b cell41a cell26 cell50\", then others)

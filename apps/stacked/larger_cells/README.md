@@ -33,13 +33,22 @@ first geometry in all programs, the first iteration is counted.
 
 | | |
 |---|---|
-| N x sirius.scf | N processes (8, 8, 4, 3) with MPS calculate the same crystal at the same time, so the load is constant. GPU-seconds for one iteration: average time of a process from the begin of its first to the end of its last iteration, divided by N and the number of iterations. The start of the program, forces and stress are not in it, they are in "SCF runs per hour" |
-| 1 x sirius.scf | the same for one process |
-| sirius.stream, one crystal | a list of copies of this crystal, their cells differ by less than 0.5%. All seconds from the first to the last work of the GPU, divided by all iterations. This shows where the engine loses |
-| sirius.stream, class | the same number of copies of each crystal in a random order. sirius.scf for this work: the sum over the crystals of their iterations times the GPU-seconds of the row above |
+| N x sirius.scf | N processes (8, 8, 4, 3) with MPS calculate the same crystal at the same time, so the load is constant |
+| 1 x sirius.scf | one process, only the SCF iterations |
+| sirius.stream, one crystal | a list of copies of this crystal, their cells differ by less than 0.5%, without forces and stress |
+| sirius.stream, class | the same number of copies of each crystal in a random order: complete with forces and stress, and if there is time also without them |
 
-The gain is the second divided by the first for the same work, with the faster of the two ways to use sirius.scf. **Only crystals
-with a time in all ways count**, nothing is scaled; the others are named with the reason.
+There are two different times, and each one is only compared with the same time of the other program:
+
+- **SCF iterations**: GPU-seconds for one iteration. `sirius.stream` without forces and stress: all seconds from the first to the last
+  work of the GPU, divided by all iterations. `sirius.scf`: average time of a process from the begin of its first to the end of its
+  last iteration, divided by N and the number of iterations. This shows where the engine loses.
+- **complete**: GPU-seconds for one calculation with start of the program, forces and stress. `sirius.stream`: the whole time of the
+  program divided by the number of crystals. `sirius.scf`: average time of a process divided by N.
+
+For the list of a class the time of sirius.scf is the sum over its crystals. The gain is the time of the faster way to use sirius.scf
+divided by that of sirius.stream. **Only crystals with a time in all ways count**, nothing is scaled; the others are named with the
+reason.
 
 A short list has a start and a tail in which the GPU is not full, a long one has not. They are in the time and are also printed; half
 of what they cost is in the error. The list of a class has at least 18 crystals if there is time, of the largest ones about half
@@ -48,7 +57,7 @@ fit on the device at once. For sirius.scf the error has the spread of the proces
 Two tables show where the time of the lists goes: use of the device threads and of the host cores in the start, the full part and the
 tail; and for one crystal the seconds of each stage of an SCF iteration on the host, on the device and in waiting, next to what
 is done once: set-up, forces and stress. If there is time left, the lists are calculated again, with the difference of the energies:
-first the class 24-60 with one host thread for each crystal (`--omp_threads=1`; idle cores help large crystals by default) and with
+without forces and stress, the class 24-60 with one host thread for each crystal (`--omp_threads=1`; idle cores help large crystals by default) and with
 one stack (`--stacks=1`), and with high priority for the eigen-solver (`SIRIUS_STACKED_PRIORITY=1`), then the others with one thread and the class 9-16 with the open stack (`--open_stack=yes`).
 
 Five crystals have hundreds of k-points: one iteration of sirius.scf takes so long that there is no time for it. They have a coarser
