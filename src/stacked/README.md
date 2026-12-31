@@ -168,6 +168,13 @@ The eigen-solver and `potrf` make many small launches, one after the other. If a
 each of these launches may have to wait. `SIRIUS_STACKED_PRIORITY=1` gives them a CUDA stream of high priority; if it helps
 is not known yet, the comparison of versions (`--scan`) measures it.
 
+Our kernel for matrix products uses the ordinary units for double precision (34 TFlop/s on H100). Batched calls of cuBLAS
+reach 43 to 56 TFlop/s, so they must use the tensor cores (67 TFlop/s), but they want products of one shape: the k-points
+have different numbers of plane waves, and the last digits then depend on the batch. `SIRIUS_STACKED_GEMM_TILE=tensor64x64`
+selects a kernel of our own with tensor cores (`gpu/tensor.hpp`) for products of any shape in one launch; a result does not
+depend on the other products. It has other rounding errors than the default kernel. It is off until its speed
+has been measured: see the comparison of versions (`--scan`) and the line `tensor cores` in the tables of `gh200_large.sh`.
+
 cuSOLVER does not converge for some matrices of crystals with high symmetry. Such a matrix is solved again alone with
 `Xsyevd`, with its rows and columns in reversed order (in the same order 49 of 134 matrices failed again; eight of
 them were tried in reversed order, all were solved), and, if this fails too, with LAPACK on the host (`heevd_host`; the test without SIRIUS has its own solver for this).

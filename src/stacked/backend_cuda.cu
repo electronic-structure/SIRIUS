@@ -44,6 +44,7 @@
 #include "stacked/gpu/fft.hpp"
 #include "stacked/gpu/fft_plane.hpp"
 #include "stacked/gpu/memory.hpp"
+#include "stacked/gpu/tensor.hpp"
 
 namespace sirius::stacked {
 
@@ -2103,15 +2104,17 @@ class Backend_cuda : public Backend
     {
         fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes", "planes_general"});
         gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas", "cublas_batched"});
-        gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE", {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8",
-                                                             "64x64x16", "32x32x64", "32x32x32simple"});
+        gemm_tile_ =
+                env_choice("SIRIUS_STACKED_GEMM_TILE", {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8", "64x64x16",
+                                                        "32x32x64", "32x32x32simple", "tensor64x64", "tensor64x32"});
         eig_       = env_choice("SIRIUS_STACKED_EIG", {"auto", "jacobi", "batched", "single"});
         eig_merge_ = env_choice("SIRIUS_STACKED_EIG_MERGE", {"1", "0"}) == 0;
         check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
         profile_   = env_choice("SIRIUS_STACKED_PROFILE", {"0", "1"}) == 1;
         times_     = env_choice("SIRIUS_STACKED_TIMES", {"1", "0"}) == 0;
-        /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on */
-        gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", 100);
+        /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on; for the
+           kernel with tensor cores this is an estimate */
+        gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", gemm_tensor() ? 400 : 100);
         plane_rows_ = 1 << env_choice("SIRIUS_STACKED_FFT_ROWS", {"1", "2", "4"});
         fft_chunk_  = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
         /* the queue is emptied to measure the time of a product */
@@ -2126,6 +2129,15 @@ class Backend_cuda : public Backend
         CALL_CUDA(cudaGetDevice, (&device_));
         CALL_CUDA(cudaSetDevice, (device_));
         CALL_CUDA(cudaDeviceGetAttribute, (&max_shared_, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
+        if (gemm_tensor()) {
+            int major{0};
+            CALL_CUDA(cudaDeviceGetAttribute, (&major, cudaDevAttrComputeCapabilityMajor, device_));
+            if (major < 8) {
+                throw std::runtime_error(
+                        "stacked engine: the device has no tensor cores for double precision, choose another "
+                        "SIRIUS_STACKED_GEMM_TILE");
+            }
+        }
         CALL_CUDA(cudaStreamCreateWithFlags, (&stream_, cudaStreamNonBlocking));
         for (auto& e : segment_event_) {
             CALL_CUDA(cudaEventCreateWithFlags, (&e, cudaEventDisableTiming));
@@ -2367,6 +2379,34 @@ class Backend_cuda : public Backend
         run_bands(jobs, true);
     }
 
+    /// True if our kernel for products uses the tensor cores.
+    bool
+    gemm_tensor() const
+    {
+        return gemm_tile_ >= 7;
+    }
+
+    static Gemm_item
+    gemm_item(Gemm_job const& e__)
+    {
+        Gemm_item g;
+        g.m         = e__.m;
+        g.n         = e__.n;
+        g.k         = e__.alpha == complex_t(0, 0) ? 0 : e__.k;
+        g.conj_a    = e__.op_a == 'C';
+        g.conj_b    = e__.op_b == 'C';
+        g.overwrite = e__.beta == complex_t(0, 0);
+        g.lda       = e__.lda;
+        g.ldb       = e__.ldb;
+        g.ldc       = e__.ldc;
+        g.alpha     = zc{e__.alpha.real(), e__.alpha.imag()};
+        g.beta      = zc{e__.beta.real(), e__.beta.imag()};
+        g.a         = dev(e__.a);
+        g.b         = dev(e__.b);
+        g.c         = dev(e__.c);
+        return g;
+    }
+
     /// All products of the list in one launch.
     template <typename K>
     void
@@ -2379,27 +2419,69 @@ class Backend_cuda : public Backend
         int64_t num_blocks{0};
         for (int i = 0; i < n; i++) {
             auto const& e = *jobs__[i];
-            Gemm_item g;
-            g.m             = e.m;
-            g.n             = e.n;
-            g.k             = e.alpha == complex_t(0, 0) ? 0 : e.k;
-            g.conj_a        = e.op_a == 'C';
-            g.conj_b        = e.op_b == 'C';
-            g.overwrite     = e.beta == complex_t(0, 0);
-            g.lda           = e.lda;
-            g.ldb           = e.ldb;
-            g.ldc           = e.ldc;
-            g.alpha         = zc{e.alpha.real(), e.alpha.imag()};
-            g.beta          = zc{e.beta.real(), e.beta.imag()};
-            g.a             = dev(e.a);
-            g.b             = dev(e.b);
-            g.c             = dev(e.c);
-            items.first[i]  = g;
+            items.first[i]  = gemm_item(e);
             prefix.first[i] = static_cast<int>(num_blocks);
             num_blocks += K::num_blocks(e.m, e.n);
         }
         descr.send();
         run(K{items.second, prefix.second, n}, num_blocks, K::num_shared);
+    }
+
+    /// The same with the tensor cores: one launch for the products and one for the sums which were cut into pieces.
+    /** More launches are made only if the pieces need more memory than there is for intermediate results. */
+    template <typename K>
+    void
+    gemm_tensor_kernel(std::vector<Gemm_job const*> const& jobs__)
+    {
+        size_t const limit = work_left() / 2 / sizeof(zc);
+        for (size_t first = 0; first < jobs__.size();) {
+            /* elements for the pieces */
+            size_t num_elements{0};
+            size_t last = first;
+            for (; last < jobs__.size(); last++) {
+                auto const g     = gemm_item(*jobs__[last]);
+                int const parts  = gemm_num_parts(g.m, g.n, g.k);
+                size_t const add = parts > 1 ? static_cast<size_t>(g.m) * g.n * parts : 0;
+                if (last > first && num_elements + add > limit) {
+                    break;
+                }
+                num_elements += add;
+            }
+            int const n       = static_cast<int>(last - first);
+            size_t const mark = work_used_;
+            Descriptors descr(*this, 2 * Descriptors::bytes<Gemm_tensor_item>(n) + 2 * Descriptors::bytes<int>(n + 1));
+            zc* sums        = num_elements ? static_cast<zc*>(work_allocate(num_elements * sizeof(zc))) : nullptr;
+            auto items      = descr.get<Gemm_tensor_item>(n);
+            auto prefix     = descr.get<int>(n + 1);
+            auto sum_items  = descr.get<Gemm_tensor_item>(n);
+            auto sum_prefix = descr.get<int>(n + 1);
+            int64_t num_blocks{0};
+            int64_t num_sum_blocks{0};
+            int num_sums{0};
+            for (int i = 0; i < n; i++) {
+                Gemm_tensor_item t;
+                t.g             = gemm_item(*jobs__[first + i]);
+                t.num_parts     = gemm_num_parts(t.g.m, t.g.n, t.g.k);
+                t.part          = 4 * num_tiles(num_tiles(t.g.k, t.num_parts), 4);
+                t.sums          = nullptr;
+                prefix.first[i] = static_cast<int>(num_blocks);
+                num_blocks += K::num_blocks(t.g.m, t.g.n, t.num_parts);
+                if (t.num_parts > 1) {
+                    t.sums = sums;
+                    sums += static_cast<size_t>(t.g.m) * t.g.n * t.num_parts;
+                    sum_items.first[num_sums]    = t;
+                    sum_prefix.first[num_sums++] = static_cast<int>(num_sum_blocks);
+                    num_sum_blocks += Gemm_sum_kernel::num_blocks(t.g.m, t.g.n);
+                }
+                items.first[i] = t;
+            }
+            descr.send();
+            run(K{items.second, prefix.second, n}, num_blocks, K::num_shared);
+            run(Gemm_sum_kernel{sum_items.second, sum_prefix.second, num_sums}, num_sum_blocks);
+            /* later launches of this stream may overwrite it */
+            work_used_ = mark;
+            first      = last;
+        }
     }
 
     /// Products of equal shape in one call of the library.
@@ -2470,6 +2552,14 @@ class Backend_cuda : public Backend
                 gemm_native_kernel<Gemm_kernel<32, 32, 32, 4, 4, false>>(jobs__);
                 break;
             }
+            case 7: {
+                gemm_tensor_kernel<Gemm_tensor_kernel<64, 64>>(jobs__);
+                break;
+            }
+            case 8: {
+                gemm_tensor_kernel<Gemm_tensor_kernel<64, 32>>(jobs__);
+                break;
+            }
             default: {
                 gemm_native_kernel<Gemm_kernel<>>(jobs__);
             }
@@ -2512,8 +2602,8 @@ class Backend_cuda : public Backend
         /* load of the streams in operations of the library; the first one is the main stream */
         std::vector<double> load(num_extra + 1, 0);
         for (auto const* e : native__) {
-            /* our kernel is about five times slower */
-            load[0] += 5 * num_op(e);
+            /* our kernel is about five times slower, but not with tensor cores */
+            load[0] += (gemm_tensor() ? 1 : 5) * num_op(e);
         }
         /* the longest products first, each goes to the stream with the least work */
         auto library = library__;

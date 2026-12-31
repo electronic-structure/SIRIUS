@@ -57,8 +57,11 @@ fit on the device at once. For sirius.scf the error has the spread of the proces
 Two tables show where the time of the lists goes: use of the device threads and of the host cores in the start, the full part and the
 tail; and for one crystal the seconds of each stage of an SCF iteration on the host, on the device and in waiting, next to what
 is done once: set-up, forces and stress. If there is time left, the lists are calculated again, with the difference of the energies:
-without forces and stress, the class 24-60 with one host thread for each crystal (`--omp_threads=1`; idle cores help large crystals by default) and with
-one stack (`--stacks=1`), and with high priority for the eigen-solver (`SIRIUS_STACKED_PRIORITY=1`), then the others with one thread and the class 9-16 with the open stack (`--open_stack=yes`).
+without forces and stress, the class 24-60 with one
+host thread for each crystal (`--omp_threads=1`; idle cores help large crystals by default), with the matrix products on the tensor
+cores (`SIRIUS_STACKED_GEMM_TILE=tensor64x64`), with one stack (`--stacks=1`) and with high priority for the eigen-solver
+(`SIRIUS_STACKED_PRIORITY=1`), then the others with one thread and the class 9-16 also with the tensor cores and the open stack
+(`--open_stack=yes`).
 
 Five crystals have hundreds of k-points: one iteration of sirius.scf takes so long that there is no time for it. They have a coarser
 grid **in all programs** (`GRIDS` in `larger_cells.py`), marked with * in the table: CrRh2Se4 and F8Mg2Sr2 6x6x4, Al8Mn4Sc 5x5x4,

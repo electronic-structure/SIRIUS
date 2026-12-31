@@ -47,6 +47,7 @@ enum cudaMemcpyKind
 
 enum cudaDeviceAttr
 {
+    cudaDevAttrComputeCapabilityMajor       = 75,
     cudaDevAttrMaxSharedMemoryPerBlockOptin = 97
 };
 

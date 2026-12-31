@@ -374,7 +374,16 @@ test_gemm(Backend& b__)
 {
     std::vector<Gemm_job> jobs;
     std::vector<std::unique_ptr<Pair<complex_t>>> a, b, c;
-    std::vector<std::array<int, 3>> sizes({{0, 3, 4}, {5, 0, 2}, {6, 4, 0}, {1, 1, 1}, {300, 40, 80}, {2000, 60, 120}});
+    std::vector<std::array<int, 3>> sizes({{0, 3, 4},
+                                           {5, 0, 2},
+                                           {6, 4, 0},
+                                           {1, 1, 1},
+                                           {300, 40, 80},
+                                           {2000, 60, 120},
+                                           /* long sums are made in pieces */
+                                           {9, 17, 1500},
+                                           {70, 45, 3000},
+                                           {5, 130, 1003}});
     for (int i = 0; i < 40; i++) {
         sizes.push_back({irnd(1, 90), irnd(1, 40), irnd(1, 90)});
     }
@@ -2609,28 +2618,26 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
         char const* streams;
     };
     std::vector<Variant> const variants({{"32x32x32", "native", "32x32x32", ""},
-                                         {"simple", "native", "32x32x32simple", ""},
                                          {"64x32x32", "native", "64x32x32", ""},
-                                         {"64x64x32", "native", "64x64x32", ""},
-                                         {"64x64x32r8", "native", "64x64x32r8", ""},
-                                         {"64x64x16", "native", "64x64x16", ""},
-                                         {"32x32x64", "native", "32x32x64", ""},
+                                         {"tensor64", "native", "tensor64x64", ""},
+                                         {"tensor32", "native", "tensor64x32", ""},
                                          {"1 stream", "cublas", "", "1"},
-                                         {"2 streams", "cublas", "", "2"},
                                          {"4 streams", "cublas", "", "4"},
-                                         {"8 streams", "cublas", "", "8"},
                                          {"batched", "cublas_batched", "", ""}});
     struct Case
     {
         bool inner;
         int bands;
+        /* columns of B, the number of new bands in a step of the solver */
+        int narrow;
         int npw;
         int num_jobs;
         std::vector<double> time;
-        /* results of all bits: our kernels against each other, single calls of the library in one and in several
-           streams, the library in batches of 1, 2 and all jobs */
-        std::vector<complex_t> native, single, batched;
+        /* results of all bits: our kernels against each other, those with tensor cores against each other, single calls
+           of the library in one and in several streams, the library in batches of 1, 2 and all jobs */
+        std::vector<complex_t> native, tensor, single, batched;
         bool same_native{true};
+        bool same_tensor{true};
         bool same_single{true};
         bool same_batched{true};
     };
@@ -2646,6 +2653,7 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                 Case c;
                 c.inner     = inner;
                 c.bands     = bands;
+                c.narrow    = bands;
                 c.npw       = npw;
                 double work = 8.0 * bands * bands * npw;
                 c.num_jobs  = static_cast<int>(std::min({small__ ? 4.0 : 512.0, std::max(8.0, 4e10 / work),
@@ -2653,6 +2661,28 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                                                          double(most_output) / (size_t(bands) * std::max(bands, npw))}));
                 cases.push_back(c);
             }
+        }
+        /* few products as in the calls of a small stack, also of many bands with a few new ones */
+        struct Few
+        {
+            int bands, narrow, npw, num_jobs;
+        };
+        for (auto const& f : std::vector<Few>({{48, 48, 5400, 12},
+                                               {48, 48, 5400, 48},
+                                               {130, 45, 5400, 12},
+                                               {130, 45, 5400, 48},
+                                               {300, 20, 20000, 12},
+                                               {200, 200, 20000, 4}})) {
+            if (small__ && f.npw > 5400) {
+                continue;
+            }
+            Case c;
+            c.inner    = inner;
+            c.bands    = f.bands;
+            c.narrow   = f.narrow;
+            c.npw      = f.npw;
+            c.num_jobs = small__ ? 2 : f.num_jobs;
+            cases.push_back(c);
         }
     }
     auto const noise = random_vector<complex_t>(small__ ? 100000 : 4000000);
@@ -2676,7 +2706,7 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
             for (auto& j : jobs) {
                 j.op_a = c.inner ? 'C' : 'N';
                 j.m    = c.inner ? c.bands : c.npw;
-                j.n    = c.bands;
+                j.n    = c.narrow;
                 j.k    = c.inner ? c.npw : c.bands;
                 j.lda  = c.npw;
                 j.ldb  = j.k;
@@ -2702,7 +2732,9 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                     std::printf("FAILED: %s, %i bands, %i plane waves\n", v.label, c.bands, c.npw);
                 }
             };
-            if (std::string(v.method) == "native") {
+            if (std::string(v.tile).find("tensor") == 0) {
+                check(c.tensor, c.same_tensor);
+            } else if (std::string(v.method) == "native") {
                 check(c.native, c.same_native);
             } else if (std::string(v.method) == "cublas") {
                 check(c.single, c.same_single);
@@ -2720,23 +2752,25 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
     std::printf("\nmatrix products, us per job; streams - one call of the library per job in so many streams (the "
                 "choice for "
                 "large jobs), batched - one call for all jobs of equal shape\n");
-    std::printf("simple - 32x32x32 with the elements in the plain order in shared memory\n");
-    std::printf("bits: ours - all tiles give the same bits; single - the number of streams does not matter; batched - "
+    std::printf("tensor64, tensor32 - our kernel with tensor cores and tiles of 64x64 and 64x32\n");
+    std::printf("bits: ours, tensor - all tiles give the same bits; single - the number of streams does not matter; "
+                "batched - "
                 "batches of 1, 2 and all jobs do not differ\n");
-    std::printf("%-20s %6s %8s", "bands x plane waves", "jobs", "Mflop");
+    std::printf("%-24s %6s %8s", "bands x new x plane waves", "jobs", "Mflop");
     for (auto const& v : variants) {
         std::printf(" %10s", v.label);
     }
-    std::printf(" %10s %6s %6s %7s\n", "best TF/s", "ours", "single", "batched");
+    std::printf(" %10s %10s %6s %6s %6s %7s\n", "best TF/s", "tensorTF/s", "ours", "tensor", "single", "batched");
     for (auto const& c : cases) {
-        double const work = 8.0 * c.bands * c.bands * c.npw;
-        std::printf("%-8s %3i x %5i %6i %8.1f", c.inner ? "A^H B" : "A z", c.bands, c.npw, c.num_jobs, work / 1e6);
+        double const work = 8.0 * c.bands * c.narrow * c.npw;
+        std::printf("%-6s %3i x %3i x %5i %6i %8.1f", c.inner ? "A^H B" : "A z", c.bands, c.narrow, c.npw, c.num_jobs,
+                    work / 1e6);
         for (double t : c.time) {
             std::printf(" %10.2f", t * 1e6);
         }
-        std::printf(" %10.2f %6s %6s %7s\n", work / *std::min_element(c.time.begin(), c.time.end()) / 1e12,
-                    c.same_native ? "same" : "differ", c.same_single ? "same" : "differ",
-                    c.same_batched ? "same" : "differ");
+        std::printf(" %10.2f %10.2f %6s %6s %6s %7s\n", work / *std::min_element(c.time.begin(), c.time.end()) / 1e12,
+                    work / c.time[2] / 1e12, c.same_native ? "same" : "differ", c.same_tensor ? "same" : "differ",
+                    c.same_single ? "same" : "differ", c.same_batched ? "same" : "differ");
         /* the engine relies on this */
         if (!c.same_single) {
             num_failed++;
