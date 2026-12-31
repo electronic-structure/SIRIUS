@@ -15,8 +15,9 @@ help_text="All four modules of a node with GH200: a node hour costs the same if 
 First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
   module 0      gh200_first_run.sh
   module 1      gh200_compare.sh with sirius.stream and 16 processes of sirius.scf, then gh200_stress.sh (8 minutes)
-  module 2, 3   gh200_large.sh, crystals with 24 to 60 atoms (15 minutes), one half on each. Without this script:
-                gh200_compare.sh with 8 and with 32 processes of sirius.scf
+  module 2      gh200_large.sh, part 1: sirius.stream and sirius.scf by the size of the crystal, 2 to 60 atoms (15 minutes)
+  module 3      gh200_large.sh, part 2: the cells of GH200_CELLS_DIR (15 minutes), nothing without this folder
+                Without this script modules 2 and 3: gh200_compare.sh with 8 and with 32 processes of sirius.scf
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
   four modules  one sirius.stream on each module with its quarter of the list, at the same time
@@ -30,7 +31,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_STREAM_OPTIONS  more options for sirius.stream in the long runs and in the comparison, for example
                         \"--stacks=2 --max_active=512\" (default: none)
   GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 15)
-  GH200_LARGE           script for the large crystals, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
+  GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)
   GH200_LARGE_MINUTES   time for it (default: 15)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
@@ -60,8 +61,8 @@ names=("gh200_first_run.sh" "gh200_compare.sh (${parts[1]}) and gh200_stress.sh"
     "gh200_compare.sh (${parts[3]})")
 if [ -f "$large" ]; then
     parts=("" "stream 16" "" "")
-    names[2]="large crystals, part 1"
-    names[3]="large crystals, part 2"
+    names[2]="gh200_large.sh, by the size of the crystal"
+    names[3]="gh200_large.sh, cells of GH200_CELLS_DIR"
 fi
 
 stop() {

@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <list>
 #include <map>
 #include <mutex>
@@ -50,6 +52,23 @@ class In_work
         current_id[0] = 0;
     }
 };
+
+/// GB of host memory from /proc/self/status, 0 if it is not known.
+double
+process_memory(std::string const& key__)
+{
+    std::ifstream in("/proc/self/status");
+    std::string key;
+    double value{0};
+    while (in >> key) {
+        if (key == key__ && in >> value) {
+            /* the unit is kB */
+            return value * 1024e-9;
+        }
+        in.ignore(4096, '\n');
+    }
+    return 0;
+}
 
 /// Memory of the NUMA nodes to which the cores of this process belong, or of the machine.
 /** On a node with several modules each program gets the memory of its own module. The memory of the GPU can be a NUMA node
@@ -145,6 +164,8 @@ class Stream
     {
         int index{0};
         std::unique_ptr<Backend> backend;
+        /* copy after the last stage, for the other threads */
+        Backend_stats stats;
         std::condition_variable cv;
         size_t limit{0};
         /* what active crystals store on the device, and work space which they could use */
@@ -776,6 +797,29 @@ class Stream
         }
     }
 
+    /// One line about the run up to now. Each band stage of a crystal is one of its SCF iterations.
+    void
+    print_progress()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        /* each device thread changes only its own numbers, this is a copy of them */
+        Backend_stats d;
+        for (auto& l : lanes_) {
+            add(d, l->stats);
+        }
+        double host{0};
+        for (auto& p : stats_.phase) {
+            host += p.host_busy;
+        }
+        std::printf("progress: %.2f s, %i crystals on the device, %i wait for it, %i finished, %lld SCF iterations, "
+                    "device thread busy %.2f s, waits for the device %.2f s, host threads busy %.2f s, device memory "
+                    "%.2f GB, largest %.2f GB, host memory %.2f GB, largest %.2f GB\n",
+                    seconds_since(start_), num_active_, num_waiting_locked(), num_finished_,
+                    static_cast<long long>(stats_.num_band_crystals), stats_.device_busy, d.seconds_waiting, host,
+                    d.bytes_allocated * 1e-9, d.bytes_peak * 1e-9, process_memory("VmRSS:"), process_memory("VmHWM:"));
+        std::fflush(stdout);
+    }
+
     /// The only thread which touches this part of the device.
     void
     device(Lane& lane__)
@@ -790,6 +834,7 @@ class Stream
 
         /* do not count the start of the backend */
         backend.reset_stats();
+        auto last_progress = clock_t::now();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
@@ -859,6 +904,7 @@ class Stream
                 stats_.device_busy += seconds;
                 count_locked(&Stream_phase::device_busy, seconds);
                 count_locked(&Stream_phase::device_waiting, backend.stats().seconds_waiting - waiting);
+                lane__.stats = backend.stats();
                 stats_.stage_seconds[to_string(stage)] += seconds;
                 stats_.num_calls++;
                 stats_.num_stacked += crystals.size();
@@ -870,6 +916,14 @@ class Stream
                 }
             }
             put_back(list);
+            if (options_.progress > 0 && lane__.index == 0 && stage == stage_t::bands &&
+                seconds_since(last_progress) >= options_.progress) {
+                last_progress = clock_t::now();
+                print_progress();
+            }
+        }
+        if (options_.progress > 0 && lane__.index == 0) {
+            print_progress();
         }
         std::lock_guard<std::mutex> lock(mutex_);
         add(stats_.device, backend.stats());

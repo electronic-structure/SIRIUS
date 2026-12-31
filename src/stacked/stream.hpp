@@ -66,6 +66,8 @@ struct Stream_options
     /** Large crystals need so much memory that only a few of them fit. The sums of several threads have other rounding
      *  errors than those of one thread. */
     int omp_threads{1};
+    /// Print the state of the run after so many seconds, 0: never.
+    double progress{0};
     /// Collect timers of the profiler from all threads and print them at the end.
     bool print_profile{false};
 };

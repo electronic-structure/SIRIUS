@@ -102,6 +102,20 @@ def means(rows, gpu, start, end):
     return r, len(inside)
 
 
+def joined(rows, runs):
+    """all parts of a run with the same name as one line"""
+    r = {}
+    for name, gpu, start, end in runs:
+        x = r.setdefault((name, gpu), [0, 0, [[0, 0] for _ in COLUMNS]])
+        values, count = means(rows, gpu, start, end)
+        x[0] += end - start
+        x[1] += count
+        for s, (value, n) in zip(x[2], values):
+            s[0] += (value or 0) * n
+            s[1] += n
+    return [(name, gpu, s, count, [(a / n if n else None, n) for a, n in v]) for (name, gpu), (s, count, v) in r.items()]
+
+
 def line(name, gpu, seconds, count, values, few):
     cells = []
     for (value, n), (_, _, factor, digits) in zip(values, COLUMNS):
@@ -139,9 +153,16 @@ def table(folder, marks):
     header()
     groups = [("sirius.stream and sirius.scf, each on one module", "compare: "),
               ("one long list, one and four modules", "node: "), ("trials before the runs of sirius.scf", "trial: "),
+              ("private cells", "larger cells: "),
               ("other runs", "")]
     done = set()
     notes = []
+    sizes = [r for r in runs if r[0].startswith("size: ")]
+    if sizes:
+        print("classes of the number of atoms, only the time with SCF iterations")
+    for name, gpu, seconds, count, values in joined(rows, sizes):
+        line("  " + name[6:], gpu, seconds, count, values, count < FEWEST)
+    runs = [r for r in runs if r not in sizes]
     for title, prefix in groups:
         mine = [i for i, r in enumerate(runs) if i not in done and r[0].startswith(prefix)]
         # by GPU and time; the runs on all modules stay together
