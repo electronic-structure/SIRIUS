@@ -1630,6 +1630,13 @@ Crystal::make_result()
     result_["volume"]       = uc.omega();
     result_["num_symmetry"] = uc.symmetry().size();
     result_["num_kpoints"]  = kset_->num_kpoints();
+    result_["num_gvec"]     = ctx_->gvec().num_gvec();
+    /* all k-points together: tells if two relaxations have ended in the same basis */
+    int num_gkvec{0};
+    for (int ik = 0; ik < kset_->num_kpoints(); ik++) {
+        num_gkvec += kset_->get<double>(ik)->num_gkvec();
+    }
+    result_["num_gkvec"] = num_gkvec;
     for (int i : {0, 1, 2}) {
         auto v                        = uc.lattice_vector(i);
         result_["lattice_vectors"][i] = {v[0], v[1], v[2]};
@@ -1769,6 +1776,12 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         return r;
     };
 
+    /* matrices which the eigen-solver of the device has refused */
+    auto count_eig = [](Crystal& c, Band_request const& r) {
+        c.counters_["eig_repeated"] += r.num_eig_repeated;
+        c.counters_["eig_on_host"] += r.num_eig_host;
+    };
+
     /* An error of the bands is always the error of one crystal. One repetition alone, from new starting functions, tells
      * if its potential is good and the error came from the stack; it is counted and the first error stays in the result. */
     auto repeat_alone = [&](Band_request& r) {
@@ -1822,12 +1835,13 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                     error = e.what();
                 }
                 for (size_t i = 0; i < list.size(); i++) {
-                    guarded(*list[i], [&](Crystal&) {
+                    guarded(*list[i], [&](Crystal& c) {
                         if (!error.empty()) {
                             std::vector<Band_request> r1{band_request(*list[i])};
                             initialize_subspace(backend__, r1, max_work__);
-                            r[i].error = r1[0].error;
+                            r[i] = r1[0];
                         }
+                        count_eig(c, r[i]);
                         if (!r[i].error.empty()) {
                             throw std::runtime_error(r[i].error);
                         }
@@ -1865,8 +1879,9 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
                             }
                         }
                     },
-                    [](Crystal& c, Band_request const& r) {
+                    [&](Crystal& c, Band_request const& r) {
                         c.counters_["h_applied"] += r.num_h_applied;
+                        count_eig(c, r);
                         c.next(stage_t::host, phase_t::occupancies);
                     });
             break;

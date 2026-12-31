@@ -22,6 +22,8 @@ The comparison is printed when all are ready. Then a long list of the same cryst
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
   four modules  one sirius.stream on each module with its quarter of the list, at the same time
 The speed-up is the sum of the rates of the four over the rate of the one, both stopped after the same time.
+Module 0 computes the same crystals twice: energies may differ by 1e-6 Ha. Relaxations which have ended in different basis
+sets are listed apart, both ends are computed again by sirius.scf.
 
 Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs visible.
 
@@ -77,6 +79,7 @@ for x in python3 taskset timeout nvidia-smi; do
 done
 stream="${SIRIUS_STREAM:-$(command -v sirius.stream || ls -t "$root"/*/apps/stacked/sirius.stream 2> /dev/null | head -1)}"
 [ -n "$stream" ] || stop "sirius.stream is not found: set SIRIUS_STREAM"
+scf="${SIRIUS_SCF:-$(command -v sirius.scf || ls -t "$root"/*/apps/mini_app/sirius.scf 2> /dev/null | head -1)}"
 IFS=, read -r -a gpus <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 [ ${#gpus[@]} -ge 4 ] || stop "four GPUs are needed, CUDA_VISIBLE_DEVICES is '$CUDA_VISIBLE_DEVICES'"
 for g in "${gpus[@]:0:4}"; do
@@ -160,7 +163,7 @@ trap 'exit 130' INT TERM HUP
 
 cat > "$work/node.py" << 'PY'
 """Parts of gh200_node.sh: host cores of the modules, lists, table."""
-import json, os, re, subprocess, sys
+import json, os, re, shlex, subprocess, sys
 
 
 def expand(text):
@@ -227,6 +230,93 @@ def one(folder):
     return done, float(t.group(1)) if t else 0, float(m.group(1)) if m else None, sum(use) / len(use) if use else 0, bad
 
 
+def basis(r):
+    """numbers of plane waves: of all k-points together and of the density"""
+    return r.get("num_gkvec"), r.get("num_gvec")
+
+
+def same_crystals(a, b, limit=1e-6):
+    """Compare two runs with the same crystals. Return: differences are small, crystals with another basis at the end.
+
+    The basis of the last point of a relaxation belongs to its own cell. If a shell of plane waves enters the sphere close
+    to the minimum, both sides can have a point with small stress, and rounding errors decide which one is found."""
+    both = [i for i in a if i in b]
+    if not both:
+        return True, []
+    diff = {i: abs(a[i]["energy"] - b[i]["energy"]) for i in both}
+    both.sort(key=lambda i: -diff[i])
+    print("the same crystal alone and next to the other modules: %i crystals, largest difference of the energy %.1e Ha" %
+          (len(both), diff[both[0]]))
+    other = [i for i in both if basis(a[i]) != basis(b[i])]
+    same = [i for i in both if basis(a[i]) == basis(b[i])]
+    row = "%-20s %-10s %-5s %8s %15s %11s %7s %7s %5s %5s %4s %8s %7s"
+    result = True
+    for title, some in (("same final basis", same), ("other final basis", other)):
+        print("%s: %i crystals%s" % (title, len(some), ", largest difference %.1e Ha" % diff[some[0]] if some else ""))
+        if some:
+            print(row % ("crystal", "task", "run", "dE/Ha", "energy/Ha", "volume", "G+k", "G", "bases", "steps", "SCF",
+                         "repeated", "on host"))
+        for i in some[:5]:
+            for tag, x in (("alone", a[i]), ("next", b[i])):
+                c = x.get("counters", {})
+                print(row % (i, x.get("task", "-"), tag, "%.1e" % diff[i], "%.8f" % x["energy"],
+                             "%.5f" % x["volume"] if "volume" in x else "-", x.get("num_gkvec", "-"), x.get("num_gvec", "-"),
+                             x.get("num_basis_sets", "-"), x.get("num_relax_steps", "-"), x.get("num_scf_steps", "-"),
+                             c.get("eig_repeated", "-"), c.get("eig_on_host", "-")))
+    print("G+k: plane waves of all k-points at the end, G: of the density, bases: basis sets of the relaxation, repeated and "
+          "on host: matrices which the eigen-solver has refused at first and for good")
+    bad = [i for i in same if not diff[i] <= limit]
+    if bad:
+        print("PROBLEM: same final basis, but the energy of %i crystals differs by more than %.0e Ha" % (len(bad), limit))
+        result = False
+    return result, other
+
+
+def check_ends(work, scf, gpu, unit="gpu", limit=1e-6):
+    """new calculations of sirius.scf at both ends of relaxations which have ended with another basis"""
+    a, b = one(work + "/alone")[0], one(work + "/node0")[0]
+    other = [i for i in a if i in b and basis(a[i]) != basis(b[i])]
+    if not other:
+        return 0
+    other = sorted(other, key=lambda i: -abs(a[i]["energy"] - b[i]["energy"]))[:4]
+    jobs = {}
+    for line in open(work + "/long.jsonl.0"):
+        d = json.loads(line)
+        if d["id"] in other:
+            jobs[d["id"]] = d
+    print("each end of these relaxations, computed again by sirius.scf at the final cell")
+    result = 0
+    for i in other:
+        for tag, r in (("alone", a[i]), ("next", b[i])):
+            d = {k: v for k, v in jobs[i].items() if k not in ("id", "task")}
+            uc = dict(d["unit_cell"], lattice_vectors=r["lattice_vectors"], lattice_vectors_scale=1.0,
+                      atom_coordinate_units="lattice")
+            positions = iter(r["positions"])
+            uc["atoms"] = {t: [next(positions) + x[3:] for x in uc["atoms"][t]] for t in uc["atom_types"]}
+            d.update(unit_cell=uc, control=dict(d.get("control", {}), processing_unit=unit))
+            folder = "%s/ends/%s-%s" % (work, i, tag)
+            os.makedirs(folder, exist_ok=True)
+            json.dump(d, open(folder + "/sirius.json", "w"))
+            name = folder + "/output.json"
+            if os.path.exists(name):
+                os.remove(name)
+            try:
+                with open(folder + "/log", "w") as log:
+                    subprocess.call(shlex.split(os.environ.get("LAUNCH", "")) + [scf, "--output=output.json"], cwd=folder,
+                                    env=dict(os.environ, CUDA_VISIBLE_DEVICES=gpu), stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=log, timeout=180)
+                e = json.load(open(name))["ground_state"]["energy"]["total"]
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as x:
+                print("PROBLEM: %s, %s: sirius.scf has failed: %s" % (i, tag, type(x).__name__))
+                result = 1
+                continue
+            ok = abs(e - r["energy"]) <= limit
+            print("%s%-20s %-5s sirius.stream %.8f  sirius.scf %.8f  difference %.1e Ha" %
+                  ("" if ok else "PROBLEM: ", i, tag, r["energy"], e, abs(e - r["energy"])))
+            result = result or int(not ok)
+    return result
+
+
 def table(work, num):
     runs = [("one module, 0", one(work + "/alone"))] + [("all, module %i" % m, one(work + "/node%i" % m)) for m in range(num)]
     print("%-15s %9s %8s %16s %16s %9s" % ("", "finished", "time/s", "per hour, all", "per hour, steady", "GPU use, %"))
@@ -245,11 +335,8 @@ def table(work, num):
                   (title, " or was too short" if title == "steady state" else ""))
             result = 1
     # module 0 has computed the same crystals alone and next to the others
-    a, b = runs[0][1][0], runs[1][1][0]
-    both = [i for i in a if i in b]
-    if both:
-        print("the same crystal alone and next to the other modules: %i crystals, largest difference of the energy %.1e Ha" %
-              (len(both), max(abs(a[i]["energy"] - b[i]["energy"]) for i in both)))
+    if not same_crystals(runs[0][1][0], runs[1][1][0])[0]:
+        result = 1
     for tag, r in runs:
         for e in r[4][:20]:
             print("%s: %s" % (tag, e))
@@ -265,6 +352,8 @@ if __name__ == "__main__":
         split(a[0], int(a[1]))
     elif what == "table":
         sys.exit(table(a[0], int(a[1])))
+    elif what == "ends":
+        sys.exit(check_ends(*a))
 PY
 mapfile -t cores < <(python3 "$work/node.py" cores "${gpus[@]:0:4}")
 [ ${#cores[@]} = 4 ] || stop "can't find the host cores of the four modules"
@@ -400,6 +489,13 @@ if [ -f "$work/part1/tool.py" ] && python3 "$work/part1/tool.py" list "$root" "$
     title "speed-up of four modules"
     python3 "$work/node.py" table "$work" 4 2>&1 | clean | tee -a "$log"
     [ "${PIPESTATUS[0]}" = 0 ] || problem "the long list on four modules: see the table"
+    if [ -n "$scf" ]; then
+        OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 taskset -c "${cores[0]}" \
+            python3 "$work/node.py" ends "$work" "$scf" "${gpus[0]}" 2>&1 | clean | tee -a "$log"
+        [ "${PIPESTATUS[0]}" = 0 ] || problem "ends of relaxations are not confirmed by sirius.scf: see the table"
+    else
+        say "ends of relaxations are not checked: sirius.scf is not found, set SIRIUS_SCF"
+    fi
 else
     say "can't write the long list"
     problem "the long list was not computed"

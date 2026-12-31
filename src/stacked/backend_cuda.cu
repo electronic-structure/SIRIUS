@@ -2397,7 +2397,8 @@ class Backend_cuda : public Backend
         for (size_t i = 0; i < jobs__.size(); i++) {
             auto& e = jobs__[i];
             check_matrix(e.a, e.lda, e.n, e.n, "matrix of heevd");
-            e.info = 0;
+            e.info         = 0;
+            e.num_repeated = 0;
             e.message.clear();
             e.eval.assign(e.n, 0.0);
             if (e.n > 0) {
@@ -2421,8 +2422,10 @@ class Backend_cuda : public Backend
         }
         run_eig(jobs__, again, true, status, info);
         for (int i : again) {
+            jobs__[i].num_repeated = 1;
             if (status[i] == eig_failed) {
                 stats_.num_eig_failed++;
+                jobs__[i].num_repeated = 2;
                 if (solve_on_host(jobs__[i])) {
                     status[i] = eig_ok;
                     stats_.num_eig_host++;
