@@ -737,12 +737,12 @@ for n in $processes; do
     [ $((num_cores / n)) -gt 16 ] && ways+=(gpu:8)
     # not more than half of the time for the trials, the rest is for the list
     longest=$(($(left) / runs / 2 / ${#ways[@]}))
-    [ $longest -lt "$trial_seconds" ] || longest=$trial_seconds
     if [ $longest -lt 10 ]; then
         say "SKIPPED: no time left"
         problem "sirius.scf with $n processes was skipped, no time left"
         continue
     fi
+    [ $longest -lt "$trial_seconds" ] || longest=$trial_seconds
     files=()
     gpu_failed=0
     for i in "${!ways[@]}"; do
