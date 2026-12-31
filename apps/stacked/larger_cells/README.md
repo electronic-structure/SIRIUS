@@ -23,16 +23,44 @@ times, numbers of iterations, memory, status and differences between the two pro
 Drawn at random from the open data of the Materials Project: four crystals from each of the ranges 2-8, 9-16, 17-23, 24-29, 30-35,
 36-41, 42-47, 48-53 and 54-60 atoms, of these two insulators, one metal and one with magnetic moments on V, Cr, Mn, Fe, Co or Ni.
 Only crystals which are known from experiments, no open f shells, each set of elements only once. Two draws were skipped,
-"magnetic" crystals without moments on these elements. **No crystal was replaced because it is slow or large.** The run "sizes"
-takes the four crystals of each small class and three of those with 24 to 60 atoms, also chosen at random (`run_sizes`).
+"magnetic" crystals without moments on these elements. **No crystal was replaced because it is slow or large.** The classes 2-8, 9-16 and
+17-23 have the four crystals of their range, the class 24-60 three crystals, also chosen at random.
+
+## What is compared
+
+The work is fixed, not the time: each crystal makes the same number of SCF iterations (8, 8, 6 and 5 in the four classes) for its
+first geometry in all programs, the first iteration is counted.
+
+| | |
+|---|---|
+| N x sirius.scf | N processes (8, 8, 4, 3) with MPS calculate the same crystal at the same time, so the load is constant. GPU-seconds for one iteration: average time of a process from the begin of its first to the end of its last iteration, divided by N and the number of iterations. The start of the program, forces and stress are not in it, they are in "SCF runs per hour" |
+| 1 x sirius.scf | the same for one process |
+| sirius.stream, one crystal | a list of copies of this crystal, their cells differ by less than 0.5%. All seconds from the first to the last work of the GPU, divided by all iterations. This shows where the engine loses |
+| sirius.stream, class | the same number of copies of each crystal in a random order. sirius.scf for this work: the sum over the crystals of their iterations times the GPU-seconds of the row above |
+
+The gain is the second divided by the first for the same work, with the faster of the two ways to use sirius.scf. **Only crystals
+with a time in all ways count**, nothing is scaled; the others are named with the reason.
+
+A short list has a start and a tail in which the GPU is not full, a long one has not. They are in the time and are also printed; half
+of what they cost is in the error. For sirius.scf the error has the spread of the processes and the time in which not all of them
+work. If there is time left, the list of the class is calculated again in another order, 0.7 of the difference is in the error too
+(the deviation of one run, estimated from two), with one stack (`--stacks=1`),
+and the classes 9-16 and 24-60 with the open stack (`--open_stack=yes`, not the default), with the difference of the energies.
+
+Five crystals have hundreds of k-points: one iteration of sirius.scf takes so long that there is no time for it. They have a coarser
+grid **in all programs** (`GRIDS` in `larger_cells.py`), marked with * in the table: CrRh2Se4 and F8Mg2Sr2 6x6x4, Al8Mn4Sc 5x5x4,
+Cr2Mn2O12Y4 4x4x3, In8Lu10Ni4 3x2x6. Bands, plane waves and atoms are the same.
+
+Host memory: a run is stopped if the module has less than 8 GB of free memory, from the NUMA node of its cores. The resident memory
+of the processes (VmRSS), the same without counting shared pages twice (Pss), and what the node has lost are printed next to each other.
 
 The run begins with a trial of each way for the smallest crystal. If sirius.stream or sirius.scf fails there, the long runs are
-not started; if only several sirius.scf fail, the rest goes on without them. In each class sirius.stream runs with its
-default settings (two stacks), which give the gain, and with one stack (`--stacks=1`), then one sirius.scf and several of them with
-MPS. A crystal without a time is named with the reason.
+not started; if only several sirius.scf fail, the rest goes on without them.
 
-Both programs calculate the first geometry with the same largest number of SCF iterations, 5 to 10. Then the small crystals are
-calculated up to convergence in both programs and energy, forces and stress are compared.
+In the end the crystals with less than 24 atoms are calculated up to convergence in both programs, and energy, forces and stress are
+compared.
+
+## Changes and settings
 
 Cell and atoms are distorted at random, strain up to 1.5% and shifts up to 0.04 Angstrom, with the symmetry of the crystal
 kept: a relaxation has work to do.
@@ -48,7 +76,7 @@ at random, are "fine", the others "fast":
 | density_tol for each atom | 2e-10 | 1e-8 |
 | forces in Ha/bohr, pressure in kbar | 5e-5, 0.5 | 2.5e-3, 2 |
 
-"k" is the number of irreducible k-points times spins, "device" what stays on the device in GB (calculated). The number of atoms
+"k" is the number of irreducible k-points times spins with this grid, "device" what stays on the device in GB (calculated). The number of atoms
 alone does not say how much work a crystal is: a small metal with 200 k-points needs more than a large cell with 6.
 
 | crystal | Materials Project | atoms | class | | grid | k | bands | plane waves | device |
