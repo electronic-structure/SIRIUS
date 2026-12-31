@@ -202,9 +202,9 @@ for size in "26 107 82 104" "41 200 70 1" "41 200 70 28" "60 288 99 1" "60 288 9
     run "benchmark, $atoms atoms, $bands bands, box $box, $problems k-points and spins" 60 "$test_bin" --no_tests --bench \
         --crystals=1 --repeat=2 --bands="$bands" --box="$box" --kpoints="$problems"
 done
-# eigen-values of these matrices all at once and one after the other; plane waves do not matter here
+# eigen-values all at once (the default up to n = 1536) and one after the other; plane waves do not matter here
 for method in batched single; do
-    for size in "107 104" "200 28" "288 20"; do
+    for size in "200 1" "288 20" "396 16"; do
         read -r bands problems <<< "$size"
         run "eigen-values $method, $bands bands, $problems matrices" 60 env SIRIUS_STACKED_EIG=$method "$test_bin" --no_tests \
             --bench --crystals=1 --repeat=2 --bands="$bands" --kpoints="$problems"

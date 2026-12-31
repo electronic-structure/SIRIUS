@@ -405,6 +405,19 @@ else
     problem "the long list was not computed"
 fi
 
+# why does cuSOLVER give up on them, and what would help? Only for information.
+matrices="${SIRIUS_STACKED_DUMP:-$work/matrices}"
+if [ -x "$work/part0/test_stacked_backend" ] && ls "$matrices"/matrix_*.txt > /dev/null 2>&1; then
+    title "matrices which cuSOLVER could not solve"
+    head -qn 1 "$matrices"/matrix_*.txt | cut -c 1-400 | clean | tee -a "$log"
+    t0=$SECONDS
+    for f in $(ls -S -r "$matrices"/matrix_*.txt | head -8); do
+        [ $((SECONDS - t0)) -lt 60 ] || break
+        CUDA_VISIBLE_DEVICES="${gpus[0]}" timeout 30 $LAUNCH "$work/part0/test_stacked_backend" --backend=cuda --no_tests \
+            --stack=64 --matrix="$f" 2>&1 | sed "s#$matrices/##" | grep -v "^backend" | clean | tee -a "$log"
+    done
+fi
+
 if [ -n "$gssr_out" ]; then
     title "use of the GPUs, GPU Saturation Scorer (DCGM)"
     stop_recorder
