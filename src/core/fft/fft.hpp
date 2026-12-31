@@ -123,9 +123,9 @@ class Transform
 {
   private:
     /// Complex-to-complex plan.
-    std::optional<spfft::PlanC2C<T>> c2c_;
+    std::optional<spfft::Plan3DSparseC2C<T>> c2c_;
     /// Real-to-complex plan.
-    std::optional<spfft::PlanR2C<T>> r2c_;
+    std::optional<spfft::Plan3DSparseR2C<T>> r2c_;
     /// Type of the transform.
     transform_t type_;
     /// Processing unit of the transform.
