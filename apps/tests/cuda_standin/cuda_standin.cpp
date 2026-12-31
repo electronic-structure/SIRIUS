@@ -32,9 +32,14 @@ zheevd_(char const* jobz, char const* uplo, int const* n, complex_t* a, int cons
 
 namespace cuda_standin {
 
+struct Stream;
+
 struct Event
 {
-    bool done{true};
+    /* how many times it was recorded and how many of these records are done */
+    int64_t recorded{0};
+    int64_t done{0};
+    Stream* stream{nullptr};
 };
 
 struct Stream
@@ -499,15 +504,13 @@ cudaEventDestroy(cudaEvent_t event)
     return cudaSuccess;
 }
 
-static std::map<cudaEvent_t, cudaStream_t> event_stream;
-
 cudaError_t
 cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
 {
     STANDIN_LOCK;
-    event->done         = false;
-    event_stream[event] = stream;
-    stream->push([event]() { event->done = true; });
+    event->stream      = stream;
+    int64_t const mark = ++event->recorded;
+    stream->push([event, mark]() { event->done = mark; });
     return cudaSuccess;
 }
 
@@ -516,17 +519,30 @@ cudaEventQuery(cudaEvent_t event)
 {
     STANDIN_LOCK;
     /* the real one also leaves this code for cudaGetLastError() */
-    return event->done ? cudaSuccess : failed(cudaErrorNotReady);
+    return event->done == event->recorded ? cudaSuccess : failed(cudaErrorNotReady);
 }
 
 cudaError_t
 cudaEventSynchronize(cudaEvent_t event)
 {
     STANDIN_LOCK;
-    if (!event->done) {
-        run_until(event_stream.at(event), [&]() { return event->done; });
+    if (event->done < event->recorded) {
+        run_until(event->stream, [&]() { return event->done == event->recorded; });
     }
     return result();
+}
+
+cudaError_t
+cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned)
+{
+    STANDIN_LOCK;
+    /* the last record before this call counts, later ones do not matter */
+    cudaStream_t const other = event->stream;
+    int64_t const mark       = event->recorded;
+    if (event->done < mark) {
+        stream->push([=]() { run_until(other, [&]() { return event->done >= mark; }); });
+    }
+    return cudaSuccess;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */

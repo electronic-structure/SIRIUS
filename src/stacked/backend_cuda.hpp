@@ -36,6 +36,7 @@ have_cuda_device() noexcept;
  *  - SIRIUS_STACKED_GEMM: auto (default: our kernel for small products, cuBLAS one by one for large ones), native,
  *    cublas or cublas_batched (the results may then depend on the other jobs in the same call);
  *  - SIRIUS_STACKED_GEMM_LARGE: from how many million operations on a product is large (default: 100);
+ *  - SIRIUS_STACKED_GEMM_STREAMS: number of CUDA streams for the large products of one call (default: 4);
  *  - SIRIUS_STACKED_GEMM_TILE: tile of the result and terms of the sum per step in our kernel: 32x32x32 (default),
  *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16 or 32x32x64;
  *  - SIRIUS_STACKED_EIG: auto (default), jacobi, batched or single;

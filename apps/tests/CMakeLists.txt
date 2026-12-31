@@ -25,6 +25,8 @@ if(SIRIUS_STACKED_CUDA_STANDIN)
   set(_variant_default "")
   set(_variant_reverse "CUDA_STANDIN_ORDER=reverse")
   set(_variant_shuffle "CUDA_STANDIN_ORDER=shuffle")
+  # the device goes on at random moments: work which does not wait for its input is found
+  set(_variant_progress "CUDA_STANDIN_PROGRESS=3;SIRIUS_STACKED_GEMM_LARGE=1;SIRIUS_STACKED_GEMM_STREAMS=3")
   set(_variant_libraries "SIRIUS_STACKED_FFT=cufft;SIRIUS_STACKED_GEMM=cublas;SIRIUS_STACKED_EIG=single")
   set(_variant_eig_fails "CUDA_STANDIN_SYEV_FAIL=2")
   set(_variant_eig_fails_twice "CUDA_STANDIN_SYEV_FAIL=2;CUDA_STANDIN_SYEVD_FAIL=1")
@@ -33,7 +35,7 @@ if(SIRIUS_STACKED_CUDA_STANDIN)
   set(_variant_little_memory
       "SIRIUS_STACKED_FFT_CHUNK=1;SIRIUS_STACKED_GPU_MEMORY=160;SIRIUS_STACKED_GPU_WORK=30")
   set(_variant_other_kernels "SIRIUS_STACKED_FFT=lines;SIRIUS_STACKED_GEMM_LARGE=1;SIRIUS_STACKED_GEMM_TILE=64x64x32")
-  foreach(_v default reverse shuffle other_kernels libraries eig_fails eig_fails_twice eig_refuses eig_disorder
+  foreach(_v default reverse shuffle progress other_kernels libraries eig_fails eig_fails_twice eig_refuses eig_disorder
              little_memory)
     add_test(NAME "test_stacked_backend_standin_${_v}" COMMAND "test_stacked_backend" "--backend=cuda")
     set_tests_properties("test_stacked_backend_standin_${_v}" PROPERTIES ENVIRONMENT "${_check};${_variant_${_v}}")

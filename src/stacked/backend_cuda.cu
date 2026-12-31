@@ -206,10 +206,22 @@ class Backend_cuda : public Backend
     cusolverDnParams_t solver_params_{nullptr};
     syevjInfo_t jacobi_params_{nullptr};
 
+    /* more streams for large matrix products, each with its own handle: cuBLAS promises the same bits for the same call
+       only if a handle is not shared by streams */
+    struct Extra_stream
+    {
+        cudaStream_t stream{nullptr};
+        cublasHandle_t blas{nullptr};
+        cudaEvent_t done{nullptr};
+    };
+    std::vector<Extra_stream> extra_;
+    cudaEvent_t extra_start_{nullptr};
+
     int fft_{fft_native};
     int gemm_{gemm_auto};
     int gemm_tile_{0};
     double gemm_large_{0};
+    int gemm_streams_{1};
     int eig_{eig_auto};
     bool check_{false};
     /* time of each kernel: the queue is emptied before and after it, which costs some speed */
@@ -1602,6 +1614,23 @@ class Backend_cuda : public Backend
         if (stream_) {
             cudaStreamSynchronize(stream_);
         }
+        for (auto& e : extra_) {
+            if (e.stream) {
+                cudaStreamSynchronize(e.stream);
+            }
+            if (e.blas) {
+                cublasDestroy(e.blas);
+            }
+            if (e.done) {
+                cudaEventDestroy(e.done);
+            }
+            if (e.stream) {
+                cudaStreamDestroy(e.stream);
+            }
+        }
+        if (extra_start_) {
+            cudaEventDestroy(extra_start_);
+        }
         for (auto& e : plans_) {
             cufftDestroy(e.second.handle);
         }
@@ -1734,6 +1763,11 @@ class Backend_cuda : public Backend
         /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on */
         gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", 100);
         fft_chunk_  = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
+        /* the queue is emptied to measure the time of a product */
+        gemm_streams_ = profile_ ? 1 : static_cast<int>(env_number("SIRIUS_STACKED_GEMM_STREAMS", 4));
+        if (gemm_streams_ < 1 || gemm_streams_ > 16) {
+            throw std::runtime_error("stacked engine: SIRIUS_STACKED_GEMM_STREAMS must be a number from 1 to 16");
+        }
 
         if (!have_cuda_device()) {
             throw std::runtime_error("stacked engine: no CUDA device");
@@ -1747,6 +1781,14 @@ class Backend_cuda : public Backend
         }
         CALL_LIB(cublasCreate, (&blas_));
         CALL_LIB(cublasSetStream, (blas_, stream_));
+        CALL_CUDA(cudaEventCreateWithFlags, (&extra_start_, cudaEventDisableTiming));
+        extra_.resize(gemm_streams_ - 1);
+        for (auto& e : extra_) {
+            CALL_CUDA(cudaStreamCreateWithFlags, (&e.stream, cudaStreamNonBlocking));
+            CALL_CUDA(cudaEventCreateWithFlags, (&e.done, cudaEventDisableTiming));
+            CALL_LIB(cublasCreate, (&e.blas));
+            CALL_LIB(cublasSetStream, (e.blas, e.stream));
+        }
         CALL_LIB(cusolverDnCreate, (&solver_));
         CALL_LIB(cusolverDnSetStream, (solver_, stream_));
         CALL_LIB(cusolverDnCreateParams, (&solver_params_));
@@ -2036,6 +2078,111 @@ class Backend_cuda : public Backend
         }
     }
 
+    /// All products of the list in one launch of our kernel.
+    void
+    gemm_native_kernel(std::vector<Gemm_job const*> const& jobs__)
+    {
+        if (jobs__.empty()) {
+            return;
+        }
+        /* the choice is the same for all jobs of a run */
+        switch (gemm_tile_) {
+            case 1: {
+                gemm_native_kernel<Gemm_kernel<64, 32, 32>>(jobs__);
+                break;
+            }
+            case 2: {
+                gemm_native_kernel<Gemm_kernel<64, 64, 32>>(jobs__);
+                break;
+            }
+            case 3: {
+                gemm_native_kernel<Gemm_kernel<64, 64, 32, 8, 4>>(jobs__);
+                break;
+            }
+            case 4: {
+                gemm_native_kernel<Gemm_kernel<64, 64, 16>>(jobs__);
+                break;
+            }
+            case 5: {
+                gemm_native_kernel<Gemm_kernel<32, 32, 64>>(jobs__);
+                break;
+            }
+            default: {
+                gemm_native_kernel<Gemm_kernel<>>(jobs__);
+            }
+        }
+    }
+
+    /// One product in one call of the library.
+    void
+    gemm_library(cublasHandle_t blas__, Gemm_job const& e__)
+    {
+        auto const al = make_cuDoubleComplex(e__.alpha.real(), e__.alpha.imag());
+        auto const be = make_cuDoubleComplex(e__.beta.real(), e__.beta.imag());
+        timed("cublasZgemm", 1, [&]() {
+            CALL_LIB(cublasZgemm,
+                     (blas__, e__.op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N, e__.op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N,
+                      e__.m, e__.n, e__.k, &al, reinterpret_cast<cuDoubleComplex const*>(e__.a), e__.lda,
+                      reinterpret_cast<cuDoubleComplex const*>(e__.b), e__.ldb, &be,
+                      reinterpret_cast<cuDoubleComplex*>(e__.c), e__.ldc));
+        });
+    }
+
+    /// Small products in one launch of our kernel and, at the same time, the large ones one by one in several streams.
+    /** One product of a few hundred million operations does not fill the device: most of its time is the latency of a
+     *  launch. The products of a list do not depend on each other. The stream which runs a product has no influence on
+     *  the bits of the result. */
+    void
+    gemm_streams(std::vector<Gemm_job const*> const& native__, std::vector<Gemm_job const*> const& library__)
+    {
+        auto num_op = [](Gemm_job const* e) { return 8.0 * e->m * e->n * e->k; };
+
+        int const num_parts = static_cast<int>(library__.size()) + (native__.empty() ? 0 : 1);
+        int const num_extra = std::min(static_cast<int>(extra_.size()), num_parts - 1);
+        if (num_extra <= 0) {
+            gemm_native_kernel(native__);
+            for (auto const* e : library__) {
+                gemm_library(blas_, *e);
+            }
+            return;
+        }
+        /* load of the streams in operations of the library; the first one is the main stream */
+        std::vector<double> load(num_extra + 1, 0);
+        for (auto const* e : native__) {
+            /* our kernel is about five times slower */
+            load[0] += 5 * num_op(e);
+        }
+        /* the longest products first, each goes to the stream with the least work */
+        auto library = library__;
+        std::stable_sort(library.begin(), library.end(),
+                         [&](Gemm_job const* a, Gemm_job const* b) { return num_op(a) > num_op(b); });
+        try {
+            /* what was queued before may produce the input */
+            CALL_CUDA(cudaEventRecord, (extra_start_, stream_));
+            for (int i = 0; i < num_extra; i++) {
+                CALL_CUDA(cudaStreamWaitEvent, (extra_[i].stream, extra_start_, 0));
+            }
+            gemm_native_kernel(native__);
+            for (auto const* e : library) {
+                int const i = static_cast<int>(std::min_element(load.begin(), load.end()) - load.begin());
+                gemm_library(i == 0 ? blas_ : extra_[i - 1].blas, *e);
+                /* the time of a launch is worth so many operations */
+                load[i] += num_op(e) + 5e8;
+            }
+            /* later work of the main stream may need the results */
+            for (int i = 0; i < num_extra; i++) {
+                CALL_CUDA(cudaEventRecord, (extra_[i].done, extra_[i].stream));
+                CALL_CUDA(cudaStreamWaitEvent, (stream_, extra_[i].done, 0));
+            }
+        } catch (...) {
+            /* nothing may run on when the caller releases the arrays */
+            for (auto& e : extra_) {
+                cudaStreamSynchronize(e.stream);
+            }
+            throw;
+        }
+    }
+
     /// Our kernel for small products, cuBLAS for large ones.
     /** The result of a job must not depend on the other jobs, therefore the choice is made by the size of the job alone
      *  and cuBLAS gets large products one by one: it returns the same bits for the same call on the same type of
@@ -2077,48 +2224,11 @@ class Backend_cuda : public Backend
             }
         }
 
-        if (!native.empty()) {
-            /* the choice is the same for all jobs of a run */
-            switch (gemm_tile_) {
-                case 1: {
-                    gemm_native_kernel<Gemm_kernel<64, 32, 32>>(native);
-                    break;
-                }
-                case 2: {
-                    gemm_native_kernel<Gemm_kernel<64, 64, 32>>(native);
-                    break;
-                }
-                case 3: {
-                    gemm_native_kernel<Gemm_kernel<64, 64, 32, 8, 4>>(native);
-                    break;
-                }
-                case 4: {
-                    gemm_native_kernel<Gemm_kernel<64, 64, 16>>(native);
-                    break;
-                }
-                case 5: {
-                    gemm_native_kernel<Gemm_kernel<32, 32, 64>>(native);
-                    break;
-                }
-                default: {
-                    gemm_native_kernel<Gemm_kernel<>>(native);
-                }
-            }
-        }
         if (gemm_ == gemm_cublas_batched) {
+            gemm_native_kernel(native);
             gemm_library_batched(library);
-            return;
-        }
-        for (auto const* e : library) {
-            auto const al = make_cuDoubleComplex(e->alpha.real(), e->alpha.imag());
-            auto const be = make_cuDoubleComplex(e->beta.real(), e->beta.imag());
-            timed("cublasZgemm", 1, [&]() {
-                CALL_LIB(cublasZgemm,
-                         (blas_, e->op_a == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N, e->op_b == 'C' ? CUBLAS_OP_C : CUBLAS_OP_N,
-                          e->m, e->n, e->k, &al, reinterpret_cast<cuDoubleComplex const*>(e->a), e->lda,
-                          reinterpret_cast<cuDoubleComplex const*>(e->b), e->ldb, &be,
-                          reinterpret_cast<cuDoubleComplex*>(e->c), e->ldc));
-            });
+        } else {
+            gemm_streams(native, library);
         }
     }
 
