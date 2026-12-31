@@ -560,9 +560,13 @@ Crystal_bands::Impl::prepare_potential(Hamiltonian0<double> const& H0__)
         for (size_t ib = 0; ib < blocks.size(); ib++) {
             auto& kd      = k[blocks[ib].first];
             auto& gk      = kd.kp->gkvec();
-            auto beta     = kd.kp->beta_projectors().pw_coeffs_t(0);
             int const ig0 = blocks[ib].second;
             int const n   = std::min(block_size, kd.ngk - ig0);
+            matrix<complex_t> beta;
+            if (!type_op.empty()) {
+                /* there is no array if no atom has projectors */
+                beta = kd.kp->beta_projectors().pw_coeffs_t(0);
+            }
             for (int ispn = 0; ispn < ctx.num_spins(); ispn++) {
                 size_t const offs = kd.gk_offset * ctx.num_spins() + static_cast<size_t>(kd.ngk) * ispn + ig0;
                 for (int ig = 0; ig < n; ig++) {
