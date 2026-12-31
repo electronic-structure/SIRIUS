@@ -146,6 +146,31 @@ struct Plane_to_sticks
     }
 };
 
+/// Output of the way back along x: nobody reads the columns which do not exist, they are not written.
+/** The kernels spend most of their time with accesses to the shared memory. */
+struct Plane_to_columns
+{
+    zc* shm;
+    int width;
+    int x0;
+    int num_x;
+    int n0;
+
+    template <int R>
+    STACKED_DEVICE void
+    put(int line, int base, int step, zc const (&v)[R]) const
+    {
+        zc* const s = shm + width * line;
+        STACKED_UNROLL
+        for (int q = 0; q < R; q++) {
+            int const x = base + step * q;
+            if (plane_wrap(x - x0, n0) < num_x) {
+                s[x] = v[q];
+            }
+        }
+    }
+};
+
 enum class plane_stage
 {
     first,
@@ -449,9 +474,9 @@ struct Plane_local_kernel
                 int const stage = s1 + 2 * s0 - 2 - ph;
                 if (stage >= 0) {
                     Plane_rows const lines{p.width};
-                    /* also to columns which do not exist, nobody reads them */
                     if (stage == 0) {
-                        plane_backward<plane_stage::first, T>(*p.line0, 0, tid, p.n1, p.inv_n1, b, lines, No_access{});
+                        Plane_to_columns const out{b, p.width, p.sphere.x0, p.sphere.num_x, p.n0};
+                        plane_backward<plane_stage::first, T>(*p.line0, 0, tid, p.n1, p.inv_n1, b, lines, out);
                     } else {
                         plane_backward<plane_stage::inner, T>(*p.line0, stage, tid, p.n1, p.inv_n1, b, lines,
                                                               No_access{});

@@ -1293,6 +1293,13 @@ class Stream
         a__.num_eig_host += b__.num_eig_host;
         a__.seconds += b__.seconds;
         a__.seconds_waiting += b__.seconds_waiting;
+        a__.seconds_between += b__.seconds_between;
+        for (size_t i = 0; i < a__.work.size(); i++) {
+            a__.work[i].num_calls += b__.work[i].num_calls;
+            a__.work[i].num_jobs += b__.work[i].num_jobs;
+            a__.work[i].flops += b__.work[i].flops;
+            a__.work[i].seconds += b__.work[i].seconds;
+        }
     }
 
     void

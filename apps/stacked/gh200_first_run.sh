@@ -195,7 +195,7 @@ run "benchmark, libraries" 120 env SIRIUS_STACKED_FFT=cufft SIRIUS_STACKED_GEMM=
 run "time of the kernels, default" 60 env SIRIUS_STACKED_PROFILE=1 "$test_bin" --no_tests --bench --crystals=32
 run "time of the kernels, lines and own matrix products" 60 env SIRIUS_STACKED_PROFILE=1 SIRIUS_STACKED_FFT=lines \
     SIRIUS_STACKED_GEMM=native "$test_bin" --no_tests --bench --crystals=32
-run "comparison of versions" 180 "$test_bin" --no_tests --scan
+run "comparison of versions" 240 "$test_bin" --no_tests --scan
 # one large crystal: the stack are its k-points and spins, here 1 against all of them; the subspace has up to 3 x bands
 for size in "26 107 82 104" "41 200 70 1" "41 200 70 28" "60 288 99 1" "60 288 99 20"; do
     read -r atoms bands box problems <<< "$size"

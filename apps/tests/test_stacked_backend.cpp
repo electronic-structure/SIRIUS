@@ -24,6 +24,7 @@
 #include <map>
 #include <random>
 #include <numeric>
+#include <thread>
 #if defined(STACKED_STANDALONE)
 /* only the CUDA backend and this file, no other part of SIRIUS; see src/stacked/README.md */
 #include "core/cmd_args.hpp"
@@ -2139,7 +2140,7 @@ test_matrix_variants(std::string const& backend__, std::string const& name__)
             [&](int i, int j) { return i < n && j < n ? at(i, j) : complex_t(i == j ? 2 * norm : 0.0, 0.0); });
     }
     int const num{64};
-    std::printf("  how many of %i copies fail:              XsyevBatched, then Xsyevd | only Xsyevd\n", num);
+    std::printf("  how many of %i copies fail:              XsyevBatched, then reversed | only Xsyevd\n", num);
     std::vector<std::array<int64_t, 3>> failures(variants.size());
     for (bool single : {false, true}) {
         Environment env({{"SIRIUS_STACKED_EIG", single ? "single" : "batched"}, {"SIRIUS_STACKED_DUMP", ""}});
@@ -2532,6 +2533,7 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
         char const* streams;
     };
     std::vector<Variant> const variants({{"32x32x32", "native", "32x32x32", ""},
+                                         {"simple", "native", "32x32x32simple", ""},
                                          {"64x32x32", "native", "64x32x32", ""},
                                          {"64x64x32", "native", "64x64x32", ""},
                                          {"64x64x32r8", "native", "64x64x32r8", ""},
@@ -2642,6 +2644,7 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
     std::printf("\nmatrix products, us per job; streams - one call of the library per job in so many streams (the "
                 "choice for "
                 "large jobs), batched - one call for all jobs of equal shape\n");
+    std::printf("simple - 32x32x32 with the elements in the plain order in shared memory\n");
     std::printf("bits: ours - all tiles give the same bits; single - the number of streams does not matter; batched - "
                 "batches of 1, 2 and all jobs do not differ\n");
     std::printf("%-20s %6s %8s", "bands x plane waves", "jobs", "Mflop");
@@ -2786,15 +2789,18 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
         char const* label;
         char const* method;
         char const* chunk;
+        char const* rows;
     };
-    std::vector<Variant> const variants({{"planes, 2 GB", "planes", "2048"},
-                                         {"planes, 512 MB", "planes", "512"},
-                                         {"planes, 128 MB", "planes", "128"},
-                                         {"planes, 32 MB", "planes", "32"},
-                                         {"general planes", "planes_general", "2048"},
-                                         {"lines, 2 GB", "lines", "2048"},
-                                         {"lines, 128 MB", "lines", "128"},
-                                         {"library, 2 GB", "cufft", "2048"}});
+    std::vector<Variant> const variants({{"planes, 2 GB", "planes", "2048", "1"},
+                                         {"planes, rows 2", "planes", "2048", "2"},
+                                         {"planes, rows 4", "planes", "2048", "4"},
+                                         {"planes, 512 MB", "planes", "512", "1"},
+                                         {"planes, 128 MB", "planes", "128", "1"},
+                                         {"planes, 32 MB", "planes", "32", "1"},
+                                         {"general planes", "planes_general", "2048", "1"},
+                                         {"lines, 2 GB", "lines", "2048", "1"},
+                                         {"lines, 128 MB", "lines", "128", "1"},
+                                         {"library, 2 GB", "cufft", "2048", "1"}});
     struct Case
     {
         int side;
@@ -2804,12 +2810,14 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
         std::vector<complex_t> hpsi;
         std::vector<double> rho;
         std::vector<int> index[2];
+        /* seconds of apply_local for all versions */
+        std::vector<double> time;
     };
     std::vector<Case> cases;
     for (int n : small__ ? std::vector<int>({18, 60}) : std::vector<int>({32, 45, 48, 64, 80, 100})) {
         for (int nspin : {1, 2}) {
             int const num = small__ ? 2 : std::max(4, static_cast<int>(256 * std::pow(45.0 / n, 3)) / nspin);
-            cases.push_back({n, nspin, num, small__ ? 3 : 60, {}, {}, {}});
+            cases.push_back({n, nspin, num, small__ ? 3 : 60, {}, {}, {}, {}});
             for (auto& e : cases.back().index) {
                 e = Sphere_data({n, n, n}, 0.237, true).index;
             }
@@ -2822,7 +2830,9 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
                 "add_density", "change of Hpsi", "of density");
     std::vector<std::string> table(cases.size());
     for (auto const& v : variants) {
-        Environment env({{"SIRIUS_STACKED_FFT", v.method}, {"SIRIUS_STACKED_FFT_CHUNK", v.chunk}});
+        Environment env({{"SIRIUS_STACKED_FFT", v.method},
+                         {"SIRIUS_STACKED_FFT_CHUNK", v.chunk},
+                         {"SIRIUS_STACKED_FFT_ROWS", v.rows}});
         auto backend = make_backend(name__);
         auto& b      = *backend;
         for (size_t ic = 0; ic < cases.size(); ic++) {
@@ -2878,6 +2888,7 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
             double const num = double(c.num_jobs) * c.bands;
             double const t1  = best_time(b, rho.data(), repeat__, [&]() { b.apply_local(local); }) / num;
             double const t2  = best_time(b, rho.data(), repeat__, [&]() { b.add_density(density); }) / num;
+            c.time.push_back(t1);
             /* compare a part of the results */
             std::vector<complex_t> h(std::min<size_t>(psi[0].size(), 200000));
             b.copy_to_host(h.data(), hpsi[0].data(), h.size() * sizeof(complex_t));
@@ -2903,6 +2914,107 @@ scan_fft(std::string const& name__, bool small__, int repeat__)
     }
     for (auto const& e : table) {
         std::printf("%s", e.c_str());
+    }
+    /* Do accesses to the shared memory limit apply_local? In one pass 32 threads can reach 8 complex numbers in different
+       banks. The passes per point were counted for the loops of Plane_local_kernel with one spin component; rows at a
+       distance of 2 or 4 modulo 8 need more of them, everything else stays the same. If the passes are the limit then
+       the times grow in this proportion. */
+    std::map<int, std::array<double, 3>> const passes({{32, {1.12, 1.83, 3.09}},
+                                                       {45, {1.23, 1.58, 2.63}},
+                                                       {48, {1.11, 1.63, 2.61}},
+                                                       {64, {1.09, 1.74, 3.00}},
+                                                       {80, {1.07, 1.65, 2.83}},
+                                                       {100, {1.14, 1.69, 2.82}}});
+    std::printf(
+            "\napply_local and the shared memory, one spin component; cost of a pass from the times with rows 2 and 4\n"
+            "%-5s %28s %22s %22s %18s\n",
+            "box", "us per band, rows 1, 2, 4", "ratio of the times", "ratio of the passes", "passes / time");
+    for (auto const& c : cases) {
+        auto const it = passes.find(c.side);
+        if (c.nspin != 1 || it == passes.end()) {
+            continue;
+        }
+        auto const& n     = it->second;
+        double const pass = (c.time[2] - c.time[1]) / (n[2] - n[1]);
+        std::printf("%-5i %10.3f %8.3f %8.3f %8s 1 : %4.2f : %4.2f %8s 1 : %4.2f : %4.2f %17.0f%%\n", c.side,
+                    c.time[0] * 1e6, c.time[1] * 1e6, c.time[2] * 1e6, "", c.time[1] / c.time[0], c.time[2] / c.time[0],
+                    "", n[1] / n[0], n[2] / n[0], 100 * n[0] * pass / c.time[0]);
+    }
+    std::printf("close to 100%%: only fewer accesses to the shared memory make these kernels faster\n");
+    std::fflush(stdout);
+}
+
+/// Eigen-value problems as large crystals have them: only few of them have the same size.
+/** The solver goes from column to column of a matrix with a few kernels for each, and a small batch keeps only a part of
+ *  the device busy with them. How long does a call take if the batch is small, is the solver for single matrices better,
+ *  and do two calls from two threads (two stacks) share the device? */
+static void
+scan_heevd(std::string const& name__, bool small__, int repeat__)
+{
+    std::vector<int> const sizes(small__ ? std::vector<int>({40, 96}) : std::vector<int>({192, 384, 576, 800, 1184}));
+    std::vector<int> const batches(small__ ? std::vector<int>({1, 2}) : std::vector<int>({1, 4, 16, 64}));
+    std::printf("\neigen-value problems, ms per call; two calls - twice as many matrices from two threads at once\n");
+    std::printf("%5s %6s %14s %14s %14s %16s\n", "n", "batch", "XsyevBatched", "per matrix", "two calls",
+                "Xsyevd, one each");
+    for (int n : sizes) {
+        for (int num : batches) {
+            size_t const len = size_t(n) * n;
+            if (len * num * sizeof(complex_t) > size_t(1) << 30) {
+                continue;
+            }
+            auto const a = random_vector<complex_t>(len);
+            /* milliseconds of the best call, for all threads together */
+            auto run = [&](char const* method__, int num_threads__) {
+                Environment env({{"SIRIUS_STACKED_EIG", method__}});
+                std::vector<std::unique_ptr<Backend>> backend;
+                std::vector<Device_array<complex_t>> matrix;
+                for (int t = 0; t < num_threads__; t++) {
+                    backend.push_back(make_backend(name__, 0.45));
+                    matrix.emplace_back(*backend[t], len * num);
+                }
+                double best{1e10};
+                /* the first call makes tables */
+                for (int r = 0; r <= repeat__; r++) {
+                    for (int t = 0; t < num_threads__; t++) {
+                        for (int i = 0; i < num; i++) {
+                            backend[t]->copy_to_device(matrix[t].data() + len * i, a.data(), len * sizeof(complex_t));
+                        }
+                        char dummy;
+                        backend[t]->copy_to_host(&dummy, matrix[t].data(), 1);
+                    }
+                    auto solve = [&](int t) {
+                        std::vector<Heevd_job> jobs(num);
+                        for (int i = 0; i < num; i++) {
+                            jobs[i].n   = n;
+                            jobs[i].lda = n;
+                            jobs[i].a   = matrix[t].data() + len * i;
+                        }
+                        backend[t]->heevd(jobs);
+                    };
+                    auto const t0 = std::chrono::steady_clock::now();
+                    std::vector<std::thread> threads;
+                    for (int t = 1; t < num_threads__; t++) {
+                        threads.emplace_back(solve, t);
+                    }
+                    solve(0);
+                    for (auto& t : threads) {
+                        t.join();
+                    }
+                    double const dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    if (r > 0) {
+                        best = std::min(best, dt * 1e3);
+                    }
+                }
+                return best;
+            };
+            double const one = run("batched", 1);
+            std::printf("%5i %6i %14.2f %14.3f", n, num, one, one / num);
+            std::printf(" %14.2f", run("batched", 2));
+            if (num <= 4) {
+                std::printf(" %16.2f", run("single", 1));
+            }
+            std::printf("\n");
+        }
     }
     std::fflush(stdout);
 }
@@ -3025,6 +3137,7 @@ main(int argn, char** argv)
             int const n     = small ? 1 : std::min(3, args.value<int>("repeat", 3));
             scan_gemm(name, small, n);
             scan_fft(name, small, n);
+            scan_heevd(name, small, n);
         }
     }
     sirius::finalize(1);

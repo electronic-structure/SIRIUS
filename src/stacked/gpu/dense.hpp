@@ -14,6 +14,15 @@
  *  for batches want equal shapes. Here a block works on one 32 x 32 tile of the result and looks up its job in a table.
  *  Multiplication, Cholesky factorization and triangular solve share the same inner loop: 64 threads, each keeping
  *  4 x 4 elements of the result in registers. The multiplication can also be made with other tiles.
+ *
+ *  What limits this loop is the shared memory. It has 32 banks of 4 bytes, so eight complex numbers can be moved at once
+ *  if their places modulo eight are different; otherwise the 32 threads which execute an instruction together have to
+ *  wait for each other. Therefore
+ *
+ *  - the distance between the columns of a tile is an odd number (tile_ld), also neighbours in a row are in different
+ *    banks then;
+ *  - neighbouring threads have neighbouring rows of the result: of the 32 rows thread t has t, t + 8, t + 16 and t + 24
+ *    and not 4 t ... 4 t + 3 (tile_place).
  */
 
 #ifndef __STACKED_GPU_DENSE_HPP__
@@ -25,8 +34,24 @@ namespace sirius::stacked::gpu {
 
 constexpr int tile_size    = 32;
 constexpr int tile_threads = 64;
+
+/// Distance between the columns of a tile with so many rows in shared memory.
+STACKED_CONSTEXPR int
+tile_ld(int rows, bool spread = true)
+{
+    return spread ? rows | 1 : rows;
+}
+
+/// The row (or column) number i of a thread, t is the position of the thread among N, which have R rows each.
+template <int N, int R, bool SPREAD = true>
+STACKED_DEVICE int
+tile_place(int t, int i)
+{
+    return SPREAD ? t + N * i : R * t + i;
+}
+
 /// Shared memory in complex numbers: tiles of A and B.
-constexpr int tile_shared = 2 * tile_size * tile_size;
+constexpr int tile_shared = 2 * tile_ld(tile_size) * tile_size;
 
 STACKED_CONSTEXPR int
 num_tiles(int n, int size = tile_size)
@@ -54,11 +79,11 @@ tile_zero(Tile_sum<RM, RN>& s)
     }
 }
 
-/// Load a tile of a matrix: shm[r + R * l] = M(r, l), r < num_r <= R, l < num_l <= L.
+/// Load a tile of a matrix: shm[r + LD * l] = M(r, l), r < num_r <= R, l < num_l <= L.
 /** If the index r runs along the columns in memory then M(r, l) = a[r + ld * l], otherwise a[l + ld * r].
  *  A thread first asks for several elements and then stores them: one element at a time would mean to wait for the
  *  device memory (hundreds of cycles) before each of them, which costs more than the multiplication itself. */
-template <int R = tile_size, int L = tile_size, int T = tile_threads>
+template <int R = tile_size, int L = tile_size, int T = tile_threads, int LD = tile_ld(R)>
 STACKED_DEVICE void
 tile_load(int tid, bool r_first, bool conj__, zc const* a, int64_t ld, int num_r, int num_l, zc* shm)
 {
@@ -78,7 +103,7 @@ tile_load(int tid, bool r_first, bool conj__, zc const* a, int64_t ld, int num_r
             for (int q = 0; q < num_loads; q++) {
                 int const e = e0 + q * T;
                 if (e < R * num_l && e % R < num_r) {
-                    shm[e] = conj__ ? conj(z[q]) : z[q];
+                    shm[e % R + LD * (e / R)] = conj__ ? conj(z[q]) : z[q];
                 }
             }
         }
@@ -96,38 +121,68 @@ tile_load(int tid, bool r_first, bool conj__, zc const* a, int64_t ld, int num_r
             for (int q = 0; q < num_loads; q++) {
                 int const e = e0 + q * T;
                 if (e < L * num_r && e % L < num_l) {
-                    shm[e / L + R * (e % L)] = conj__ ? conj(z[q]) : z[q];
+                    shm[e / L + LD * (e % L)] = conj__ ? conj(z[q]) : z[q];
                 }
             }
         }
     }
 }
 
-/// s += A * B^T for the loaded tiles of TM and TN rows.
-template <int TM = tile_size, int TN = tile_size, int RM, int RN>
+/// s += A * B^T for the loaded tiles, the first NM and NN rows of the RM and RN which a thread has.
+template <int TM, int TN, int NM, int NN, bool SPREAD, int RM, int RN>
 STACKED_DEVICE void
-tile_multiply(int tid, int num_l, zc const* a, zc const* b, Tile_sum<RM, RN>& s)
+tile_multiply_part(int tid, int num_l, zc const* a, zc const* b, Tile_sum<RM, RN>& s)
 {
-    int const i0 = RM * (tid % (TM / RM));
-    int const j0 = RN * (tid / (TM / RM));
+    constexpr int threads_m = TM / RM;
+    constexpr int threads_n = TN / RN;
+    int const tm            = tid % threads_m;
+    int const tn            = tid / threads_m;
     for (int l = 0; l < num_l; l++) {
-        zc x[RM];
-        zc y[RN];
+        zc x[NM];
+        zc y[NN];
         STACKED_UNROLL
-        for (int i = 0; i < RM; i++) {
-            x[i] = a[i0 + i + TM * l];
+        for (int i = 0; i < NM; i++) {
+            x[i] = a[tile_place<threads_m, RM, SPREAD>(tm, i) + tile_ld(TM, SPREAD) * l];
         }
         STACKED_UNROLL
-        for (int j = 0; j < RN; j++) {
-            y[j] = b[j0 + j + TN * l];
+        for (int j = 0; j < NN; j++) {
+            y[j] = b[tile_place<threads_n, RN, SPREAD>(tn, j) + tile_ld(TN, SPREAD) * l];
         }
         STACKED_UNROLL
-        for (int i = 0; i < RM; i++) {
+        for (int i = 0; i < NM; i++) {
             STACKED_UNROLL
-            for (int j = 0; j < RN; j++) {
+            for (int j = 0; j < NN; j++) {
                 add_mul(s.c[i][j], x[i], y[j]);
             }
         }
+    }
+}
+
+/// s += A * B^T for the loaded tiles of num_m <= TM and num_n <= TN rows.
+/** All threads have elements of a small result, but not in all of their rows: these are left out. */
+template <int TM = tile_size, int TN = tile_size, bool SPREAD = true, int RM, int RN>
+STACKED_DEVICE void
+tile_multiply(int tid, int num_m, int num_n, int num_l, zc const* a, zc const* b, Tile_sum<RM, RN>& s)
+{
+    /* a quarter, a half or all of the rows */
+    int const pm = !SPREAD || 2 * num_m > TM ? 0 : (4 * num_m > TM ? 1 : 2);
+    int const pn = !SPREAD || 2 * num_n > TN ? 0 : (4 * num_n > TN ? 1 : 2);
+    auto for_n   = [&](auto m) {
+        constexpr int NM = decltype(m)::value;
+        if (pn == 0) {
+            tile_multiply_part<TM, TN, NM, RN, SPREAD>(tid, num_l, a, b, s);
+        } else if (pn == 1) {
+            tile_multiply_part<TM, TN, NM, RN / 2, SPREAD>(tid, num_l, a, b, s);
+        } else {
+            tile_multiply_part<TM, TN, NM, RN / 4, SPREAD>(tid, num_l, a, b, s);
+        }
+    };
+    if (pm == 0) {
+        for_n(std::integral_constant<int, RM>{});
+    } else if (pm == 1) {
+        for_n(std::integral_constant<int, RM / 2>{});
+    } else {
+        for_n(std::integral_constant<int, RM / 4>{});
     }
 }
 
@@ -150,12 +205,13 @@ struct Gemm_item
 
 /// C = alpha op(A) op(B) + beta C
 /** A block makes a tile of TM x TN elements of C, each thread RM x RN of them; L terms of the sum are loaded at once.
- *  Every element is summed in the natural order of the index k, thus the result does not depend on these numbers. */
-template <int TM = tile_size, int TN = tile_size, int L = tile_size, int RM = 4, int RN = 4>
+ *  Every element is summed in the natural order of the index k, thus the result does not depend on these numbers.
+ *  SPREAD = false is the place of the elements in shared memory which is simple, but has conflicts of the banks. */
+template <int TM = tile_size, int TN = tile_size, int L = tile_size, int RM = 4, int RN = 4, bool SPREAD = true>
 struct Gemm_kernel
 {
     static constexpr int num_threads = (TM / RM) * (TN / RN);
-    static constexpr int num_shared  = (TM + TN) * L;
+    static constexpr int num_shared  = (tile_ld(TM, SPREAD) + tile_ld(TN, SPREAD)) * L;
 
     Gemm_item const* items;
     int const* prefix;
@@ -193,50 +249,60 @@ struct Gemm_kernel
     phase(int ph, int tid, State& s, void* shm__) const
     {
         zc* sa             = static_cast<zc*>(shm__);
-        zc* sb             = sa + TM * L;
+        zc* sb             = sa + tile_ld(TM, SPREAD) * L;
         Gemm_item const& g = s.g;
         int64_t const l0   = static_cast<int64_t>(ph / 2) * L;
         int const num_l    = g.k - l0 < L ? static_cast<int>(g.k - l0) : L;
 
         if (ph % 2 == 0 && g.k > 0) {
+            constexpr int T  = num_threads;
+            constexpr int LM = tile_ld(TM, SPREAD);
+            constexpr int LN = tile_ld(TN, SPREAD);
             if (g.conj_a) {
-                tile_load<TM, L, num_threads>(tid, false, true, g.a + l0 + g.lda * s.i0, g.lda, s.num_i, num_l, sa);
+                tile_load<TM, L, T, LM>(tid, false, true, g.a + l0 + g.lda * s.i0, g.lda, s.num_i, num_l, sa);
             } else {
-                tile_load<TM, L, num_threads>(tid, true, false, g.a + s.i0 + g.lda * l0, g.lda, s.num_i, num_l, sa);
+                tile_load<TM, L, T, LM>(tid, true, false, g.a + s.i0 + g.lda * l0, g.lda, s.num_i, num_l, sa);
             }
             if (g.conj_b) {
-                tile_load<TN, L, num_threads>(tid, true, true, g.b + s.j0 + g.ldb * l0, g.ldb, s.num_j, num_l, sb);
+                tile_load<TN, L, T, LN>(tid, true, true, g.b + s.j0 + g.ldb * l0, g.ldb, s.num_j, num_l, sb);
             } else {
-                tile_load<TN, L, num_threads>(tid, false, false, g.b + l0 + g.ldb * s.j0, g.ldb, s.num_j, num_l, sb);
+                tile_load<TN, L, T, LN>(tid, false, false, g.b + l0 + g.ldb * s.j0, g.ldb, s.num_j, num_l, sb);
             }
             return;
         }
-        int const i1 = RM * (tid % (TM / RM));
-        int const j1 = RN * (tid / (TM / RM));
-        if (i1 >= s.num_i || j1 >= s.num_j) {
+        constexpr int threads_m = TM / RM;
+        constexpr int threads_n = TN / RN;
+        int const tm            = tid % threads_m;
+        int const tn            = tid / threads_m;
+        /* the first element of a thread is the one with the smallest indices */
+        if (tile_place<threads_m, RM, SPREAD>(tm, 0) >= s.num_i ||
+            tile_place<threads_n, RN, SPREAD>(tn, 0) >= s.num_j) {
             return;
         }
         if (g.k > 0) {
-            tile_multiply<TM, TN>(tid, num_l, sa, sb, s.sum);
+            tile_multiply<TM, TN, SPREAD>(tid, s.num_i, s.num_j, num_l, sa, sb, s.sum);
             if (l0 + L < g.k) {
                 return;
             }
         }
         STACKED_UNROLL
         for (int j = 0; j < RN; j++) {
-            zc* c = g.c + s.i0 + i1 + g.ldc * (s.j0 + j1 + j);
+            int const j1 = tile_place<threads_n, RN, SPREAD>(tn, j);
+            zc* c        = g.c + s.i0 + g.ldc * (s.j0 + j1);
             zc old[RM];
             STACKED_UNROLL
             for (int i = 0; i < RM; i++) {
-                if (!g.overwrite && i1 + i < s.num_i && j1 + j < s.num_j) {
-                    old[i] = c[i];
+                int const i1 = tile_place<threads_m, RM, SPREAD>(tm, i);
+                if (!g.overwrite && i1 < s.num_i && j1 < s.num_j) {
+                    old[i] = c[i1];
                 }
             }
             STACKED_UNROLL
             for (int i = 0; i < RM; i++) {
-                if (i1 + i < s.num_i && j1 + j < s.num_j) {
+                int const i1 = tile_place<threads_m, RM, SPREAD>(tm, i);
+                if (i1 < s.num_i && j1 < s.num_j) {
                     zc const r = g.alpha * s.sum.c[i][j];
-                    c[i]       = g.overwrite ? r : r + g.beta * old[i];
+                    c[i1]      = g.overwrite ? r : r + g.beta * old[i];
                 }
             }
         }
@@ -259,6 +325,7 @@ struct Trsm_item
 struct Trsm_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int ld          = tile_ld(tile_size);
 
     Trsm_item const* items;
     int const* prefix;
@@ -292,7 +359,7 @@ struct Trsm_kernel
     phase(int, int tid, State& s, void* shm__) const
     {
         zc* sa             = static_cast<zc*>(shm__);
-        zc* sb             = sa + tile_size * tile_size;
+        zc* sb             = sa + ld * tile_size;
         Trsm_item const& t = s.t;
         int const j0       = tile_size * s.panel;
         int const num_j    = t.n - j0 < tile_size ? t.n - j0 : tile_size;
@@ -305,18 +372,18 @@ struct Trsm_kernel
                 tile_load(tid, true, false, b + t.ldb * l0, t.ldb, s.num_i, tile_size, sa);
                 tile_load(tid, false, false, t.u + l0 + t.ldu * j0, t.ldu, num_j, tile_size, sb);
             } else {
-                tile_multiply(tid, tile_size, sa, sb, s.sum);
+                tile_multiply(tid, s.num_i, num_j, tile_size, sa, sb, s.sum);
             }
         } else if (step == 2 * s.panel) {
             /* right-hand side */
-            int const i1 = 4 * (tid % 8);
-            int const j1 = 4 * (tid / 8);
             STACKED_UNROLL
             for (int j = 0; j < 4; j++) {
                 STACKED_UNROLL
                 for (int i = 0; i < 4; i++) {
-                    if (i1 + i < s.num_i && j1 + j < num_j) {
-                        sa[i1 + i + tile_size * (j1 + j)] = b[i1 + i + t.ldb * (j0 + j1 + j)] - s.sum.c[i][j];
+                    int const i1 = tid % 8 + 8 * i;
+                    int const j1 = tid / 8 + 8 * j;
+                    if (i1 < s.num_i && j1 < num_j) {
+                        sa[i1 + ld * j1] = b[i1 + t.ldb * (j0 + j1)] - s.sum.c[i][j];
                     }
                 }
             }
@@ -326,21 +393,31 @@ struct Trsm_kernel
                 int const i = e % tile_size;
                 int const j = e / tile_size;
                 if (i <= j) {
-                    zc const z = u[i + t.ldu * j];
-                    sb[e]      = i == j ? inverse(z) : z;
+                    zc const z     = u[i + t.ldu * j];
+                    sb[i + ld * j] = i == j ? inverse(z) : z;
                 }
             }
         } else {
-            /* each row is solved by one thread */
+            /* each row is solved by one thread, which keeps it in registers: only U is read again and again, and it is
+             * the same element for all threads */
             if (tid < s.num_i) {
-                for (int j = 0; j < num_j; j++) {
-                    zc x = sa[tid + tile_size * j];
-                    for (int l = 0; l < j; l++) {
-                        x = x - sa[tid + tile_size * l] * sb[l + tile_size * j];
+                zc x[tile_size];
+                STACKED_UNROLL
+                for (int j = 0; j < tile_size; j++) {
+                    if (j < num_j) {
+                        x[j] = sa[tid + ld * j];
+                        STACKED_UNROLL
+                        for (int l = 0; l < j; l++) {
+                            x[j] = x[j] - x[l] * sb[l + ld * j];
+                        }
+                        x[j] = x[j] * sb[j + ld * j];
                     }
-                    x                         = x * sb[j + tile_size * j];
-                    sa[tid + tile_size * j]   = x;
-                    b[tid + t.ldb * (j0 + j)] = x;
+                }
+                STACKED_UNROLL
+                for (int j = 0; j < tile_size; j++) {
+                    if (j < num_j) {
+                        b[tid + t.ldb * (j0 + j)] = x[j];
+                    }
                 }
             }
             tile_zero(s.sum);
@@ -365,6 +442,7 @@ struct Potrf_item
 struct Potrf_diag_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int ld          = tile_ld(tile_size);
 
     /* sorted by size; the first blocks are those which still have this panel */
     Potrf_item const* items;
@@ -393,7 +471,7 @@ struct Potrf_diag_kernel
     phase(int ph, int tid, State& s, void* shm__) const
     {
         zc* sa = static_cast<zc*>(shm__);
-        zc* sb = sa + tile_size * tile_size;
+        zc* sb = sa + ld * tile_size;
         /* separate copy of the diagonal */
         double* diag        = reinterpret_cast<double*>(sb);
         Potrf_item const& t = s.t;
@@ -405,20 +483,20 @@ struct Potrf_diag_kernel
                 tile_load(tid, false, true, u, t.lda, s.num, tile_size, sa);
                 tile_load(tid, false, false, u, t.lda, s.num, tile_size, sb);
             } else {
-                tile_multiply(tid, tile_size, sa, sb, s.sum);
+                tile_multiply(tid, s.num, s.num, tile_size, sa, sb, s.sum);
             }
             return;
         }
         ph -= 2 * panel;
         if (ph == 0) {
-            int const i1 = 4 * (tid % 8);
-            int const j1 = 4 * (tid / 8);
             STACKED_UNROLL
             for (int j = 0; j < 4; j++) {
                 STACKED_UNROLL
                 for (int i = 0; i < 4; i++) {
-                    if (i1 + i <= j1 + j && j1 + j < s.num) {
-                        sa[i1 + i + tile_size * (j1 + j)] = t.a[p0 + i1 + i + t.lda * (p0 + j1 + j)] - s.sum.c[i][j];
+                    int const i1 = tid % 8 + 8 * i;
+                    int const j1 = tid / 8 + 8 * j;
+                    if (i1 <= j1 && j1 < s.num) {
+                        sa[i1 + ld * j1] = t.a[p0 + i1 + t.lda * (p0 + j1)] - s.sum.c[i][j];
                     }
                 }
             }
@@ -430,7 +508,7 @@ struct Potrf_diag_kernel
                     int const i = e % tile_size;
                     int const j = e / tile_size;
                     if (i <= j) {
-                        t.a[p0 + i + t.lda * (p0 + j)] = i == j ? zc{diag[j], 0} : sa[e];
+                        t.a[p0 + i + t.lda * (p0 + j)] = i == j ? zc{diag[j], 0} : sa[i + ld * j];
                     }
                 }
             } else if (tid == 0) {
@@ -444,7 +522,7 @@ struct Potrf_diag_kernel
         int const j = (ph - 1) / 2;
         if ((ph - 1) % 2 == 0) {
             /* scale row j; the diagonal in shared memory is not changed, all threads must see the same value */
-            double const d = sa[j + tile_size * j].x;
+            double const d = sa[j + ld * j].x;
             if (!(d > 0 && is_finite(d))) {
                 s.bad = j + 1;
                 return;
@@ -454,7 +532,7 @@ struct Potrf_diag_kernel
                 diag[j] = r;
             }
             for (int i = j + 1 + tid; i < s.num; i += num_threads) {
-                sa[j + tile_size * i] = (1.0 / r) * sa[j + tile_size * i];
+                sa[j + ld * i] = (1.0 / r) * sa[j + ld * i];
             }
         } else {
             int const num = s.num - j - 1;
@@ -462,8 +540,8 @@ struct Potrf_diag_kernel
                 int const i = j + 1 + e % num;
                 int const k = j + 1 + e / num;
                 if (i <= k) {
-                    zc& c = sa[i + tile_size * k];
-                    c     = c - conj(sa[j + tile_size * i]) * sa[j + tile_size * k];
+                    zc& c = sa[i + ld * k];
+                    c     = c - conj(sa[j + ld * i]) * sa[j + ld * k];
                 }
             }
         }
@@ -474,6 +552,7 @@ struct Potrf_diag_kernel
 struct Potrf_row_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int ld          = tile_ld(tile_size);
 
     Potrf_item const* items;
     int const* prefix;
@@ -503,7 +582,7 @@ struct Potrf_row_kernel
     phase(int ph, int tid, State& s, void* shm__) const
     {
         zc* sa              = static_cast<zc*>(shm__);
-        zc* sb              = sa + tile_size * tile_size;
+        zc* sb              = sa + ld * tile_size;
         Potrf_item const& t = s.t;
         int64_t const p0    = static_cast<int64_t>(tile_size) * panel;
 
@@ -513,17 +592,17 @@ struct Potrf_row_kernel
                 tile_load(tid, false, true, t.a + l0 + t.lda * p0, t.lda, tile_size, tile_size, sa);
                 tile_load(tid, false, false, t.a + l0 + t.lda * s.j0, t.lda, s.num, tile_size, sb);
             } else {
-                tile_multiply(tid, tile_size, sa, sb, s.sum);
+                tile_multiply(tid, tile_size, s.num, tile_size, sa, sb, s.sum);
             }
         } else if (ph == 2 * panel) {
-            int const i1 = 4 * (tid % 8);
-            int const j1 = 4 * (tid / 8);
             STACKED_UNROLL
             for (int j = 0; j < 4; j++) {
                 STACKED_UNROLL
                 for (int i = 0; i < 4; i++) {
-                    if (j1 + j < s.num) {
-                        sa[i1 + i + tile_size * (j1 + j)] = t.a[p0 + i1 + i + t.lda * (s.j0 + j1 + j)] - s.sum.c[i][j];
+                    int const i1 = tid % 8 + 8 * i;
+                    int const j1 = tid / 8 + 8 * j;
+                    if (j1 < s.num) {
+                        sa[i1 + ld * j1] = t.a[p0 + i1 + t.lda * (s.j0 + j1)] - s.sum.c[i][j];
                     }
                 }
             }
@@ -531,19 +610,19 @@ struct Potrf_row_kernel
                 int const i = e % tile_size;
                 int const j = e / tile_size;
                 if (i <= j) {
-                    zc const z = t.a[p0 + i + t.lda * (p0 + j)];
-                    sb[e]      = i == j ? zc{1.0 / z.x, 0} : z;
+                    zc const z     = t.a[p0 + i + t.lda * (p0 + j)];
+                    sb[i + ld * j] = i == j ? zc{1.0 / z.x, 0} : z;
                 }
             }
         } else if (tid < s.num) {
             /* solve U^H X = S, each column by one thread */
             for (int i = 0; i < tile_size; i++) {
-                zc x = sa[i + tile_size * tid];
+                zc x = sa[i + ld * tid];
                 for (int l = 0; l < i; l++) {
-                    x = x - conj(sb[l + tile_size * i]) * sa[l + tile_size * tid];
+                    x = x - conj(sb[l + ld * i]) * sa[l + ld * tid];
                 }
-                x                                  = sb[i + tile_size * i].x * x;
-                sa[i + tile_size * tid]            = x;
+                x                                  = sb[i + ld * i].x * x;
+                sa[i + ld * tid]                   = x;
                 t.a[p0 + i + t.lda * (s.j0 + tid)] = x;
             }
         }
@@ -737,6 +816,8 @@ struct Eig_item
     int n;
     /* size with padding */
     int size;
+    /* the solver gets the matrix with rows and columns in reversed order */
+    int reversed;
     int64_t lda;
     zc* a;
     /* device: padded matrix and its eigen-values */
@@ -845,12 +926,14 @@ struct Eig_pack_kernel
             if (bad) {
                 z.x = i == j ? 1.0 : 0.0;
             } else if (i < e.n && j < e.n) {
-                if (i < j) {
-                    z = e.a[i + e.lda * j];
-                } else if (i > j) {
-                    z = conj(e.a[j + e.lda * i]);
+                int const r = e.reversed ? e.n - 1 - i : i;
+                int const c = e.reversed ? e.n - 1 - j : j;
+                if (r < c) {
+                    z = e.a[r + e.lda * c];
+                } else if (r > c) {
+                    z = conj(e.a[c + e.lda * r]);
                 } else {
-                    z.x = e.a[i + e.lda * j].x;
+                    z.x = e.a[r + e.lda * c].x;
                 }
             } else if (i == j) {
                 z.x = pad;
@@ -941,7 +1024,8 @@ struct Eig_unpack_kernel
     phase(int, int tid, State const& s, void*) const
     {
         for (int i = tid; i < s.e.n; i += num_threads) {
-            s.e.a[i + s.e.lda * s.j] = s.e.z[i + static_cast<int64_t>(s.e.size) * s.j];
+            int const r              = s.e.reversed ? s.e.n - 1 - i : i;
+            s.e.a[r + s.e.lda * s.j] = s.e.z[i + static_cast<int64_t>(s.e.size) * s.j];
         }
     }
 };

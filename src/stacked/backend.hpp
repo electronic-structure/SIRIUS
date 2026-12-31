@@ -126,7 +126,7 @@ struct Heevd_job
     int info{0};
     /* out: what is known about a failure; empty after success */
     std::string message;
-    /* out: 0 - solved at once, 1 - by the second solver of the library, 2 - by LAPACK on the host */
+    /* out: 0 - solved at once, 1 - by the library with its order reversed, 2 - by LAPACK on the host */
     int num_repeated{0};
 };
 
@@ -177,6 +177,42 @@ struct Projector_job
     complex_t* dst{nullptr};
 };
 
+/// Kinds of calls of a backend for the statistics.
+enum class work_t
+{
+    local,
+    density,
+    /* products with A^H, that is overlaps and projections, and all others */
+    overlap,
+    rotate,
+    potrf,
+    trsm,
+    heevd,
+    residuals,
+    copy,
+    projectors,
+    transfer,
+    num
+};
+
+inline char const*
+to_string(work_t work__)
+{
+    static char const* const names[] = {"apply_local", "add_density", "gemm A^H B", "gemm A z",   "potrf",    "trsm",
+                                        "heevd",       "residuals",   "copy",       "projectors", "transfers"};
+    return names[static_cast<int>(work__)];
+}
+
+/// All calls of one kind.
+struct Work_time
+{
+    int64_t num_calls{0};
+    int64_t num_jobs{0};
+    double flops{0};
+    /* from the time when the device was ready for the call to the end of its last kernel */
+    double seconds{0};
+};
+
 /// Counters which show how well the work is stacked.
 struct Backend_stats
 {
@@ -207,6 +243,10 @@ struct Backend_stats
      * device; what is left is the preparation of launches */
     double seconds{0};
     double seconds_waiting{0};
+    /* time on the device for each kind of calls, and the time between the calls when the queue of this backend was empty;
+     * only a backend for a device fills it */
+    std::array<Work_time, static_cast<int>(work_t::num)> work;
+    double seconds_between{0};
 };
 
 class Backend

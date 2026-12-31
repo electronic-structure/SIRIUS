@@ -720,6 +720,30 @@ compute(Options const& o__, std::set<std::string> const& only__)
                           << d.num_waits / n << ", copies " << d.num_copies / n << ", MB to device "
                           << d.bytes_to_device / n / 1e6 << ", MB to host " << d.bytes_to_host / n / 1e6
                           << "; peak memory " << d.bytes_peak / 1e9 << " GB";
+                double sum = d.seconds_between;
+                for (auto const& e : d.work) {
+                    sum += e.seconds;
+                }
+                if (sum > d.seconds_between) {
+                    std::printf(
+                            "\n%-14s %9s %7s %10s %10s %9s   seconds on the device, sum over the stacks: from the time "
+                            "when the device is\n%-14s %9s %7s %10s %10s %9s   ready for a call to the end of its last "
+                            "kernel",
+                            "calls", "seconds", "share", "number", "jobs/call", "TFlop/s", "", "", "", "", "", "");
+                    std::fflush(stdout);
+                    for (size_t i = 0; i < d.work.size(); i++) {
+                        auto const& e = d.work[i];
+                        if (e.num_calls) {
+                            std::printf("\n%-14s %9.2f %6.1f%% %10lld %10.1f %9.2f", to_string(static_cast<work_t>(i)),
+                                        e.seconds, 100 * e.seconds / sum, static_cast<long long>(e.num_calls),
+                                        static_cast<double>(e.num_jobs) / e.num_calls,
+                                        e.flops / (e.seconds + 1e-30) * 1e-12);
+                        }
+                    }
+                    std::printf("\n%-14s %9.2f %6.1f%%   the queue of a stack is empty", "between", d.seconds_between,
+                                100 * d.seconds_between / sum);
+                    std::fflush(stdout);
+                }
                 if (s.united > 0) {
                     std::cout << std::setprecision(1) << "\none stack after " << s.united
                               << " s: a crystal needed more than its part of the device memory";

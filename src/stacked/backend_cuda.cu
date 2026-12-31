@@ -162,6 +162,14 @@ find_radices(int n__)
     return result;
 }
 
+/// Usual number of operations of a transform of the whole box.
+double
+fft_flops(std::array<int, 3> const& box__)
+{
+    double const n = static_cast<double>(box__[0]) * box__[1] * box__[2];
+    return 5 * n * std::log2(n);
+}
+
 double
 seconds_since(std::chrono::steady_clock::time_point start__)
 {
@@ -224,6 +232,7 @@ class Backend_cuda : public Backend
     int gemm_tile_{0};
     double gemm_large_{0};
     int gemm_streams_{1};
+    int plane_rows_{1};
     int eig_{eig_auto};
     bool check_{false};
     /* time of each kernel: the queue is emptied before and after it, which costs some speed */
@@ -297,6 +306,51 @@ class Backend_cuda : public Backend
 
     Backend_stats stats_;
 
+    /* Time of each call on the device: two events are queued with it and read when the queue is empty the next time. The
+     * events of all calls since then are the first num_marks_ ones. */
+    struct Mark
+    {
+        cudaEvent_t begin{nullptr};
+        cudaEvent_t end{nullptr};
+        work_t work;
+        int64_t num_jobs;
+        double flops;
+    };
+    static constexpr size_t max_marks_ = 4096;
+    bool times_{true};
+    std::vector<Mark> marks_;
+    size_t num_marks_{0};
+    /* end of the last call before the first mark, not valid at the beginning */
+    cudaEvent_t last_end_{nullptr};
+    bool have_last_end_{false};
+
+    /// The queue is empty: read the events. These numbers are only information, errors are ignored.
+    void
+    read_marks() noexcept
+    {
+        for (size_t i = 0; i < num_marks_; i++) {
+            auto& m = marks_[i];
+            float ms{0};
+            if (have_last_end_ && cudaEventElapsedTime(&ms, last_end_, m.begin) == cudaSuccess) {
+                stats_.seconds_between += 1e-3 * ms;
+            }
+            if (cudaEventElapsedTime(&ms, m.begin, m.end) == cudaSuccess) {
+                auto& w = stats_.work[static_cast<int>(m.work)];
+                w.num_calls++;
+                w.num_jobs += m.num_jobs;
+                w.flops += m.flops;
+                w.seconds += 1e-3 * ms;
+            }
+            std::swap(last_end_, m.end);
+            have_last_end_ = true;
+        }
+        /* the call which waits has already queued its first event: its mark becomes the first one */
+        if (num_marks_ < marks_.size()) {
+            std::swap(marks_[0], marks_[num_marks_]);
+        }
+        num_marks_ = 0;
+    }
+
     /// Every public function starts with this.
     class Entry
     {
@@ -304,8 +358,14 @@ class Backend_cuda : public Backend
         Backend_cuda& b_;
         std::lock_guard<std::mutex> lock_;
         std::chrono::steady_clock::time_point const start_{std::chrono::steady_clock::now()};
+        bool marked_{false};
+        work_t work_{work_t::num};
+        int64_t num_jobs_{0};
 
       public:
+        /* the caller adds the number of floating-point operations */
+        double flops{0};
+
         explicit Entry(Backend_cuda& b__)
             : b_{b__}
             , lock_{b__.mutex_}
@@ -314,8 +374,42 @@ class Backend_cuda : public Backend
             b_.work_used_ = 0;
             b_.call_++;
         }
+        /// With a measurement of the time.
+        Entry(Backend_cuda& b__, work_t work__, int64_t num_jobs__)
+            : Entry(b__)
+        {
+            work_     = work__;
+            num_jobs_ = num_jobs__;
+            if (!b_.times_ || b_.num_marks_ == max_marks_) {
+                return;
+            }
+            if (b_.num_marks_ == b_.marks_.size()) {
+                Mark m{};
+                if (cudaEventCreateWithFlags(&m.begin, cudaEventDefault) != cudaSuccess) {
+                    return;
+                }
+                if (cudaEventCreateWithFlags(&m.end, cudaEventDefault) != cudaSuccess) {
+                    cudaEventDestroy(m.begin);
+                    return;
+                }
+                b_.marks_.push_back(m);
+            }
+            marked_ = cudaEventRecord(b_.marks_[b_.num_marks_].begin, b_.stream_) == cudaSuccess;
+        }
+        Entry(Entry const&) = delete;
+        Entry&
+        operator=(Entry const&) = delete;
         ~Entry()
         {
+            if (marked_) {
+                auto& m = b_.marks_[b_.num_marks_];
+                if (cudaEventRecord(m.end, b_.stream_) == cudaSuccess) {
+                    m.work     = work_;
+                    m.num_jobs = num_jobs_;
+                    m.flops    = flops;
+                    b_.num_marks_++;
+                }
+            }
             for (auto* p : b_.work_extra_) {
                 b_.poison(p, b_.user_.deallocate(p));
             }
@@ -337,6 +431,7 @@ class Backend_cuda : public Backend
         segment_busy_.fill(false);
         stats_.num_waits++;
         stats_.seconds_waiting += seconds_since(start);
+        read_marks();
     }
 
     /// Copy between the device and ordinary memory of the host; the driver may wait already in the first call.
@@ -767,11 +862,19 @@ class Backend_cuda : public Backend
     /* ------------------------------------------------------------------------------------------------------------ */
     /* local potential and density */
 
-    /// Size of a plane in shared memory: distance between lines and number of points.
-    static std::pair<int, int>
-    plane_size(int n0__, int n1__)
+    /// Size of a plane in shared memory: distance between rows and number of points.
+    /** Neighbouring threads work on neighbouring rows. With an odd distance 8 of them find their complex numbers in
+     *  different banks of the shared memory; other distances are only for measurements of what this is worth. */
+    std::pair<int, int>
+    plane_size(int n0__, int n1__) const
     {
-        int const width = n0__ | 1;
+        int width = n0__ | 1;
+        if (plane_rows_ > 1) {
+            width = n0__;
+            while (width % 8 != plane_rows_) {
+                width++;
+            }
+        }
         return {width, width * n1__};
     }
 
@@ -1465,16 +1568,17 @@ class Backend_cuda : public Backend
         job__.message += s.str();
     }
 
-    /// Solve the selected jobs. On return status is eig_ok, eig_bad_input or eig_failed; failures are described in message.
+    /// Solve the selected jobs, on request with the solver for single matrices and with rows and columns in reversed order.
+    /** On return status is eig_ok, eig_bad_input or eig_failed; failures are described in message. */
     void
-    run_eig(std::vector<Heevd_job>& jobs__, std::vector<int> list__, bool single__, std::vector<int>& status__,
+    run_eig(std::vector<Heevd_job>& jobs__, std::vector<int> list__, bool again__, std::vector<int>& status__,
             std::vector<int>& solver_info__)
     {
         if (list__.empty()) {
             return;
         }
         int const num = static_cast<int>(list__.size());
-        auto method   = [&](int i) { return single__ ? static_cast<int>(eig_single) : find_eig_method(jobs__[i].n); };
+        auto method   = [&](int i) { return again__ ? static_cast<int>(eig_single) : find_eig_method(jobs__[i].n); };
         auto size     = [&](int i) { return eig_size(jobs__[i].n, method(i)); };
         std::stable_sort(list__.begin(), list__.end(), [&](int i, int j) {
             return std::pair<int, int>(method(i), size(i)) < std::pair<int, int>(method(j), size(j));
@@ -1549,6 +1653,7 @@ class Backend_cuda : public Backend
                 Eig_item e;
                 e.n             = job.n;
                 e.size          = n0;
+                e.reversed      = again__;
                 e.lda           = job.lda;
                 e.a             = dev(job.a);
                 e.z             = z + static_cast<size_t>(n0) * n0 * i;
@@ -1623,8 +1728,8 @@ class Backend_cuda : public Backend
                    put in order, for the vectors this change is not larger than their error */
                 std::sort(job.eval.begin(), job.eval.end());
             } else {
-                describe_failure(job, eig_name(method(i)), size(i), batch[k], num, status__[i], library_error[k],
-                                 h_status[num + k], h_w + w_pos, h_nrm + 2 * k);
+                describe_failure(job, again__ ? "Xsyevd in reversed order" : eig_name(method(i)), size(i), batch[k],
+                                 num, status__[i], library_error[k], h_status[num + k], h_w + w_pos, h_nrm + 2 * k);
             }
             w_pos += size(i);
         }
@@ -1699,6 +1804,13 @@ class Backend_cuda : public Backend
         }
         if (extra_start_) {
             cudaEventDestroy(extra_start_);
+        }
+        for (auto& m : marks_) {
+            cudaEventDestroy(m.begin);
+            cudaEventDestroy(m.end);
+        }
+        if (last_end_) {
+            cudaEventDestroy(last_end_);
         }
         for (auto& e : plans_) {
             cufftDestroy(e.second.handle);
@@ -1827,13 +1939,15 @@ class Backend_cuda : public Backend
     {
         fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes", "planes_general"});
         gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas", "cublas_batched"});
-        gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE",
-                                {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8", "64x64x16", "32x32x64"});
+        gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE", {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8",
+                                                             "64x64x16", "32x32x64", "32x32x32simple"});
         eig_       = env_choice("SIRIUS_STACKED_EIG", {"auto", "jacobi", "batched", "single"});
         check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
         profile_   = env_choice("SIRIUS_STACKED_PROFILE", {"0", "1"}) == 1;
+        times_     = env_choice("SIRIUS_STACKED_TIMES", {"1", "0"}) == 0;
         /* the time of our kernel exceeds that of cuBLAS (faster, but one launch for each product) from here on */
         gemm_large_ = 1e6 * env_number("SIRIUS_STACKED_GEMM_LARGE", 100);
+        plane_rows_ = 1 << env_choice("SIRIUS_STACKED_FFT_ROWS", {"1", "2", "4"});
         fft_chunk_  = env_megabytes("SIRIUS_STACKED_FFT_CHUNK", size_t(2048) << 20);
         /* the queue is emptied to measure the time of a product */
         gemm_streams_ = profile_ ? 1 : static_cast<int>(env_number("SIRIUS_STACKED_GEMM_STREAMS", 4));
@@ -1851,6 +1965,7 @@ class Backend_cuda : public Backend
         for (auto& e : segment_event_) {
             CALL_CUDA(cudaEventCreateWithFlags, (&e, cudaEventDisableTiming));
         }
+        CALL_CUDA(cudaEventCreateWithFlags, (&last_end_, cudaEventDefault));
         CALL_LIB(cublasCreate, (&blas_));
         CALL_LIB(cublasSetStream, (blas_, stream_));
         CALL_CUDA(cudaEventCreateWithFlags, (&extra_start_, cudaEventDisableTiming));
@@ -1975,7 +2090,7 @@ class Backend_cuda : public Backend
         if (bytes__ == 0) {
             return;
         }
-        Entry entry(*this);
+        Entry entry(*this, work_t::transfer, 1);
         check_pointer(dst__, bytes__, "destination of a copy");
         drop_spheres(dst__, bytes__);
         stats_.num_copies++;
@@ -1996,7 +2111,7 @@ class Backend_cuda : public Backend
         if (bytes__ == 0) {
             return;
         }
-        Entry entry(*this);
+        Entry entry(*this, work_t::transfer, 1);
         check_pointer(src__, bytes__, "source of a copy");
         stats_.num_copies++;
         stats_.bytes_to_host += bytes__;
@@ -2030,11 +2145,12 @@ class Backend_cuda : public Backend
     void
     apply_local(std::vector<Local_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::local, jobs__.size());
         stats_.num_jobs += jobs__.size();
         std::vector<Band_job> jobs;
         jobs.reserve(jobs__.size());
         for (auto const& e : jobs__) {
+            entry.flops += 2 * fft_flops(e.box) * e.nspin * e.nvec;
             jobs.push_back({e.box,
                             e.ngk,
                             e.nvec,
@@ -2055,11 +2171,12 @@ class Backend_cuda : public Backend
     void
     add_density(std::vector<Density_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::density, jobs__.size());
         stats_.num_jobs += jobs__.size();
         std::vector<Band_job> jobs;
         jobs.reserve(jobs__.size());
         for (auto const& e : jobs__) {
+            entry.flops += fft_flops(e.box) * e.nspin * e.nvec;
             if (static_cast<int>(e.weight.size()) < e.nvec) {
                 throw std::invalid_argument("stacked engine: not enough weights for the density");
             }
@@ -2179,6 +2296,10 @@ class Backend_cuda : public Backend
                 gemm_native_kernel<Gemm_kernel<32, 32, 64>>(jobs__);
                 break;
             }
+            case 6: {
+                gemm_native_kernel<Gemm_kernel<32, 32, 32, 4, 4, false>>(jobs__);
+                break;
+            }
             default: {
                 gemm_native_kernel<Gemm_kernel<>>(jobs__);
             }
@@ -2262,7 +2383,7 @@ class Backend_cuda : public Backend
     void
     gemm(std::vector<Gemm_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, !jobs__.empty() && jobs__[0].op_a == 'C' ? work_t::overlap : work_t::rotate, jobs__.size());
         stats_.num_jobs += jobs__.size();
 
         std::vector<Gemm_job const*> library;
@@ -2284,6 +2405,7 @@ class Backend_cuda : public Backend
                 continue;
             }
             bool const empty = (e.k == 0 || e.alpha == complex_t(0, 0));
+            entry.flops += empty ? 0 : 8.0 * e.m * e.n * e.k;
             if (!empty) {
                 check_matrix(e.a, e.lda, ca ? e.k : e.m, ca ? e.m : e.k, "matrix A");
                 check_matrix(e.b, e.ldb, cb ? e.n : e.k, cb ? e.k : e.n, "matrix B");
@@ -2307,13 +2429,14 @@ class Backend_cuda : public Backend
     void
     potrf(std::vector<Potrf_job>& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::potrf, jobs__.size());
         stats_.num_jobs += jobs__.size();
         /* largest first: the launch for a panel takes only those that still have it */
         std::vector<int> list;
         for (size_t i = 0; i < jobs__.size(); i++) {
             jobs__[i].info = 0;
             check_matrix(jobs__[i].a, jobs__[i].lda, jobs__[i].n, jobs__[i].n, "matrix of potrf");
+            entry.flops += 4.0 / 3 * jobs__[i].n * jobs__[i].n * jobs__[i].n;
             if (jobs__[i].n > 0) {
                 list.push_back(static_cast<int>(i));
             }
@@ -2361,11 +2484,12 @@ class Backend_cuda : public Backend
     void
     trsm(std::vector<Trsm_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::trsm, jobs__.size());
         stats_.num_jobs += jobs__.size();
         int n{0};
         for (auto const& e : jobs__) {
             check_matrix(e.b, e.ldb, e.m, e.n, "matrix B of trsm");
+            entry.flops += 4.0 * e.m * e.n * e.n;
             if (e.m && e.n) {
                 check_matrix(e.u, e.ldu, e.n, e.n, "matrix U of trsm");
                 n++;
@@ -2394,7 +2518,7 @@ class Backend_cuda : public Backend
     void
     heevd(std::vector<Heevd_job>& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::heevd, jobs__.size());
         stats_.num_jobs += jobs__.size();
         std::vector<int> list;
         for (size_t i = 0; i < jobs__.size(); i++) {
@@ -2404,6 +2528,8 @@ class Backend_cuda : public Backend
             e.num_repeated = 0;
             e.message.clear();
             e.eval.assign(e.n, 0.0);
+            /* reduction 16/3, solution about 4, transformation 8 */
+            entry.flops += 17.0 * e.n * e.n * e.n;
             if (e.n > 0) {
                 list.push_back(static_cast<int>(i));
             }
@@ -2411,7 +2537,9 @@ class Backend_cuda : public Backend
         std::vector<int> status(jobs__.size(), eig_ok);
         std::vector<int> info(jobs__.size(), 0);
         run_eig(jobs__, list, false, status, info);
-        /* second chance for jobs which the batched solver could not do: one by one with the standard solver */
+        /* Second chance for jobs which the batched solver could not do: one by one, with rows and columns in reversed
+           order. The solvers of the library fail for the same matrices (degenerate levels of crystals with high symmetry),
+           again and again, but eight of eight such matrices were solved when their order was reversed. */
         std::vector<int> again;
         for (int i : list) {
             if (status[i] == eig_failed) {
@@ -2450,7 +2578,7 @@ class Backend_cuda : public Backend
     void
     residuals(std::vector<Residual_job>& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::residuals, jobs__.size());
         stats_.num_jobs += jobs__.size();
         int n{0};
         int64_t num_col{0};
@@ -2519,7 +2647,7 @@ class Backend_cuda : public Backend
     void
     copy(std::vector<Copy_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::copy, jobs__.size());
         stats_.num_jobs += jobs__.size();
         int n{0};
         int64_t num_col{0};
@@ -2565,7 +2693,7 @@ class Backend_cuda : public Backend
     void
     make_projectors(std::vector<Projector_job> const& jobs__) override
     {
-        Entry entry(*this);
+        Entry entry(*this, work_t::projectors, jobs__.size());
         stats_.num_jobs += jobs__.size();
         int n{0};
         int64_t num_col{0};

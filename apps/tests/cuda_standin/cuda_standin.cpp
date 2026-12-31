@@ -9,6 +9,7 @@
 /* TEST ONLY. Stand-in for a header of the CUDA toolkit, see README.md in this folder. */
 
 #include <atomic>
+#include <chrono>
 #include <complex>
 #include <cstdio>
 #include <deque>
@@ -40,6 +41,8 @@ struct Event
     int64_t recorded{0};
     int64_t done{0};
     Stream* stream{nullptr};
+    bool timing{true};
+    std::chrono::steady_clock::time_point time;
 };
 
 struct Stream
@@ -491,9 +494,10 @@ cudaStreamSynchronize(cudaStream_t stream)
 }
 
 cudaError_t
-cudaEventCreateWithFlags(cudaEvent_t* event, unsigned)
+cudaEventCreateWithFlags(cudaEvent_t* event, unsigned flags)
 {
-    *event = new Event;
+    *event           = new Event;
+    (*event)->timing = !(flags & cudaEventDisableTiming);
     return cudaSuccess;
 }
 
@@ -510,7 +514,10 @@ cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
     STANDIN_LOCK;
     event->stream      = stream;
     int64_t const mark = ++event->recorded;
-    stream->push([event, mark]() { event->done = mark; });
+    stream->push([event, mark]() {
+        event->done = mark;
+        event->time = std::chrono::steady_clock::now();
+    });
     return cudaSuccess;
 }
 
@@ -530,6 +537,20 @@ cudaEventSynchronize(cudaEvent_t event)
         run_until(event->stream, [&]() { return event->done == event->recorded; });
     }
     return result();
+}
+
+cudaError_t
+cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end)
+{
+    STANDIN_LOCK;
+    if (!start->timing || !end->timing || !start->recorded || !end->recorded) {
+        return failed(cudaErrorInvalidResourceHandle);
+    }
+    if (start->done < start->recorded || end->done < end->recorded) {
+        return failed(cudaErrorNotReady);
+    }
+    *ms = std::chrono::duration<float, std::milli>(end->time - start->time).count();
+    return cudaSuccess;
 }
 
 cudaError_t

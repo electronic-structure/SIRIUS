@@ -32,6 +32,7 @@ enum cudaError_t
     cudaErrorInvalidValue         = 1,
     cudaErrorMemoryAllocation     = 2,
     cudaErrorInvalidConfiguration = 9,
+    cudaErrorInvalidResourceHandle = 400,
     cudaErrorNotReady             = 600,
     cudaErrorUnknown              = 999
 };
@@ -50,6 +51,7 @@ enum cudaDeviceAttr
 };
 
 #define cudaStreamNonBlocking 0x01
+#define cudaEventDefault 0x00
 #define cudaEventDisableTiming 0x02
 
 namespace cuda_standin {
@@ -113,6 +115,8 @@ cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t);
 cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned);
 cudaError_t cudaEventQuery(cudaEvent_t);
 cudaError_t cudaEventSynchronize(cudaEvent_t);
+cudaError_t
+cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end);
 
 namespace cuda_standin {
 

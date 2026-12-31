@@ -35,14 +35,19 @@ have_cuda_device() noexcept;
  *  - SIRIUS_STACKED_FFT: native (default: whole planes in shared memory if they fit), planes, lines, cufft or
  *    planes_general (planes without the short kernels of gpu/fft_plane.hpp, for comparison: the same operations, the
  *    last digits can differ);
+ *  - SIRIUS_STACKED_FFT_ROWS: distance of the rows of a plane in shared memory: 1 - odd (default), 2 or 4 - this number
+ *    modulo 8. Then 2 or 4 threads want the same bank at once, for a measurement of what the shared memory costs;
  *  - SIRIUS_STACKED_GEMM: auto (default: our kernel for small products, cuBLAS one by one for large ones), native,
  *    cublas or cublas_batched (the results may then depend on the other jobs in the same call);
  *  - SIRIUS_STACKED_GEMM_LARGE: from how many million operations on a product is large (default: 100);
  *  - SIRIUS_STACKED_GEMM_STREAMS: number of CUDA streams for the large products of one call (default: 4);
  *  - SIRIUS_STACKED_GEMM_TILE: tile of the result and terms of the sum per step in our kernel: 32x32x32 (default),
- *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16 or 32x32x64;
+ *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16, 32x32x64 or 32x32x32simple (elements in the plain order, for comparison:
+ *    the same results, but the banks of the shared memory are in the way);
  *  - SIRIUS_STACKED_EIG: auto (default: by size, batched from 33 to 1536), jacobi, batched or single;
  *  - SIRIUS_STACKED_CHECK: 1 - check that all pointers belong to live allocations and fill new memory with NaN;
+ *  - SIRIUS_STACKED_TIMES: 0 - do not measure the time of each kind of calls on the device (Backend_stats::work), which
+ *    needs two events for each call;
  *  - SIRIUS_STACKED_PROFILE: 1 - print the time of each kernel at the end. The device is emptied before and after each
  *    launch, the program gets slower.
  */
