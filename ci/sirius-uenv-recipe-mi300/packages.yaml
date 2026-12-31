@@ -1,0 +1,4 @@
+packages:
+  # from prgenv-gnu 7.14.0, otherwise there are two different llvm-amdgpu
+  openssl:
+    require: ["certs=system"]

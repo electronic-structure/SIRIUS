@@ -20,14 +20,14 @@ spack -e ./spack-env config add 'include:[/user-environment/config]'
 
 spack -e ./spack-env config add "packages:all:variants:[amdgpu_target=${ROCM_ARCH},amdgpu_target_sram_ecc=${ROCM_ARCH},+rocm]"
 # TODO: update once this is has changed upstream
-# spack -e ./spack-env config add "packages:all:providers:mpi:[cray-mpich@9.1.0+rocm]"
+# spack -e ./spack-env config add "packages:all:providers:mpi:[cray-mpich@9.2.1+rocm]"
 
 spack -e ./spack-env add $SPEC
 # pytest is needed to run the python module tests (ctest -L python)
 if [[ "$SPEC" == *+python* ]]; then
   spack -e ./spack-env add py-pytest
 fi
-spack -e ./spack-env add cray-mpich@9.1.0+rocm
+spack -e ./spack-env add cray-mpich@9.2.1+rocm
 
 # build sirius from source
 spack -e ./spack-env develop -p $srcdir sirius@develop

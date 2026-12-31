@@ -1,10 +1,10 @@
 name: sirius-uenv-base
-version: 2
+version: 3
 spack:
   commit: releases/v1.2
   repo: https://github.com/spack/spack.git
   packages:
     repo: https://github.com/spack/spack-packages.git
-    commit: 3f6d9c00753d7c2502b03a1add21b02a97a00061 # 27 December 2026
+    commit: a6b5387159a9bebc4a22bd2a9f4a4f177e8caa3f # develop on 2026-12-31, as prgenv-gnu 7.14.0 with gcc 16
 store: /user-environment
 description: SIRIUS dependencies for SIRIUS CI
