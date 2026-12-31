@@ -126,8 +126,9 @@ Potential::generate_PAW_effective_potential(Density const& density)
     paw_hartree_total_energy_ = 0.0;
 
     /* calculate xc and hartree for atoms */
-    bool const find_equivalent = ctx_.use_symmetry() && comm_.size() == 1 && ctx_.num_mag_dims() != 3 &&
-                                 ctx_.cfg().settings().sht_coverage() == 0 && !ctx_.cb().external_xc_;
+    bool const find_equivalent = use_equivalent_points_ && ctx_.use_symmetry() && comm_.size() == 1 &&
+                                 ctx_.num_mag_dims() != 3 && ctx_.cfg().settings().sht_coverage() == 0 &&
+                                 !ctx_.cb().external_xc_;
     /* atoms for which the potential was computed and their Hartree energies */
     std::vector<std::pair<int, double>> done;
     /* Take the potential from an equivalent atom: XC on the angular grid is the most expensive part. */

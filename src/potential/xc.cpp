@@ -886,7 +886,7 @@ Potential::xc_rg_blocks(Density const& density__)
     };
 
     /* functionals are the most expensive part: for a symmetric density take one point of each group of equivalent points */
-    auto const* table = ctx_.symmetry_rg_table();
+    auto const* table = use_equivalent_points_ ? ctx_.symmetry_rg_table() : nullptr;
     mdarray<double, 2> rho_g;
     if (table) {
         if (!gga) {

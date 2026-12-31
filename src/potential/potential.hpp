@@ -142,6 +142,9 @@ class Potential : public Field4D
     /// Contribution to D-operator matrix from the PAW atoms.
     std::vector<mdarray<double, 3>> d_mtrx_paw_;
 
+    /// See use_equivalent_points().
+    bool use_equivalent_points_{true};
+
     mdarray<double, 2> aux_bf_;
 
     /// Hubbard potential correction operator.
@@ -588,6 +591,14 @@ class Potential : public Field4D
      */
     void
     generate_d_mtrx(bool symmetric__ = false);
+
+    /// Compute equal values at symmetry-equivalent points, atoms and G-vectors only once (default) or all of them.
+    /** The result is the same up to round-off; the full computation is a reference for tests. */
+    inline void
+    use_equivalent_points(bool value__)
+    {
+        use_equivalent_points_ = value__;
+    }
 
     void
     check_potential_continuity_at_mt();

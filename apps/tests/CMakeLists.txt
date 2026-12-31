@@ -15,6 +15,11 @@ endforeach()
 
 add_test(NAME "test_eigen" COMMAND "test_eigen")
 add_test(NAME "test_xc_pbe" COMMAND "test_xc_pbe")
+# cubic with PAW, antiferromagnetic with 12 operations, trigonal
+foreach(_t test04 test25 test27)
+  add_test(NAME "test_symmetric_sums_${_t}" COMMAND "test_symmetric_sums"
+           WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/verification/${_t}")
+endforeach()
 add_test(NAME "test_stacked_backend_cpu" COMMAND "test_stacked_backend" "--backend=cpu")
 if(SIRIUS_USE_CUDA)
   add_test(NAME "test_stacked_backend_cuda" COMMAND "test_stacked_backend" "--backend=cuda")
