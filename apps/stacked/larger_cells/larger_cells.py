@@ -1108,6 +1108,7 @@ def sizes_table(work):
           "  their part without crystals, half of it is in the error, and 0.7 of the difference to the run in another order\n"
           "  sirius.scf: from the begin of the first to the end of the last SCF iteration, without the start of the program; error: spread of\n"
           "  the processes, and half of the time in which not all of them work\n"
+          "  no error has the deviation of the machine from run to run, only sirius.stream with a second run shows it\n"
           "  SCF runs: sirius.stream while the GPU works; sirius.scf with start, forces and stress\n"
           "  use: a kernel is on the GPU, it can be a small one (nvidia-smi); SM active, FP64 active and use of the memory are in the\n"
           "  table of the GPU Saturation Scorer under the same names; J: energy of the GPU\n"
