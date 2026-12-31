@@ -39,8 +39,8 @@ CLASSES = {"small": ((2, 8, 4, 8, 8), (9, 16, 4, 8, 8)), "large": ((17, 23, 4, 4
 # calculate these crystals with a coarser grid, which has 1/4 to 1/8 of the k-points; what else is large in them stays
 GRIDS = {"CrRh2Se4": [6, 6, 4], "F8Mg2Sr2": [6, 6, 4], "Al8Mn4Sc": [5, 5, 4], "Cr2Mn2O12Y4": [4, 4, 3],
          "In8Lu10Ni4": [3, 2, 6]}
-# the list of a class once more with other options, if there is time: idle host cores work for the crystals, open stack
-OTHERS = (("stream_cores", "--omp_threads=0", ("24-60", "17-23", "09-16")), ("stream_open", "--open_stack=yes", ("09-16", "24-60")))
+# the list of a class once more with other options, if there is time: one host thread for each crystal, open stack
+OTHERS = (("stream_cores", "--omp_threads=1", ("24-60", "17-23", "09-16")), ("stream_open", "--open_stack=yes", ("09-16", "24-60")))
 # crystals of the run "whole": up to convergence with forces and stress. They are small and converge in both programs in about
 # 20 SCF iterations, others would need too much time
 WHOLE = ("Al2O8P2", "Au4Br4", "CsCu3O2")
@@ -316,7 +316,7 @@ def stream(gpu, folder, jobs, seconds, options=()):
     with open(os.path.join(folder, "in.jsonl"), "w") as f:
         for d in jobs:
             f.write(json.dumps(d) + "\n")
-    info = {"seconds": seconds, "cores": len(gpu.cores)}
+    info = {"seconds": seconds, "cores": len(gpu.cores), "options": " ".join(options)}
     gpu.clear_host()
     name = "larger cells: " + os.path.relpath(folder, gpu.work).replace("/", " ")
     if "sizes" not in name:
@@ -441,6 +441,13 @@ class Plan:
         return max(1, r)
 
 
+def one_thread():
+    """True if a crystal in sirius.stream has only one host thread without --omp_threads"""
+    p = subprocess.run(shlex.split(os.environ.get("LAUNCH", "")) + [os.environ["SIRIUS_STREAM"], "--help"], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, universal_newlines=True)
+    return bool(re.search(r"--omp_threads=N[^-]*\(default:? 1\)", p.stdout))
+
+
 def run_sizes(gpu, name, jobs, seconds):
     """The same work in all programs: each crystal makes a fixed number of SCF iterations. For each class
     - each crystal alone in several sirius.scf, which all calculate it at the same time, and in one,
@@ -522,6 +529,8 @@ def run_sizes(gpu, name, jobs, seconds):
             random.Random(2).shuffle(todo)
             again[name] = (todo, mixture(name, todo, "stream", limit))
     for key, option, names in OTHERS:
+        if key == "stream_cores" and one_thread():
+            option = "--omp_threads=0"  # what is not the default: idle cores work for the crystals
         for name in names:
             todo, t = again.get(name, ((), 0))
             if todo and gpu.stopped != "stopped" and plan.end - time.time() > 1.2 * t + 5:
@@ -888,7 +897,7 @@ CALLS = re.compile(r"^(apply_local|add_density|gemm A\^H B|gemm A z|potrf|trsm|h
                    r"\s+([\d.]+)\s+([\d.]+)%", re.M)
 
 
-# stages of the SCF iterations on the host in sirius.stream; each crystal has one thread in them, and the others wait for it
+# stages of the SCF iterations on the host in sirius.stream
 ITERATION = ("potential", "mixer", "density_host", "hamiltonian", "occupancies")
 
 
@@ -901,7 +910,7 @@ def parts_of(rows, times):
     for t0, t1 in zip(times[:-1], times[1:]):
         x, y = at(t0), at(t1)
         d = y[0] - x[0]
-        r.append((t1 - t0, 100 * (y[5] - x[5]) / d, (y[7] - x[7]) / d, y[4] - x[4]) if d > 0 else (t1 - t0, None, None, 0))
+        r.append((t1 - t0, min(100, 100 * (y[5] - x[5]) / d), (y[7] - x[7]) / d, y[4] - x[4]) if d > 0 else (t1 - t0, None, None, 0))
     return r
 
 
@@ -915,7 +924,10 @@ def seconds_of(done):
 
     def total(*names):
         return sum(x["timings"].get(k, 0) for x in done for k in names)
-    return {"host": [(k, total(k) / its) for k in ITERATION], "device": total("device_bands", "device_density") / its,
+    # mean number of threads in the work on the host, if the program writes it
+    host = [x["host"] for x in done if isinstance(x.get("host"), dict) and x["host"].get("seconds")]
+    threads = sum(x["seconds"] * x["threads"] for x in host) / sum(x["seconds"] for x in host) if host else None
+    return {"threads": threads, "host": [(k, total(k) / its) for k in ITERATION], "device": total("device_bands", "device_density") / its,
             "wait": total("wait_device") / its, "queue": total("wait_host") / its, "setup": total("setup") / len(done),
             "forces": total("forces", "stress") / len(done), "all": total("total") / len(done),
             "other": total("result", "finish", "device_open", "device_fetch", "device_close") / len(done)}
@@ -1086,17 +1098,17 @@ def times_table(times):
         print("%-5s %-24s %8.1f" % (name, program, x["window"][0]) + "".join(
             " | %7.1f %6s %6s %6i" % (p[0], text(p[1], "%.0f"), text(p[2], "%.1f"), p[3]) for p in x["parts"]) +
             " | %s" % text(x["steady"], "%.3f"))
-    print("\nSeconds of one crystal in sirius.stream, average. For each SCF iteration: stages on the host, one thread for each crystal if\n"
-          "--omp_threads is not given; device: its stack is on the device; waiting for the device thread and for a host thread, also before\n"
-          "the first and after the last iteration. Once: set-up, forces and stress, others (first and last copies, output)")
-    print("%-5s %-24s" % ("atoms", "") + "".join(" %11s" % k for k in ITERATION) + " | %8s %8s %8s %8s | %8s %8s %8s | %8s %8s" % (
-        "host", "device", "waiting", "threads", "set-up", "forces", "others", "all", "set-up %"))
+    print("\nSeconds of one crystal in sirius.stream, average. For each SCF iteration: stages on the host, one thread for each crystal with\n"
+          "--omp_threads=1, threads: mean number of them; device: its stack is on the device; waiting: for the device thread, queue: for a\n"
+          "host thread, both also before the first and after the last iteration. Once: set-up, forces and stress, others (first and last copies, output)")
+    print("%-5s %-24s" % ("atoms", "") + "".join(" %11s" % k for k in ITERATION) + " | %8s %8s %8s %8s %8s | %8s %8s %8s | %8s %8s" % (
+        "host", "threads", "device", "waiting", "queue", "set-up", "forces", "others", "all", "set-up %"))
     for name, program, x in times:
         t = x["crystal"]
         if t:
             print("%-5s %-24s" % (name, program) + "".join(" %11.3f" % v for _, v in t["host"]) +
-                  " | %8.3f %8.3f %8.3f %8.3f | %8.2f %8.2f %8.2f | %8.1f %8.0f" % (
-                      sum(v for _, v in t["host"]), t["device"], t["wait"], t["queue"], t["setup"], t["forces"], t["other"], t["all"],
+                  " | %8.3f %8s %8.3f %8.3f %8.3f | %8.2f %8.2f %8.2f | %8.1f %8.0f" % (
+                      sum(v for _, v in t["host"]), text(t["threads"], "%.1f"), t["device"], t["wait"], t["queue"], t["setup"], t["forces"], t["other"], t["all"],
                       100 * t["setup"] / t["all"] if t["all"] else 0))
 
 
@@ -1225,8 +1237,9 @@ def sizes_table(work):
         steps = {k: s["steps"].get(k, 0) for k in used}
         total = float(sum(steps.values())) or 1.0
         rows, error = [], s["error"]
-        for key, program in (("stream", "sirius.stream"),) + tuple((k, "  " + o[2:]) for k, o, _ in OTHERS):
+        for key in c["all"]:
             x = c["all"][key]
+            program = "sirius.stream" if key == "stream" else "  " + x["info"]["options"][2:] if x else ""
             if x and x["per"]:
                 hour = None if x["cut"] else 3600 / (x["per"] * x["its"] / x["num"])
                 rows.append([program, x["per"], x["error"], hour, x["use"], x["power"],
@@ -1238,7 +1251,7 @@ def sizes_table(work):
                 if x["calls"]:
                     calls.append((name, program.strip(), x["calls"]))
                 times.append((name, program.strip(), x))
-        for key, option, _ in OTHERS:
+        for key, _, _ in OTHERS:
             if not c["all"][key]:
                 continue
             a, b = ({x["id"]: x for x in read("%s/%s/%s/out.jsonl" % (base, name, y))} for y in ("stream", key))
@@ -1246,7 +1259,7 @@ def sizes_table(work):
             d = {k: abs(a[k]["energy"] - b[k]["energy"]) for k in same}
             bad = sorted((k for k in same if d[k] > LIMITS[0]), key=lambda k: -d[k])
             note.append("%s atoms, %s: %i crystals with the same number of SCF iterations, largest difference of the energy "
-                        "%.1e Ha%s" % (name, option[2:], len(same), max(d.values()) if d else 0,
+                        "%.1e Ha%s" % (name, c["all"][key]["info"]["options"][2:], len(same), max(d.values()) if d else 0,
                                        ", above %.0e: %s" % (LIMITS[0], ", ".join("%s %.1e" % (k, d[k]) for k in bad)) if bad else ""))
         stacks = sum(n * c["stack"][k]["per"] for k, n in steps.items()) / total
         rows[0][6] += "; %.3f from the lists of one crystal" % stacks

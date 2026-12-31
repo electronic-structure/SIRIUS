@@ -33,7 +33,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
   GH200_STREAM_OPTIONS  more options for sirius.stream in the long runs and in the comparison, for example
                         \"--stacks=3 --max_active=1024\" (default: none)
-  GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 19)
+  GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 22)
   GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)
   GH200_SIZES_MINUTES   time for part 1 (default: 29)
@@ -56,7 +56,7 @@ for a in "$@"; do
 done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
-part_minutes="${GH200_PART_MINUTES:-19}"
+part_minutes="${GH200_PART_MINUTES:-22}"
 large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
 # of part 1 and part 2
 large_minutes=("${GH200_SIZES_MINUTES:-29}" "${GH200_LARGE_MINUTES:-31}")
