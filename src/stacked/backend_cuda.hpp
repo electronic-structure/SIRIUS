@@ -45,6 +45,11 @@ have_cuda_device() noexcept;
  *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16, 32x32x64 or 32x32x32simple (elements in the plain order, for comparison:
  *    the same results, but the banks of the shared memory are in the way);
  *  - SIRIUS_STACKED_EIG: auto (default: by size, batched from 33 to 1536), jacobi, batched or single;
+ *  - SIRIUS_STACKED_EIG_MERGE: 1 (default) - matrices of different size are padded to one size and solved together if
+ *    this is faster. The last digits of a result then depend on the other matrices in the same call. 0 - only matrices
+ *    which have nearly the same size, as before;
+ *  - SIRIUS_STACKED_PRIORITY: 1 - the eigen-solver and potrf, which make many small launches one after the other, use a
+ *    CUDA stream of high priority. Their kernels then go before the large ones of the other stacks. Default: 0;
  *  - SIRIUS_STACKED_CHECK: 1 - check that all pointers belong to live allocations and fill new memory with NaN;
  *  - SIRIUS_STACKED_TIMES: 0 - do not measure the time of each kind of calls on the device (Backend_stats::work), which
  *    needs two events for each call;

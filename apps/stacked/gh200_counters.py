@@ -49,6 +49,23 @@ def find_ncu():
     return next((n for n in names if n and os.access(n, os.X_OK)), None)
 
 
+def existing(ncu, metrics, folder):
+    """Not every GPU and version of ncu has all metrics, and one unknown name stops the measurement."""
+    try:
+        out = subprocess.run(shlex.split(os.environ.get("LAUNCH", "")) + [ncu, "--query-metrics"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=30, env=dict(os.environ, HOME=folder, TMPDIR=folder))
+        words = set(re.findall(r"[a-z0-9]\w*__\w+", out.stdout.decode(errors="replace")))
+    except (OSError, subprocess.TimeoutExpired):
+        words = set()
+    # the names in this list have no .sum, .avg or .ratio at the end
+    good = [m for m in metrics if m.split(".")[0] in words]
+    if not good:
+        return metrics
+    if len(good) < len(metrics):
+        print("not on this GPU: " + ", ".join(m for m in metrics if m not in good))
+    return good
+
+
 def number(row, name):
     try:
         return float(row[name].replace(",", ""))
@@ -90,7 +107,7 @@ def run_ncu(ncu, options, test, env, folder, limit):
     if os.path.exists(out):
         os.remove(out)
     command = shlex.split(os.environ.get("LAUNCH", "")) + [
-        ncu, "--csv", "--page", "raw", "--print-fp", "--print-units", "base", "--print-metric-name", "name"]
+        ncu, "--csv", "--page", "raw", "--print-fp", "--print-units", "base"]
     command += [out if x == "OUT" else x for x in options] + test
     code = None
     with open(text, "w") as f:
@@ -117,7 +134,7 @@ def main():
         print("no counters: ncu is not in this installation of CUDA")
         return
     end = time.time() + seconds
-    metrics = ["--metrics", ",".join(list(METRICS.values()) + [STALL_METRIC % k for k in STALLS])]
+    metrics = ["--metrics", ",".join(existing(ncu, list(METRICS.values()) + [STALL_METRIC % k for k in STALLS], folder))]
     # The first way measures only our kernels, each once for each size of a launch. If it finds nothing, the second one takes
     # the first launches of the program, whatever they are, and writes to the screen instead of a file.
     ways = [["--log-file", "OUT", "--kernel-name-base", "demangled", "--kernel-name", "regex:" + KERNELS, "--filter-mode",

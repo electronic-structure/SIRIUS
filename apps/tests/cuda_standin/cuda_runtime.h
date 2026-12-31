@@ -106,6 +106,8 @@ cudaError_t
 cudaMemsetAsync(void*, int, size_t, cudaStream_t);
 cudaError_t
 cudaStreamCreateWithFlags(cudaStream_t*, unsigned);
+cudaError_t
+cudaStreamCreateWithPriority(cudaStream_t*, unsigned, int);
 cudaError_t cudaStreamDestroy(cudaStream_t);
 cudaError_t cudaStreamSynchronize(cudaStream_t);
 cudaError_t

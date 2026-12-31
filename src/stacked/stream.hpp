@@ -47,6 +47,9 @@ struct Stream_options
      *  than such a share waits until the device is empty, then there is one stack for the rest of the run.
      *  Two were 22% faster than one on a GH200 (512 crystals of 1 to 5 atoms, 72 host threads). */
     int num_stacks{2};
+    /// Each device thread gets a core of its own, and there are as many workers less.
+    /** Not measured yet. */
+    bool reserve_cores{false};
     /// Upper limit for the number of crystals on the device; the memory of the device or of the host can be the limit before.
     /** On a GH200 512 were 18% faster than 256 with one stack; 1024 were 3% faster than 512 with two stacks. */
     int max_active{512};
@@ -123,6 +126,8 @@ struct Stream_stats
     double united{0};
     double device_idle{0};
     double device_busy{0};
+    /* seconds in which a device thread was ready to go on, but another thread had its core */
+    double device_no_core{0};
     double wall{0};
     int max_active{0};
     /* how often free memory was given back because it was short */

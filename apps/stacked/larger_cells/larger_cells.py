@@ -513,8 +513,12 @@ def run_sizes(gpu, name, jobs, seconds):
             # random, because a list of a real project has no order
             random.Random(2).shuffle(todo)
             again.append((name, todo, mixture(name, todo, "stream", limit)))
-    for key, options in (("stream_2", ()), ("stream_1", ("--stacks=1",)), ("stream_open", ("--open_stack=yes",))):
+    # one stack for the large cells comes first: do many small launches of one stack wait for the large kernels of the other?
+    for key, options, some in (("stream_1", ("--stacks=1",), ("24-60",)), ("stream_2", (), ()),
+                               ("stream_1", ("--stacks=1",), ()), ("stream_open", ("--open_stack=yes",), ())):
         for name, todo, t in again:
+            if some and name not in some or os.path.exists(os.path.join(gpu.work, "sizes", name, key)):
+                continue
             if (key != "stream_open" or name in OPEN) and gpu.stopped != "stopped" and plan.end - time.time() > 1.4 * t + 5:
                 # another order: it shows the error together with the first run
                 mixture(name, todo[::-1] if key == "stream_2" else todo, key, plan.end - time.time() - 3, *options)
@@ -848,6 +852,13 @@ CALLS = re.compile(r"^(apply_local|add_density|gemm A\^H B|gemm A z|potrf|trsm|h
                    r"\s+([\d.]+)\s+([\d.]+)%", re.M)
 
 
+# batches of the eigen-solver: size of the matrices, calls, matrices
+BATCHES = re.compile(r"^  n up to (\w+)\s+(\d+) calls\s+(\d+) matrices", re.M)
+EIG_SECONDS = re.compile(r"^eigen-solver, seconds of the device threads: ([\d.]+) in .*, ([\d.]+) in calls of the library, "
+                         r"([\d.]+) in waiting", re.M)
+NO_CORE = re.compile(r"ready but without a core ([\d.]+)")
+
+
 def work_stream(folder):
     """a list of crystals in sirius.stream, each with a fixed number of SCF iterations. per: seconds of the device for one
     iteration, all seconds from the first to the last work of the device divided by all iterations. In them are
@@ -881,7 +892,10 @@ def work_stream(folder):
         lost += max(0.0, b - t) * (1 - rows[-1][1] / once)
         r.update({"per": (b - a) / its, "its": its, "window": (a, b), "start": full[0] - a, "tail": b - full[-1], "lost": lost,
                   "error": 0.5 * lost / (b - a), "busy": 100 * rows[-1][5] / (b - a), "once": once, "device": rows[-1][9],
-                  "host": rows[-1][11], "calls": [(m.group(1), float(m.group(2)) / its) for m in CALLS.finditer(log)]})
+                  "host": rows[-1][11], "calls": [(m.group(1), float(m.group(2)) / its) for m in CALLS.finditer(log)],
+                  "batches": [(m.group(1), int(m.group(2)) / its, int(m.group(3)) / its) for m in BATCHES.finditer(log)],
+                  "eig": [float(x) / its for m in EIG_SECONDS.finditer(log) for x in m.groups()],
+                  "no_core": sum(float(x) for x in NO_CORE.findall(log)) / its})
     return r
 
 
@@ -995,7 +1009,7 @@ def ratio(a, b, *errors):
 
 
 def sizes_table(work):
-    base, code, note, calls, measured = os.path.join(work, "sizes"), 0, [], [], 0
+    base, code, note, calls, batches, measured = os.path.join(work, "sizes"), 0, [], [], [], 0
     names = sorted(os.listdir(base))
     data = {}
     for name in names:
@@ -1080,6 +1094,8 @@ def sizes_table(work):
                              ("; NOT FINISHED" if x["cut"] else ""), x["info"]["host"]])
                 if x["calls"]:
                     calls.append((name, program.strip(), x["calls"]))
+                if x["batches"]:
+                    batches.append((name, program.strip(), x))
         if s["calls"] and one and one["calls"] and not s["cut"] and not one["cut"]:
             # the same work: 1 if calls of two stacks at once do not slow each other down, 2 if they gain nothing
             b = dict(one["calls"])
@@ -1136,6 +1152,16 @@ def sizes_table(work):
         print("%-5s %-24s" % ("atoms", "") + "".join(" %11s" % k for k in kinds))
         for name, program, x in calls:
             print("%-5s %-24s" % (name, program) + "".join(" %11s" % text(dict(x).get(k), "%.4f") for k in kinds))
+    if batches:
+        sizes = [k for k in ("32", "128", "256", "512", "1024", "any") if any(k == y[0] for _, _, x in batches for y in x["batches"])]
+        print("\nEigen-solver for one SCF iteration: matrices / calls of the library by the size after padding, up to n; then seconds of\n"
+              "the device threads: questions for the work space, calls of the library, waiting; last: ready to run, but without a core")
+        print("%-5s %-24s" % ("atoms", "") + "".join(" %15s" % ("n %s" % k) for k in sizes) + " %10s %8s %8s %8s" % (
+            "questions", "calls", "waiting", "no core"))
+        for name, program, x in batches:
+            b = {k: "%.1f / %.2f" % (m, c) for k, c, m in x["batches"]}
+            print("%-5s %-24s" % (name, program) + "".join(" %15s" % b.get(k, "-") for k in sizes) + " %10s %8s %8s %8.4f" % (
+                tuple("%.4f" % y for y in x["eig"]) + (x["no_core"],) if len(x["eig"]) == 3 else ("-", "-", "-", x["no_core"])))
     for x in note:
         print(x)
     if not measured:

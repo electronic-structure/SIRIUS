@@ -172,6 +172,8 @@ class Stream
     struct Lane
     {
         int index{0};
+        /* core of the device thread if it has one of its own */
+        int core{0};
         std::unique_ptr<Backend> backend;
         /* copy after the last stage, for the other threads; it includes the work of earlier backends */
         Backend_stats stats;
@@ -191,6 +193,10 @@ class Stream
     };
 
     Stream_options const& options_;
+    /* smaller than in the options if the device threads have their own cores */
+    int num_workers_{1};
+    bool cores_{false};
+    cpu_set_t worker_cores_;
     std::function<bool(Job&)> next_job_;
     std::function<void(Crystal const&)> done_;
     std::function<void(Crystal const&)> dropped_;
@@ -510,8 +516,8 @@ class Stream
             num_ready += ready_for_host_locked(e, room);
         }
         /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
-        int const part = options_.num_workers / std::max(1, num_active_);
-        int const free = (options_.num_workers - num_cores_used_) / num_ready;
+        int const part = num_workers_ / std::max(1, num_active_);
+        int const free = (num_workers_ - num_cores_used_) / num_ready;
         return std::max(1, std::min({part, free, 16}));
     }
 
@@ -710,11 +716,11 @@ class Stream
         int waiting = num_waiting_locked() + num_reading_;
         if (!stack_) {
             /* nobody else can feed a worker, but do not start more crystals than workers */
-            return static_cast<int>(items_.size()) + num_reading_ < options_.num_workers;
+            return static_cast<int>(items_.size()) + num_reading_ < num_workers_;
         }
         /* a few crystals must be ready to replace those which leave */
-        int ahead = std::max(options_.num_workers, num_active_ / 8);
-        return waiting < ahead && (num_active_ < options_.max_active || waiting < options_.num_workers);
+        int ahead = std::max(num_workers_, num_active_ / 8);
+        return waiting < ahead && (num_active_ < options_.max_active || waiting < num_workers_);
     }
 
     void
@@ -852,6 +858,10 @@ class Stream
     void
     worker()
     {
+        if (cores_) {
+            /* its OpenMP threads inherit this */
+            sched_setaffinity(0, sizeof(worker_cores_), &worker_cores_);
+        }
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
         power::Profile::enabled() = false;
@@ -1012,10 +1022,50 @@ class Stream
         std::fflush(stdout);
     }
 
+    /// Seconds in which this thread was ready to run but had no core; 0 if the kernel does not count them.
+    static double
+    seconds_without_core()
+    {
+        std::ifstream f("/proc/thread-self/schedstat");
+        double run{0};
+        double wait{0};
+        return f >> run >> wait ? 1e-9 * wait : 0;
+    }
+
+    /// Choose the cores of the device threads: the last ones which this process may use.
+    void
+    divide_cores()
+    {
+        if (!options_.reserve_cores || !stack_ || options_.num_device_threads > 1 ||
+            sched_getaffinity(0, sizeof(cpu_set_t), &worker_cores_)) {
+            return;
+        }
+        int const num = CPU_COUNT(&worker_cores_) - static_cast<int>(lanes_.size());
+        if (num < 1) {
+            return;
+        }
+        size_t i{0};
+        for (int c = CPU_SETSIZE - 1; c >= 0 && i < lanes_.size(); c--) {
+            if (CPU_ISSET(c, &worker_cores_)) {
+                CPU_CLR(c, &worker_cores_);
+                lanes_[i++]->core = c;
+            }
+        }
+        num_workers_ = std::min(num_workers_, num);
+        cores_       = true;
+    }
+
     /// The only thread which touches this part of the device.
     void
     device(Lane& lane__)
     {
+        if (cores_) {
+            cpu_set_t c;
+            CPU_ZERO(&c);
+            CPU_SET(lane__.core, &c);
+            sched_setaffinity(0, sizeof(c), &c);
+        }
+        double const no_core = seconds_without_core();
         omp_set_num_threads(options_.num_device_threads);
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
@@ -1150,6 +1200,7 @@ class Stream
             print_progress();
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        stats_.device_no_core += seconds_without_core() - no_core;
         lane__.solver.reset();
         lane__.stats = lane__.earlier;
         add(lane__.stats, lane__.backend->stats());
@@ -1367,6 +1418,16 @@ class Stream
         a__.seconds += b__.seconds;
         a__.seconds_waiting += b__.seconds_waiting;
         a__.seconds_between += b__.seconds_between;
+        for (size_t i = 0; i < a__.eig.size(); i++) {
+            a__.eig[i].num_calls += b__.eig[i].num_calls;
+            a__.eig[i].num_matrices += b__.eig[i].num_matrices;
+            a__.eig[i].num_alone += b__.eig[i].num_alone;
+            a__.eig[i].largest = std::max(a__.eig[i].largest, b__.eig[i].largest);
+        }
+        a__.num_eig_queries += b__.num_eig_queries;
+        a__.seconds_eig_queries += b__.seconds_eig_queries;
+        a__.seconds_eig_library += b__.seconds_eig_library;
+        a__.seconds_eig_waiting += b__.seconds_eig_waiting;
         for (size_t i = 0; i < a__.work.size(); i++) {
             a__.work[i].num_calls += b__.work[i].num_calls;
             a__.work[i].num_jobs += b__.work[i].num_jobs;
@@ -1394,6 +1455,7 @@ class Stream
            std::function<void(Crystal const&)> done__, std::function<void(Crystal const&)> dropped__,
            std::atomic<bool> const& stop__)
         : options_(options__)
+        , num_workers_{options__.num_workers}
         , next_job_(next__)
         , done_(done__)
         , dropped_(dropped__)
@@ -1445,6 +1507,7 @@ class Stream
             lanes_[i]->index = i;
         }
         num_lanes_ = static_cast<int>(lanes_.size());
+        divide_cores();
         host_base_ = resident_memory();
         std::vector<std::thread> threads;
         if (stack_ && !error_) {
@@ -1453,7 +1516,7 @@ class Stream
                 threads.emplace_back([&, lane = l.get()]() { guarded([&]() { device(*lane); }); });
             }
         }
-        for (int i = 0; i < options_.num_workers; i++) {
+        for (int i = 0; i < num_workers_; i++) {
             threads.emplace_back([&]() { guarded([&]() { worker(); }); });
         }
         for (auto& t : threads) {
