@@ -684,9 +684,13 @@ Density::paw_metric(Atom_type const& type__)
         std::vector<double> ae(nr * np);
         std::vector<double> ps(nr * np * (lmax3 + 1));
         paw_radial_products(type__, 0, nr, nr, ae.data(), ps.data());
-        /* weights of the integral of a spline with r^2 */
+        /* Weights of the integral of a spline through the products with r^2. This is the quadrature of inner() for
+           spherical functions, both mixers must have the same products. */
         Spline<double> one(type__.radial_grid(), [](double) { return 1.0; });
-        auto const w = inner_weights(one, 2, nr);
+        auto w = inner_weights(one, 0, nr);
+        for (int ir = 0; ir < nr; ir++) {
+            w[ir] *= std::pow(type__.radial_grid(ir), 2);
+        }
         m.resize(np * np * (lmax3 + 1));
         for (int l = 0; l <= lmax3; l++) {
             for (int p2 = 0; p2 < np; p2++) {
