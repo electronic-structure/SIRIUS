@@ -21,6 +21,18 @@ Density::initial_kinetic_density()
         return 0.3 * std::pow(3 * pi * pi * ctx_.num_spins(), 2.0 / 3.0) * std::pow(std::max(0.0, n), 5.0 / 3.0);
     };
     for (int ir = 0; ir < ctx_.spfft<double>().local_slice_size(); ir++) {
+        if (ctx_.num_mag_dims() == 3) {
+            // Form the Thomas-Fermi guess along the local magnetization axis.
+            double n = rho().rg().value(ir);
+            r3::vector<double> m{mag(0).rg().value(ir), mag(1).rg().value(ir), mag(2).rg().value(ir)};
+            double length = m.length();
+            double up = guess(0.5 * (n + length)), dn = guess(0.5 * (n - length));
+            tau.scalar().rg().value(ir) = up + dn;
+            for (int j = 0; j < 3; j++) {
+                tau.vector(j).rg().value(ir) = length > 0 ? (up - dn) * m[j] / length : 0;
+            }
+            continue;
+        }
         for (int s = 0; s < ctx_.num_spins(); s++) {
             double n = rho().rg().value(ir);
             if (ctx_.num_spins() == 2) {
@@ -59,6 +71,30 @@ Density::initial_kinetic_density()
             }
         }
     }
+    if (ctx_.full_potential()) {
+        SHT sht(device_t::CPU, ctx_.lmax_rho());
+        for (auto it : unit_cell_.spl_num_atoms()) {
+            auto t = transform(sht, rho().mt()[it.i]);
+            if (ctx_.num_spins() == 1) {
+                for (size_t i = 0; i < t.size(); ++i) {
+                    t[i] = guess(t[i]);
+                }
+            } else {
+                auto m = transform(sht, mag(0).mt()[it.i]);
+                for (size_t i = 0; i < t.size(); ++i) {
+                    double up = guess(0.5 * (t[i] + m[i]));
+                    double dn = guess(0.5 * (t[i] - m[i]));
+                    t[i]      = up + dn;
+                    m[i]      = up - dn;
+                }
+                transform(sht, m, tau.vector(0).mt()[it.i]);
+            }
+            transform(sht, t, tau.scalar().mt()[it.i]);
+        }
+        for (int j = 0; j < ctx_.num_spins(); ++j) {
+            tau.component(j).mt().sync(unit_cell_.spl_num_atoms());
+        }
+    }
     tau.fft_transform(-1);
 }
 
@@ -67,15 +103,10 @@ std::vector<Smooth_periodic_function<double>>
 Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
 {
     PROFILE("sirius::Density::generate_smooth_kinetic_density");
-    if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft_coarse<T>().processing_unit() != device_t::CPU) {
-        RTE_THROW("smooth kinetic-energy density currently requires CPU orbitals and FFTs");
-    }
-    if (ctx_.num_mag_dims() == 3) {
-        RTE_THROW("noncollinear kinetic-energy density is not implemented");
-    }
-
+    bool spinor    = ctx_.num_mag_dims() == 3;
+    int components = ctx_.num_mag_dims() + 1;
     std::vector<Smooth_periodic_function<double>> coarse, result;
-    for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
+    for (int ispn = 0; ispn < components; ispn++) {
         coarse.emplace_back(ctx_.spfft_coarse<double>(), ctx_.gvec_coarse_fft_sptr());
         result.emplace_back(ctx_.spfft<double>(), ctx_.gvec_fft_sptr());
     }
@@ -84,6 +115,30 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
     for (auto it : ks__.spl_num_kpoints()) {
         auto kp = ks__.get<T>(it.i);
         wf::Kinetic_density_operator<T> op(kp->spfft_transform(), *kp->gkvec_fft_sptr());
+        if (spinor) {
+            int nbnd = kp->num_occupied_bands();
+            if (!nbnd) {
+                continue;
+            }
+            auto spin = [&](int s) {
+                return wf::Wave_functions_fft<T>(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(s),
+                                                 wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
+            };
+            auto up = spin(0), dn = spin(1);
+            std::array<double*, 4> t;
+            for (int j = 0; j < 4; j++) {
+                t[j] = nr ? coarse[j].data_rg() : nullptr;
+            }
+            for (int ib = 0; ib < up.num_wf_local(); ib++) {
+                auto band = up.spl_num_wf().global_index(ib);
+                T weight  = kp->weight() * kp->band_occupancy(band, 0) / unit_cell_.omega();
+                op.add_spinor_density(
+                        weight,
+                        {up.at(memory_t::host, 0, wf::band_index(ib)), dn.at(memory_t::host, 0, wf::band_index(ib))},
+                        t);
+            }
+            continue;
+        }
         for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
             int nbnd = kp->num_occupied_bands(ispn);
             if (nbnd == 0) {
@@ -91,6 +146,9 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             }
             wf::Wave_functions_fft<T> psi(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(ispn),
                                           wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
+            if (psi.on_device()) {
+                psi.copy_to(memory_t::host);
+            }
             std::fill(tau.begin(), tau.end(), T(0));
             for (int ib = 0; ib < psi.num_wf_local(); ib++) {
                 auto band = psi.spl_num_wf().global_index(ib);
@@ -105,7 +163,7 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
 
     // Bands and k-points are distributed orthogonally to the real-space FFT slabs.
     auto const& comm = ctx_.gvec_coarse_fft_sptr()->comm_ortho_fft();
-    for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
+    for (int ispn = 0; ispn < components; ispn++) {
         auto ptr = nr ? &coarse[ispn].value(0) : nullptr;
         comm.allreduce(ptr, nr);
         coarse[ispn].fft_transform(-1);

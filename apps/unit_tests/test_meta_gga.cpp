@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <sirius.hpp>
+#include <sirius_init.hpp>
 #include <testing.hpp>
 #include <cstdio>
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/hamiltonian.hpp"
+#include "core/json.hpp"
 
 using namespace sirius;
 
@@ -144,7 +145,7 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft)
     int index{0};
     for (int id : {XC_LDA_X, XC_MGGA_X_TPSS, XC_MGGA_C_TPSS, XC_GGA_C_PBE}) {
         xc_func_type functional;
-        if (xc_func_init(&functional, id, ns) != 0) {
+        if (xc_func_init_host(&functional, id, ns) != 0) {
             RTE_THROW("test Libxc initialization failed");
         }
         xc_func_set_fhc_enforcement(&functional, 0);

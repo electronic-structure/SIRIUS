@@ -421,8 +421,19 @@ template <typename T>
 using spfft_grid_type = Space_domain_buffer<real_type<T>>;
 
 /// Mapping between processing unit and SIRIUS memory types.
-const std::map<device_t, memory_t> spfft_memory_t = {{device_t::CPU, memory_t::host},
-                                                     {device_t::GPU, memory_t::device}};
+inline memory_t
+spfft_memory_t(device_t pu__)
+{
+    switch (pu__) {
+        case device_t::CPU: {
+            return memory_t::host;
+        }
+        case device_t::GPU: {
+            return memory_t::device;
+        }
+    }
+    throw std::runtime_error("spfft_memory_t(): wrong processing unit");
+}
 
 template <typename F, typename T, typename... Args>
 using enable_return =

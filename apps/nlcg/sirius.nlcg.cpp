@@ -6,7 +6,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <sirius.hpp>
+#include <dft/dft_ground_state.hpp>
+#include <core/sirius_version.hpp>
+#include <sirius_init.hpp>
 #include "core/json.hpp"
 #include "nlcglib/call_nlcg.hpp"
 
@@ -234,7 +236,8 @@ main(int argn, char** argv)
 
     run_tasks(args);
 
-    sirius::finalize(1);
+    /* no device reset: the static destructors of rocFFT still use the device */
+    sirius::finalize(true /* MPI finalize */, false /* device reset */);
 
     return 0;
 }

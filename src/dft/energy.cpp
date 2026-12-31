@@ -12,6 +12,7 @@
  */
 
 #include "energy.hpp"
+#include "core/json.hpp"
 
 namespace sirius {
 
@@ -86,7 +87,7 @@ energy_bxc(Density const& density, Potential const& potential)
     for (int j = 0; j < density.ctx().num_mag_dims(); j++) {
         ebxc += sirius::inner(density.mag(j), potential.effective_magnetic_field(j));
     }
-    return ebxc;
+    return potential.lapw_point_xc() ? ebxc + potential.lapw_xc_contractions(density).magnetic : ebxc;
 }
 
 double
@@ -125,6 +126,9 @@ energy_veff(Density const& density, Potential const& potential)
 {
     double result = sirius::inner(density.rho(), potential.effective_potential()) -
                     potential.external_xc_background_contraction() + potential.energy_external_augmentation(density);
+    if (potential.lapw_point_xc()) {
+        return result + potential.lapw_xc_contractions(density).rho;
+    }
     if (density.ctx().cb().external_xc_) {
         // The Hartree potential has zero cell average; the remaining background is the local PP term.
         result -= density.ctx().cfg().parameters().extra_charge() * potential.local_potential().f_0().real();
@@ -299,4 +303,39 @@ energy_dftd4(Potential const& potential)
 
     return e;
 }
+nlohmann::json
+energy_dict(Simulation_context const& ctx__, K_point_set const& kset__, Density const& density__,
+            Potential const& potential__, double scf_correction__)
+{
+    nlohmann::json dict;
+
+    dict["energy"] = nlohmann::json::object();
+
+    dict["energy"]["total"]          = total_energy(ctx__, kset__, density__, potential__) + scf_correction__;
+    dict["energy"]["free"]           = free_energy(ctx__, kset__, density__, potential__) + scf_correction__;
+    dict["energy"]["vha"]            = energy_vha(potential__);
+    dict["energy"]["vxc"]            = energy_vxc(density__, potential__);
+    dict["energy"]["exc"]            = energy_exc(density__, potential__);
+    dict["energy"]["bxc"]            = energy_bxc(density__, potential__);
+    dict["energy"]["veff"]           = energy_veff(density__, potential__);
+    dict["energy"]["eval_sum"]       = eval_sum(density__, kset__);
+    dict["energy"]["kin"]            = energy_kin(ctx__, kset__, density__, potential__);
+    dict["energy"]["ewald"]          = potential__.ewald_energy();
+    dict["energy"]["scf_correction"] = scf_correction__;
+    dict["energy"]["entropy_sum"]    = kset__.entropy_sum();
+    dict["efermi"]                   = kset__.energy_fermi();
+    dict["band_gap"]                 = kset__.band_gap();
+    dict["energy"]["dftd3"]          = energy_dftd3(potential__);
+    dict["energy"]["dftd4"]          = energy_dftd4(potential__);
+    if (ctx__.full_potential()) {
+        dict["energy"]["core_eval_sum"] = density__.core_eval_sum();
+        dict["energy"]["enuc"]          = energy_enuc(ctx__, potential__);
+        dict["core_leakage"]            = density__.core_leakage();
+    } else {
+        dict["energy"]["vloc"] = energy_vloc(density__, potential__);
+    }
+
+    return dict;
+}
+
 } // namespace sirius

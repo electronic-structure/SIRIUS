@@ -154,21 +154,25 @@ Local_operator<T>::Local_operator(Simulation_context const& ctx__, fft::spfft_tr
         }
     }
 
-    if (potential__.has_kinetic_potential()) {
+    if (potential__.has_kinetic_potential() && !ctx_.full_potential()) {
         // v_tau = dE_xc/dtau for each spin channel. Restrict it to the
         // orbital FFT grid using the adjoint of density-grid prolongation.
-        for (int s = 0; s < ctx_.num_spins(); s++) {
+        for (int s = 0; s <= ctx_.num_mag_dims(); s++) {
             vtau_vec_[s]  = std::make_unique<Smooth_periodic_function<T>>(fft_coarse__, gvec_coarse_p__);
             auto const& t = potential__.kinetic_potential().scalar().rg();
             for (int ig = 0; ig < gvec_coarse_p_->gvec().count(); ig++) {
                 int fine = t.gvec().gvec_base_mapping(ig);
                 auto v   = t.f_pw_local(fine);
-                if (ctx_.num_spins() == 2) {
+                if (s >= 2) {
+                    v = potential__.kinetic_potential().component(s).rg().f_pw_local(fine);
+                } else if (ctx_.num_spins() == 2) {
                     v += double(1 - 2 * s) * potential__.kinetic_potential().vector(0).rg().f_pw_local(fine);
                 }
                 vtau_vec_[s]->f_pw_local(ig) = static_cast<std::complex<T>>(v);
             }
-            vtau0_[s] = vtau_vec_[s]->f_0().real();
+            if (s < 2) {
+                vtau0_[s] = vtau_vec_[s]->f_0().real();
+            }
             vtau_vec_[s]->fft_transform(1);
         }
     }
@@ -340,7 +344,7 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
 
     /* assume the location of data on the current processing unit */
     auto spfft_pu  = spfftk__.processing_unit();
-    auto spfft_mem = fft::spfft_memory_t.at(spfft_pu);
+    auto spfft_mem = fft::spfft_memory_t(spfft_pu);
 
     /* number of real-space points in the local part of FFT buffer */
     int nr = spfftk__.local_slice_size();
@@ -447,10 +451,6 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
         }
     };
 
-    std::unique_ptr<wf::Kinetic_density_operator<T>> tau_op;
-    if (vtau_vec_[0]) {
-        tau_op = std::make_unique<wf::Kinetic_density_operator<T>>(spfftk__, *gkvec_fft__);
-    }
     PROFILE_START("sirius::Local_operator::apply_h|bands");
     for (int i = 0; i < spl_num_wf.local_size(); i++) {
 
@@ -505,12 +505,36 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
                                                reinterpret_cast<T*>(vphi_.at(spfft_mem)), spfft::ScalingType::Full);
             /* add kinetic energy */
             add_to_hphi(spins__.begin().get(), wf::band_index(i));
-            if (tau_op) {
-                // Add the generalized Kohn-Sham term -1/2 div(v_tau grad(psi)).
-                tau_op->add_potential(vtau_vec_[s]->values().at(memory_t::host),
-                                      phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
-                                      hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
-            }
+        }
+    }
+    if (vtau_vec_[0] && spins__.size() == 2) {
+        wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
+        std::array<T const*, 4> v;
+        for (int j = 0; j < 4; j++) {
+            v[j] = vtau_vec_[j]->values().at(memory_t::host);
+        }
+        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
+            auto b = wf::band_index(i);
+            op.add_spinor_potential(v, {phi_fft[0].at(memory_t::host, 0, b), phi_fft[1].at(memory_t::host, 0, b)},
+                                    {hphi_fft[0].at(memory_t::host, 0, b), hphi_fft[1].at(memory_t::host, 0, b)});
+        }
+    } else if (vtau_vec_[0]) {
+        // Add -1/2 div(v_tau grad(psi)) to the completed band block using host FFT buffers.
+        int s = spins__.begin().get();
+        if (phi_fft[s].on_device()) {
+            phi_fft[s].copy_to(memory_t::host);
+        }
+        if (hphi_fft[s].on_device()) {
+            hphi_fft[s].copy_to(memory_t::host);
+        }
+        wf::Kinetic_density_operator<T> op(spfftk__, *gkvec_fft__);
+        for (int i = 0; i < spl_num_wf.local_size(); ++i) {
+            op.add_potential(vtau_vec_[s]->values().at(memory_t::host),
+                             phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
+                             hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
+        }
+        if (hphi_fft[s].on_device()) {
+            hphi_fft[s].copy_to(memory_t::device);
         }
     }
     PROFILE_STOP("sirius::Local_operator::apply_h|bands");
@@ -532,7 +556,7 @@ Local_operator<T>::apply_fplapw(fft::spfft_transform_type<T>& spfftk__, std::sha
     /* assume the location of data on the current processing unit */
     auto spfft_pu = spfftk__.processing_unit();
 
-    auto spfft_mem = fft::spfft_memory_t.at(spfft_pu);
+    auto spfft_mem = fft::spfft_memory_t(spfft_pu);
 
     auto s0 = wf::spin_index(0);
 

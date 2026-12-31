@@ -179,7 +179,7 @@ program test_external_xc_api
   call sirius_initialize(call_mpi_init=.true.)
   call MPI_COMM_RANK(MPI_COMM_WORLD, rank, ierr)
   failures = 0
-  do mode = 0, 1
+  do mode = 0, 2
     state = callback_state(0, 0, 0, 0.d0)
     call sirius_create_context(MPI_COMM_WORLD, ctx)
     call sirius_import_parameters(ctx, &
@@ -188,8 +188,8 @@ program test_external_xc_api
       '"control":{"mpi_grid_dims":[1,1],"processing_unit":"CPU","verbosity":0},' // &
       '"mixer":{"type":"linear","beta":0.4,"use_hartree":false},' // &
       '"iterative_solver":{"type":"exact","min_tolerance":1e-11,"num_steps":80}}')
-    call sirius_set_parameters(ctx, num_mag_dims=mode)
-    if (mode == 1) call sirius_import_parameters(ctx, '{"iterative_solver":{"type":"davidson"}}')
+    call sirius_set_parameters(ctx, num_mag_dims=merge(3, mode, mode == 2))
+    if (mode /= 0) call sirius_import_parameters(ctx, '{"iterative_solver":{"type":"davidson"}}')
     if (mode == 0) call sirius_set_xc_callback(ctx, C_FUNLOC(evaluate_xc), C_LOC(state))
     lattice = 0
     lattice(1,1) = 8
@@ -209,7 +209,7 @@ program test_external_xc_api
     call sirius_add_atom_type_radial_function(ctx, 'He', 'ps_atomic_wf', orbital, n, n=1, l=0)
     call sirius_set_atom_type_dion(ctx, 'He', 0, dion)
     call sirius_add_atom(ctx, 'He', [0.2d0, 0.3d0, 0.4d0])
-    if (mode == 1) then
+    if (mode /= 0) then
       nr = 0
       nb = 0
       if (rank == 0) then
@@ -235,8 +235,12 @@ program test_external_xc_api
       if (rank == 0) weights(1) = 0
       call sirius_set_xc_point_callback(ctx, C_FUNLOC(evaluate_points), C_LOC(state), nr, nb, coordinates, &
                                         weights, descriptor_weights, blocks, centres)
-      call sirius_set_xc_point_geometry_callbacks(ctx, C_FUNLOC(evaluate_point_geometry), &
-                                                  C_FUNLOC(pullback_fixed), C_LOC(state))
+      if (mode == 2) then
+        call sirius_set_xc_spinor_mode(ctx, .true.)
+      else
+        call sirius_set_xc_point_geometry_callbacks(ctx, C_FUNLOC(evaluate_point_geometry), &
+                                                    C_FUNLOC(pullback_fixed), C_LOC(state))
+      endif
       ! Registration owns a copy, and a failed replacement must preserve it.
       coordinates = 0
       if (rank == 0) blocks(1) = 63
@@ -247,7 +251,7 @@ program test_external_xc_api
     call sirius_initialize_context(ctx)
     call sirius_set_xc_callback(ctx, C_NULL_FUNPTR, C_NULL_PTR, error_code=ierr)
     if (ierr == 0) failures = failures + 1
-    if (mode == 1) then
+    if (mode /= 0) then
       call sirius_set_xc_point_geometry_callbacks(ctx, C_NULL_FUNPTR, C_NULL_FUNPTR, C_NULL_PTR, error_code=ierr)
       if (ierr == 0) failures = failures + 1
       call sirius_update_xc_point_set(ctx, nr, nb, coordinates, weights, descriptor_weights, blocks, centres, &

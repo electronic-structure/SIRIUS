@@ -21,6 +21,7 @@
 #include <pybind11/pybind11.h>
 #include "sirius.hpp"
 #include "make_sirius_comm.hpp"
+#include "core/json.hpp"
 
 namespace py = pybind11;
 using namespace sirius;

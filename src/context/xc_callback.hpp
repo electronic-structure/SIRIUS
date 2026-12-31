@@ -40,7 +40,8 @@ struct xc_point_set_t
 /// Physical orbital fields on the local FFT slab or supplied point rows.
 /** Atomic units, Fortran shapes (num_points,num_spins) for rho and tau and
  *  (num_points,3,num_spins) for gradient. One spin means total fields, two
- *  mean up/down fields. No clipping, renormalization or quadrature weighting
+ *  mean up/down fields. Explicit spinor point callbacks receive four components
+ *  (total, z, x, y) for each field. No clipping, renormalization or quadrature weighting
  *  is applied. The neutralizing charged-cell background is excluded.
  *  All context ranks participate, including ranks with no local points.
  */
