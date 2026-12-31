@@ -1043,9 +1043,10 @@ class Stream
                 crystals.push_back(e->crystal.get());
                 num_problems += e->crystal->num_band_problems();
             }
+            bool const stopped = stop_;
             {
                 In_work w(crystals.size() == 1 ? crystals[0]->id() : std::string());
-                if (stop_) {
+                if (stopped) {
                     for (auto c : crystals) {
                         c->cancel("stopped");
                     }
@@ -1066,7 +1067,8 @@ class Stream
                 std::lock_guard<std::mutex> lock(mutex_);
                 count_device_locked(lane__, stage, seconds, waiting);
                 stats_.num_stacked += crystals.size();
-                if (stage == stage_t::bands) {
+                /* those which were only cancelled have made no iteration */
+                if (stage == stage_t::bands && !stopped) {
                     stats_.num_band_calls++;
                     stats_.num_band_crystals += crystals.size();
                     stats_.num_band_problems += num_problems;

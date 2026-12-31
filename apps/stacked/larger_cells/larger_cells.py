@@ -777,14 +777,16 @@ def class_stream(folder):
             r["size"][k] = s
     r["steps"] = {k: v for k, v in r["steps"].items() if v[0]}
     if len(rows) > 1 and rows[-1][4]:
-        a, b = next(x for x in rows if x[0] >= rows[-1][0] / 2), rows[-1]
+        # the end is that of the last iteration, not of the program
+        b = next(x for x in rows if x[4] == rows[-1][4])
+        a = next(x for x in rows if x[0] >= b[0] / 2)
         if b[4] <= a[4]:
             # slow: everything after the first iterations
             a = next(x for x in rows if x[4])
         if b[4] > a[4]:
             dt = b[0] - a[0]
             r.update({"per": dt / (b[4] - a[4]), "busy": 100 * (b[5] - a[5]) / dt, "window": (a[0], b[0])})
-        r.update({"once": max(x[1] for x in rows), "device": b[9], "host": b[11]})
+        r.update({"once": max(x[1] for x in rows), "device": rows[-1][9], "host": rows[-1][11]})
     return r
 
 
