@@ -8,6 +8,7 @@
 
 /* TEST ONLY. Stand-in for a header of the CUDA toolkit, see README.md in this folder. */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <complex>
@@ -47,14 +48,20 @@ struct Event
 
 struct Stream
 {
-    std::deque<std::function<void()>> queue;
+    struct Task
+    {
+        std::function<void()> run;
+        /* records of events do not need any memory */
+        bool uses_memory;
+    };
+    std::deque<Task> queue;
     /* the thread which has used it last */
     std::thread::id user;
 
     void
-    push(std::function<void()> f__)
+    push(std::function<void()> f__, bool uses_memory__ = true)
     {
-        queue.push_back(std::move(f__));
+        queue.push_back({std::move(f__), uses_memory__});
         user = std::this_thread::get_id();
     }
 };
@@ -132,7 +139,7 @@ run_until(Stream* s__, F&& stop__)
     while (!s__->queue.empty() && !stop__()) {
         auto f = std::move(s__->queue.front());
         s__->queue.pop_front();
-        f();
+        f.run();
     }
     if (--running == 0) {
         open_memory(false);
@@ -180,7 +187,8 @@ void
 check_idle(char const* what__)
 {
     for (auto* e : streams) {
-        if (!e->queue.empty() && e->user == std::this_thread::get_id()) {
+        bool const busy = std::any_of(e->queue.begin(), e->queue.end(), [](auto const& t) { return t.uses_memory; });
+        if (busy && e->user == std::this_thread::get_id()) {
             fail(cudaErrorInvalidValue, std::string(what__) + " while work is queued");
         }
     }
@@ -514,10 +522,12 @@ cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
     STANDIN_LOCK;
     event->stream      = stream;
     int64_t const mark = ++event->recorded;
-    stream->push([event, mark]() {
-        event->done = mark;
-        event->time = std::chrono::steady_clock::now();
-    });
+    stream->push(
+            [event, mark]() {
+                event->done = mark;
+                event->time = std::chrono::steady_clock::now();
+            },
+            false);
     return cudaSuccess;
 }
 
