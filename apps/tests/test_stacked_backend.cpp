@@ -3110,6 +3110,8 @@ scan_heevd(std::string const& name__, bool small__, int repeat__)
         num_calls       = std::max(1, static_cast<int>(t1 / best({apply})));
         double const t2 = best({apply});
         std::printf("%5i %6i %14.2f %14.2f %14.2f\n", n, num, t1, t2, best({solve, apply}));
+        /* the arrays and both backends are released now */
+        eig.wait();
     }
     std::fflush(stdout);
 }
