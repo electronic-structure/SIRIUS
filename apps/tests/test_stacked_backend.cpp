@@ -573,15 +573,15 @@ test_lapack(Backend& b__)
 
 /// Matrices with degenerate levels, as crystals with symmetry have them.
 /** cuSOLVER returns some of these levels in the wrong order by a rounding error. Sizes 48 and 64 are not extended for the
- *  batched solver, so that the second attempt with the standard solver gets the same matrix. */
+ *  batched solver, so that the second attempt with the standard solver gets the same matrix. Large crystals have sizes up
+ *  to about 1200. Residuals are computed for each step__-th vector. */
 static void
-test_heevd_degenerate(Backend& b__)
+test_heevd_degenerate(Backend& b__, std::string label__, std::array<int, 3> sizes__, int num__, int step__)
 {
-    const int num{384};
     std::vector<Heevd_job> jobs;
     std::vector<std::unique_ptr<Pair<complex_t>>> h;
-    for (int i = 0; i < num; i++) {
-        int const n = std::array<int, 3>{64, 61, 48}[i % 3];
+    for (int i = 0; i < num__; i++) {
+        int const n = sizes__[i % 3];
         std::vector<double> level;
         while (static_cast<int>(level.size()) < n) {
             double const e = 0.001 * irnd(-1500, 3000);
@@ -626,14 +626,14 @@ test_heevd_degenerate(Backend& b__)
     b__.heevd(jobs);
     double diff{0};
     int num_bad{0};
-    for (int i = 0; i < num; i++) {
+    for (int i = 0; i < num__; i++) {
         auto const& e = jobs[i];
         if (e.info != 0 || !std::is_sorted(e.eval.begin(), e.eval.end())) {
             num_bad++;
             continue;
         }
         auto z = h[i]->get();
-        for (int j = 0; j < e.n; j++) {
+        for (int j = 0; j < e.n; j += step__) {
             for (int r = 0; r < e.n; r++) {
                 complex_t s = -e.eval[j] * z[r + e.n * j];
                 for (int k = 0; k < e.n; k++) {
@@ -644,8 +644,28 @@ test_heevd_degenerate(Backend& b__)
             }
         }
     }
-    report("heevd, degenerate levels", diff, 1e-12);
-    report("heevd, degenerate levels, number of failures", num_bad, 0);
+    double const tol = std::max(1e-12, 2e-14 * jobs.back().n);
+    report("heevd, " + label__, diff, tol);
+    report("heevd, " + label__ + ", number of failures", num_bad, 0);
+
+    /* the last one alone */
+    auto const& last = *h.back();
+    Pair<complex_t> single(b__, last.h);
+    std::vector<Heevd_job> job(1);
+    job[0].n   = jobs.back().n;
+    job[0].lda = jobs.back().n;
+    job[0].a   = single.d.data();
+    b__.heevd(job);
+    diff = job[0].info;
+    for (int j = 0; j < job[0].n && job[0].info == 0; j++) {
+        diff = std::max(diff, std::abs(job[0].eval[j] - jobs.back().eval[j]));
+    }
+    if (is_reproducible(b__)) {
+        auto x = single.get();
+        auto y = h.back()->get();
+        diff += x == y ? 0 : 1;
+    }
+    report("heevd, " + label__ + ", one of them alone", diff, is_reproducible(b__) ? 0 : tol);
 }
 
 static void
@@ -2073,6 +2093,83 @@ test_matrix(Backend& b__, std::string const& name__, int stack__)
                 s.first_eig_repeated.c_str());
 }
 
+/// Which change of the matrix would help the solver of the library? All have the same eigen-vectors, apart from their order.
+static void
+test_matrix_variants(std::string const& backend__, std::string const& name__)
+{
+    std::vector<complex_t> a;
+    int const n = read_matrix(name__, a);
+    if (!n) {
+        return;
+    }
+    double norm{0};
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i <= j; i++) {
+            a[j + n * i] = std::conj(a[i + n * j]);
+            norm += (i == j ? 1 : 2) * std::norm(a[i + n * j]);
+        }
+    }
+    norm = std::sqrt(norm);
+    struct Variant
+    {
+        std::string label;
+        int n;
+        std::vector<complex_t> a;
+    };
+    std::vector<Variant> variants({{"no change", n, a}});
+    auto add = [&](std::string label__, int size__, std::function<complex_t(int, int)> f__) {
+        variants.push_back({label__, size__, std::vector<complex_t>(static_cast<size_t>(size__) * size__)});
+        for (int j = 0; j < size__; j++) {
+            for (int i = 0; i < size__; i++) {
+                variants.back().a[i + static_cast<size_t>(size__) * j] = f__(i, j);
+            }
+        }
+    };
+    auto at = [&](int i, int j) { return a[i + n * j]; };
+    add("divided by the norm", n, [&](int i, int j) { return at(i, j) / norm; });
+    add("the norm is added to the diagonal", n, [&](int i, int j) { return at(i, j) + (i == j ? norm : 0.0); });
+    add("the norm is subtracted from the diagonal", n, [&](int i, int j) { return at(i, j) - (i == j ? norm : 0.0); });
+    add("reversed order", n, [&](int i, int j) { return at(n - 1 - i, n - 1 - j); });
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return at(i, i).real() < at(j, j).real(); });
+    add("sorted by the diagonal", n, [&](int i, int j) { return at(order[i], order[j]); });
+    for (int m : {n + 1, n + 16, n + 32}) {
+        add("extended to " + std::to_string(m), m,
+            [&](int i, int j) { return i < n && j < n ? at(i, j) : complex_t(i == j ? 2 * norm : 0.0, 0.0); });
+    }
+    int const num{64};
+    std::printf("  how many of %i copies fail:              XsyevBatched, then Xsyevd | only Xsyevd\n", num);
+    std::vector<std::array<int64_t, 3>> failures(variants.size());
+    for (bool single : {false, true}) {
+        Environment env({{"SIRIUS_STACKED_EIG", single ? "single" : "batched"}, {"SIRIUS_STACKED_DUMP", ""}});
+        auto b = make_backend(backend__);
+        for (size_t v = 0; v < variants.size(); v++) {
+            auto const& x = variants[v];
+            std::vector<std::unique_ptr<Pair<complex_t>>> copy;
+            std::vector<Heevd_job> jobs(num);
+            for (auto& j : jobs) {
+                copy.push_back(std::make_unique<Pair<complex_t>>(*b, x.a));
+                j.n = j.lda = x.n;
+                j.a         = copy.back()->d.data();
+            }
+            auto const s0 = b->stats();
+            b->heevd(jobs);
+            auto const s1 = b->stats();
+            if (single) {
+                failures[v][2] = s1.num_eig_repeated - s0.num_eig_repeated;
+            } else {
+                failures[v][0] = s1.num_eig_repeated - s0.num_eig_repeated;
+                failures[v][1] = s1.num_eig_failed - s0.num_eig_failed;
+            }
+        }
+    }
+    for (size_t v = 0; v < variants.size(); v++) {
+        std::printf("  %-42s %12lld %12lld | %11lld\n", variants[v].label.c_str(), (long long)failures[v][0],
+                    (long long)failures[v][1], (long long)failures[v][2]);
+    }
+}
+
 /// Repeat large stacks of jobs of random size and order; the answer to a job must always be the same.
 /** Jobs are taken from a pool, so the first answer to a member of the pool can be compared with all later ones bit by bit.
  *  Large arrays stay on the device: they are compared by small matrices <x|x>. Arrays which do not take part must not
@@ -2870,7 +2967,8 @@ main(int argn, char** argv)
             test_fft_sizes(*backend);
             test_gemm(*backend);
             test_lapack(*backend);
-            test_heevd_degenerate(*backend);
+            test_heevd_degenerate(*backend, "degenerate levels", {64, 61, 48}, 384, 1);
+            test_heevd_degenerate(*backend, "large", {600, 520, 870}, 3, 29);
             test_heevd_host(*backend);
             test_projectors(*backend);
             test_residuals(*backend);
@@ -2886,6 +2984,7 @@ main(int argn, char** argv)
         }
         if (args.exist("matrix")) {
             test_matrix(*backend, args.value<std::string>("matrix"), args.value<int>("stack", 1500));
+            test_matrix_variants(backend->name(), args.value<std::string>("matrix"));
         }
         if (args.exist("stress")) {
             rng.seed(args.value<int>("seed", 42));

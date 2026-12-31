@@ -1379,8 +1379,9 @@ class Backend_cuda : public Backend
         if (eig_ != eig_auto) {
             return eig_;
         }
-        /* the Jacobi solver is made for small sizes; above 512 one matrix gives enough work */
-        return n__ <= 32 ? eig_jacobi : (n__ <= 512 ? eig_batched : eig_single);
+        /* The Jacobi solver is made for small sizes. On a GH200 20 matrices of n = 864 together are 2.8 times faster than
+           one after another (28 of n = 600: 3.8 times), larger ones were not measured. */
+        return n__ <= 32 ? eig_jacobi : (n__ <= 1536 ? eig_batched : eig_single);
     }
 
     /// Size to which a matrix is extended. Depends only on n, so that a job does not feel its neighbours.

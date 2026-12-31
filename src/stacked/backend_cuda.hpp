@@ -41,7 +41,7 @@ have_cuda_device() noexcept;
  *  - SIRIUS_STACKED_GEMM_STREAMS: number of CUDA streams for the large products of one call (default: 4);
  *  - SIRIUS_STACKED_GEMM_TILE: tile of the result and terms of the sum per step in our kernel: 32x32x32 (default),
  *    64x32x32, 64x64x32, 64x64x32r8, 64x64x16 or 32x32x64;
- *  - SIRIUS_STACKED_EIG: auto (default), jacobi, batched or single;
+ *  - SIRIUS_STACKED_EIG: auto (default: by size, batched from 33 to 1536), jacobi, batched or single;
  *  - SIRIUS_STACKED_CHECK: 1 - check that all pointers belong to live allocations and fill new memory with NaN;
  *  - SIRIUS_STACKED_PROFILE: 1 - print the time of each kernel at the end. The device is emptied before and after each
  *    launch, the program gets slower.
