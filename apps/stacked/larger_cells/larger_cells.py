@@ -439,7 +439,7 @@ def copies_of(d, num, most):
 
 def short(option):
     """name of an option of sirius.stream or of a variable of the environment in the tables"""
-    return option.lstrip("-").replace("SIRIUS_STACKED_", "")
+    return "tensor cores" if option == TENSOR else option.lstrip("-").replace("SIRIUS_STACKED_", "")
 
 
 def only_scf(jobs):
