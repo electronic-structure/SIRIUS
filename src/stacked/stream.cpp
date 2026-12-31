@@ -21,6 +21,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <fstream>
@@ -316,9 +317,9 @@ class Stream
 
     /// True if a worker can take this crystal now.
     bool
-    ready_for_host_locked(Item const& e__)
+    ready_for_host_locked(Item const& e__, std::optional<size_t>& room__)
     {
-        return !e__.in_work && for_host(e__) && may_fetch_locked(e__);
+        return !e__.in_work && for_host(e__) && may_fetch_locked(e__, room__);
     }
 
     /// Wake up as many workers as there is work for: each one which looks for work needs the mutex.
@@ -329,8 +330,9 @@ class Stream
             return;
         }
         int n = want_job_locked() ? 1 : 0;
+        std::optional<size_t> room;
         for (auto& e : items_) {
-            n += ready_for_host_locked(e);
+            n += ready_for_host_locked(e, room);
         }
         for (int i = 0; i < std::min(n, num_idle_); i++) {
             cv_host_.notify_one();
@@ -492,8 +494,9 @@ class Stream
             return options_.omp_threads;
         }
         int num_ready{1};
+        std::optional<size_t> room;
         for (auto& e : items_) {
-            num_ready += ready_for_host_locked(e);
+            num_ready += ready_for_host_locked(e, room);
         }
         /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
         int const part = options_.num_workers / std::max(1, num_active_);
@@ -508,12 +511,13 @@ class Stream
     pick_host_locked()
     {
         Item* best{nullptr};
+        std::optional<size_t> room;
         for (auto& e : items_) {
             if (e.in_work || !for_host(e)) {
                 continue;
             }
             auto rank = [](Item const& i) { return std::make_tuple(!i.active, i.coming != stage_t::density, i.queue); };
-            if ((!best || rank(e) < rank(*best)) && may_fetch_locked(e)) {
+            if ((!best || rank(e) < rank(*best)) && may_fetch_locked(e, room)) {
                 best = &e;
             }
         }
@@ -633,20 +637,33 @@ class Stream
                (items_.empty() && num_reading_ == 0);
     }
 
-    /// True if there is host memory for the wave-functions of this crystal, or if no other crystal will give some back.
+    /// Largest wave-functions which can come to the host now; no limit if no other crystal will give memory back.
+    size_t
+    room_to_fetch_locked()
+    {
+        for (auto& e : items_) {
+            /* those which wait for memory of the device could wait for this crystal */
+            if (e.host_extra && (e.in_work || e.stage != stage_t::open || e.active)) {
+                size_t const used = host_used_locked(0);
+                return host_limit_ - std::min(host_limit_, used);
+            }
+        }
+        return std::numeric_limits<size_t>::max();
+    }
+
+    /// True if there is host memory for the wave-functions of this crystal.
+    /** Hundreds of crystals can wait for it at the same time, therefore room__ is computed once for all of them. */
     bool
-    may_fetch_locked(Item const& e__)
+    may_fetch_locked(Item const& e__, std::optional<size_t>& room__)
     {
         size_t const size = e__.crystal->host_wave_functions();
         if (e__.host_extra || !size || stop_) {
             return true;
         }
-        bool others{false};
-        for (auto& e : items_) {
-            /* those which wait for memory of the device could wait for this crystal */
-            others = others || (e.host_extra && (e.in_work || e.stage != stage_t::open || e.active));
+        if (!room__) {
+            room__ = room_to_fetch_locked();
         }
-        return !others || host_used_locked(0) + size <= host_limit_;
+        return size <= *room__;
     }
 
     /// True if it is worth to prepare one more crystal.
