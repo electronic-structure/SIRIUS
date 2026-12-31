@@ -295,8 +295,10 @@ Crystal::Crystal(Job job__)
         }
         if (job_.input.contains("relax_start") && job_.input["relax_start"].is_object()) {
             auto const& in                   = job_.input["relax_start"];
+            relax_start_.loose_scf           = in.value("loose_scf", false);
             relax_start_.mixer_history       = in.value("mixer_history", false);
             relax_start_.extrapolate_density = in.value("extrapolate_density", false);
+            relax_start_.move_density        = relax_start_.extrapolate_density || in.value("move_density", false);
             relax_start_.saved_density       = in.value("saved_density", false);
         }
         job_.input.erase("relax_start");
@@ -540,7 +542,7 @@ Crystal::setup()
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     bands_->prepare_starting_functions();
     prepare_hamiltonian();
-    if (job_.task != job_task_t::energy) {
+    if (job_.task != job_task_t::energy && relax_start_.loose_scf) {
         /* forces of the first point are not known yet, usually they are large */
         loose_          = true;
         relax_residual_ = 200;
@@ -563,6 +565,9 @@ Crystal::prepare_hamiltonian()
 double
 Crystal::restart_tolerance() const
 {
+    if (!relax_start_.loose_scf) {
+        return ctx_->cfg().iterative_solver().energy_tolerance();
+    }
     double f = relax_residual_ * ctx_->cfg().vcsqnm().forces_tol();
     return std::min(ctx_->cfg().iterative_solver().energy_tolerance(), std::min(1e-4, std::max(1e-10, 0.3 * f * f)));
 }
@@ -950,7 +955,7 @@ Crystal::end_of_scf()
         next(stage_t::close, phase_t::rebuild);
         return;
     }
-    loose_ = !single_;
+    loose_ = !single_ && relax_start_.loose_scf;
 
     /* next step */
     Geometry g;
@@ -1248,6 +1253,21 @@ Crystal::move(Geometry const& g__)
         return;
     }
 
+    /* Lost symmetry: the set of k-points is not complete any more. Second reason: the crystal was relaxed once and is
+     * close to the minimum, but the minimum of a fixed basis is not the final one if the cutoff is low. From now on each
+     * cell gets its own basis and the optimizer learns from gradients which all have the final meaning. Third reason:
+     * after a large change of the cell the old basis has a wrong cutoff. */
+    bool lost      = uc.symmetry().size() < num_sym_start_;
+    bool new_basis = lost || (relaxed_once_ && !same_basis()) || max_strain(basis_lattice_, uc.lattice_vectors()) > 0.1;
+
+    if (!new_basis && !relax_start_.move_density) {
+        bands_->prepare_geometry();
+        prepare_hamiltonian();
+        begin_scf(restart_tolerance(), relax_start_.mixer_history ? density.release_mixer() : nullptr);
+        next(stage_t::move, phase_t::occupancies);
+        return;
+    }
+
     /* density of atoms moves with the atoms, the rest is stretched with the cell */
     double s    = omega0 / uc.omega();
     auto atoms1 = atomic_density(*ctx_);
@@ -1261,17 +1281,13 @@ Crystal::move(Geometry const& g__)
             }
         }
     }
-    extrapolate_density();
+    if (relax_start_.extrapolate_density) {
+        extrapolate_density();
+    }
     density.rho().rg().f_pw_local(0) = uc.num_electrons() / uc.omega();
     density.fft_transform(1);
 
-    /* Lost symmetry: the set of k-points is not complete any more. Second reason: the crystal was relaxed once and is
-     * close to the minimum, but the minimum of a fixed basis is not the final one if the cutoff is low. From now on each
-     * cell gets its own basis and the optimizer learns from gradients which all have the final meaning. Third reason:
-     * after a large change of the cell the old basis has a wrong cutoff. */
-    bool lost      = uc.symmetry().size() < num_sym_start_;
-    bool new_basis = relaxed_once_ && !same_basis();
-    if (lost || new_basis || max_strain(basis_lattice_, uc.lattice_vectors()) > 0.1) {
+    if (new_basis) {
         /* the change of the gradient because of the basis is small in comparison with that of a large strain */
         same_gradient_ = !lost;
         save_state();
@@ -1730,7 +1746,7 @@ Crystal::run_device(Backend& backend__, stage_t stage__, std::vector<Crystal*> c
         if (itso.type() == "davidson") {
             r.empty_tolerance = std::max(c.solver_tol_ * itso.tolerance_ratio(), itso.empty_states_tolerance());
         }
-        if (c.job_.task != job_task_t::energy) {
+        if (c.relax_start_.loose_scf) {
             /* Wave-functions from the previous point can have residuals below the default limit (1e-6) from the first
              * step on; then they are never improved, the density looks converged and forces have an error of 1e-6. */
             r.residual_tolerance = std::min(itso.residual_tolerance(), std::max(1e-8, 0.1 * c.scf_density_tol_));

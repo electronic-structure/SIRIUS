@@ -67,7 +67,12 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.
 - Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
   The basis is renewed after a strain of 10%, and at every new cell after the crystal was relaxed once. The last point
-  always has the basis, symmetry and k-points of a new calculation. SCF is loose far from the minimum.
+  always has the basis, symmetry and k-points of a new calculation. The SCF loops have the tolerances of the input at each
+  geometry and start from the last potential and wave-functions, as in `sirius.scf`.
+- The entry `relax_start` of the input makes these loops shorter, everything is off by default: `loose_scf` (tolerances
+  follow the forces far from the minimum), `move_density` (the density of atoms moves with them), `extrapolate_density`,
+  `mixer_history`, and `saved_density` (LDA/GGA pseudopotential calculations by the normal code start in the last basis
+  from the relaxed density).
 - A `relax_hint` is not used for metals with more than 0.2 1/bohr between k-points (their energy is not smooth, the
   curvature of a model tells nothing), and it is replaced by springs if the curvature along the first step differs by
   more than a factor of 2.5. `"always": true` inside the hint switches these checks off. The result has `relax_hint`
@@ -76,7 +81,7 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
   (`"engine": "single"` and `"engine_reason"` in the result).
 - `iterative_solver.residual_tolerance` (default 1e-6) limits the accuracy of forces, here and in `sirius.scf`: errors up
   to 2e-6 Ha/bohr were seen however small `density_tol` is. Use 1e-8 if forces must be better; it costs about 10-20%
-  more applications of H. The last points of relaxations use a small value always.
+  more applications of H. With `loose_scf` a relaxation uses a small value always.
 
 Checks: `apps/stacked/check_stream.py --help`.
 

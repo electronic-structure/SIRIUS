@@ -177,6 +177,9 @@ def relax(args):
         for j in jobs_of(args):
             uc = j["unit_cell"]
             uc["lattice_vectors_scale"] = uc.get("lattice_vectors_scale", 1.0) * x
+            # The solver ignores residuals below this value, by default 1e-6. This leaves an error of the same size in the
+            # forces (1.7e-6 for TiS2), too large for a comparison of two ways to the same geometry.
+            j.setdefault("iterative_solver", {})["residual_tolerance"] = 1e-9
             jobs.append(dict(j, task=args.task, id=j["id"] + ("" if x == 1.0 else "_x%g" % x)))
     res = run_stream(args, "relax", jobs, args.options)
     ok = True
@@ -196,9 +199,6 @@ def relax(args):
         pos = iter(r["positions"])
         for label in uc["atom_types"]:
             uc["atoms"][label] = [next(pos) + a[3:] for a in uc["atoms"][label]]
-        # The solver ignores residuals below this value, by default 1e-6. This leaves an error of the same size in the
-        # forces of a calculation from scratch (1.7e-6 for TiS2), the relaxation uses a smaller value at its last point.
-        d.setdefault("iterative_solver", {})["residual_tolerance"] = 1e-9
         json.dump(d, open(os.path.join(folder, "sirius.json"), "w"), indent=1)
         ok = compare(j["id"], run_scf(args, folder, "final_ref"), r, args.tol) and ok
         same = r["num_symmetry"] >= r["num_symmetry_start"]

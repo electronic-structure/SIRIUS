@@ -109,12 +109,17 @@ class Crystal
     bool pw_only_{false};
     std::unique_ptr<Crystal_bands> bands_;
     std::unique_ptr<Saved_state> saved_;
-    /// Changes of the start of the SCF loops in a relaxation: entry "relax_start" of the input, all are off by default.
+    /// Changes of the SCF loops in a relaxation: entry "relax_start" of the input.
+    /** All are off by default: then tolerances and start of each loop are those of Lattice_relaxation::find(). */
     struct
     {
+        /* tolerances of SCF and of the band solver follow the forces at intermediate points */
+        bool loose_scf{false};
+        /* the density of atoms moves with the atoms, otherwise the next loop starts from the last potential */
+        bool move_density{false};
         /* keep the history of the mixer from one geometry to the next */
         bool mixer_history{false};
-        /* continue the changes of the density in the last steps */
+        /* continue the changes of the density in the last steps; contains move_density */
         bool extrapolate_density{false};
         /* methods computed by the present code: start the last SCF loop from the relaxed density, not from atoms */
         bool saved_density{false};
