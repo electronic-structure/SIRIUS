@@ -144,10 +144,10 @@ class Crystal
     bool loose_{false};
     bool scf_converged_{false};
     bool wf_from_saved_{false};
-    /* for the open stack: the request in work, is it for the starting functions; the next stage must be computed without
-       the open stack */
+    /* for the open stack: the request in work and if it is for the starting functions */
     Band_request request_;
     bool request_init_{false};
+    /* the next stage must be computed without the open stack */
     bool apart_{false};
     int num_scf_steps_{0};
 
