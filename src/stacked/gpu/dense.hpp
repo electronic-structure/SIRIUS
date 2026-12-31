@@ -28,6 +28,7 @@
 #ifndef __STACKED_GPU_DENSE_HPP__
 #define __STACKED_GPU_DENSE_HPP__
 
+#include <algorithm>
 #include "stacked/gpu/platform.hpp"
 
 namespace sirius::stacked::gpu {
@@ -52,6 +53,9 @@ tile_place(int t, int i)
 
 /// Shared memory in complex numbers: tiles of A and B.
 constexpr int tile_shared = 2 * tile_ld(tile_size) * tile_size;
+/** The shared memory of a processor (228 KB) is enough for 6 such blocks. They should also find room in its 64k registers,
+ *  otherwise the compiler takes more for each thread than it needs. */
+constexpr int tile_min_blocks = 6;
 
 STACKED_CONSTEXPR int
 num_tiles(int n, int size = tile_size)
@@ -212,6 +216,8 @@ struct Gemm_kernel
 {
     static constexpr int num_threads = (TM / RM) * (TN / RN);
     static constexpr int num_shared  = (tile_ld(TM, SPREAD) + tile_ld(TN, SPREAD)) * L;
+    /* as many threads as in 6 blocks of the usual tile, but the sums alone need 4 registers for each element */
+    static constexpr int min_blocks = RM * RN > 16 ? 1 : std::max(1, tile_min_blocks* tile_threads / num_threads);
 
     Gemm_item const* items;
     int const* prefix;
@@ -325,6 +331,7 @@ struct Trsm_item
 struct Trsm_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int min_blocks  = tile_min_blocks;
     static constexpr int ld          = tile_ld(tile_size);
 
     Trsm_item const* items;
@@ -398,25 +405,39 @@ struct Trsm_kernel
                 }
             }
         } else {
-            /* each row is solved by one thread, which keeps it in registers: only U is read again and again, and it is
-             * the same element for all threads */
+            /* Each row is solved by one thread, 16 columns after the other 16, and these stay in registers: mostly U is
+             * read, and it is the same element for all threads. All 32 columns at once would need so many registers that
+             * fewer blocks fit on a processor. */
+            constexpr int half = tile_size / 2;
             if (tid < s.num_i) {
-                zc x[tile_size];
                 STACKED_UNROLL
-                for (int j = 0; j < tile_size; j++) {
-                    if (j < num_j) {
-                        x[j] = sa[tid + ld * j];
-                        STACKED_UNROLL
-                        for (int l = 0; l < j; l++) {
-                            x[j] = x[j] - x[l] * sb[l + ld * j];
+                for (int h = 0; h < 2; h++) {
+                    int const first = half * h;
+                    zc x[half];
+                    STACKED_UNROLL
+                    for (int j = 0; j < half; j++) {
+                        if (first + j < num_j) {
+                            zc const* const u = sb + ld * (first + j);
+                            x[j]              = sa[tid + ld * (first + j)];
+                            STACKED_UNROLL
+                            for (int l = 0; l < half * h; l++) {
+                                x[j] = x[j] - sa[tid + ld * l] * u[l];
+                            }
+                            STACKED_UNROLL
+                            for (int l = 0; l < j; l++) {
+                                x[j] = x[j] - x[l] * u[first + l];
+                            }
+                            x[j] = x[j] * u[first + j];
                         }
-                        x[j] = x[j] * sb[j + ld * j];
                     }
-                }
-                STACKED_UNROLL
-                for (int j = 0; j < tile_size; j++) {
-                    if (j < num_j) {
-                        b[tid + t.ldb * (j0 + j)] = x[j];
+                    STACKED_UNROLL
+                    for (int j = 0; j < half; j++) {
+                        if (first + j < num_j) {
+                            b[tid + t.ldb * (j0 + first + j)] = x[j];
+                            if (h == 0) {
+                                sa[tid + ld * j] = x[j];
+                            }
+                        }
                     }
                 }
             }
@@ -442,6 +463,7 @@ struct Potrf_item
 struct Potrf_diag_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int min_blocks  = tile_min_blocks;
     static constexpr int ld          = tile_ld(tile_size);
 
     /* sorted by size; the first blocks are those which still have this panel */
@@ -552,6 +574,7 @@ struct Potrf_diag_kernel
 struct Potrf_row_kernel
 {
     static constexpr int num_threads = tile_threads;
+    static constexpr int min_blocks  = tile_min_blocks;
     static constexpr int ld          = tile_ld(tile_size);
 
     Potrf_item const* items;
