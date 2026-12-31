@@ -75,6 +75,14 @@ struct Fft_line
     int const* index;
 };
 
+/// Sticks of a column x = const: y0, y0 + 1, ... (periodic) are the sticks stick, stick + 1, ...
+struct alignas(16) Fft_column
+{
+    int stick;
+    int y0;
+    int num;
+};
+
 /// Which part of the box is filled by the plane waves of a k-point.
 struct Sphere
 {
@@ -91,6 +99,11 @@ struct Sphere
     int const* xlist;
     /* [x] -> x or -1 */
     int const* xself;
+    /* the columns are x0, x0 + 1, ... in a periodic sense; false if there are holes in between or in a column */
+    bool compact;
+    int x0;
+    /* [ix], ix counts from x0 */
+    Fft_column const* columns;
 };
 
 /// A range of bands of one job.
@@ -105,8 +118,11 @@ struct Fft_piece
     /* number of blocks per transform */
     int stick_blocks;
     int plane_blocks;
-    /* kernels for planes: distance between lines along x in shared memory */
+    /* kernels for planes: distance between lines along x in shared memory, see divide(), an element which is zero */
     int width;
+    unsigned int inv_num_x;
+    unsigned int inv_n1;
+    zc const* zero;
     int ngk;
     int64_t ld_psi;
     int64_t ld_hpsi;

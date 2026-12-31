@@ -14,7 +14,8 @@
  *   - K::num_threads            threads per block;
  *   - K::State                  variables of a thread that survive a barrier;
  *   - begin(block, state)       find the work of this block, return the number of phases (same for all threads);
- *   - phase(p, tid, state, shm) what thread tid does between two barriers.
+ *   - phase(p, tid, state, shm) what thread tid does between two barriers;
+ *   - K::min_blocks             optional: so many blocks should fit into the registers of one processor.
  *  There is no other communication between threads than shared memory, so that the same source also runs as plain
  *  loops over blocks, phases and threads. This is how the kernels are tested on machines without a GPU, see
  *  apps/tests/cuda_standin.
@@ -142,10 +143,9 @@ dev(std::complex<double>* p)
 
 #if defined(__CUDACC__)
 template <typename K>
-__global__ void
-__launch_bounds__(K::num_threads) run_kernel(K const k)
+__device__ __forceinline__ void
+run_phases(K const& k, zc* shm)
 {
-    extern __shared__ zc shm[];
     typename K::State s;
     int np = k.begin(static_cast<int>(blockIdx.x), s);
     for (int p = 0; p < np; p++) {
@@ -155,6 +155,35 @@ __launch_bounds__(K::num_threads) run_kernel(K const k)
         }
     }
 }
+
+template <typename K>
+__global__ void
+__launch_bounds__(K::num_threads) run_kernel(K const k)
+{
+    extern __shared__ zc shm[];
+    run_phases(k, shm);
+}
+
+/// The same for kernels with min_blocks: the compiler takes no more registers than this allows.
+template <typename K>
+__global__ void
+__launch_bounds__(K::num_threads, K::min_blocks) run_kernel_dense(K const k)
+{
+    extern __shared__ zc shm[];
+    run_phases(k, shm);
+}
+
+template <typename K, typename = void>
+struct Kernel_function
+{
+    static constexpr void (*value)(K const) = run_kernel<K>;
+};
+
+template <typename K>
+struct Kernel_function<K, std::void_t<decltype(K::min_blocks)>>
+{
+    static constexpr void (*value)(K const) = run_kernel_dense<K>;
+};
 #endif
 
 /// Queue a kernel in the stream. Shared memory is given in complex numbers per block.
@@ -171,7 +200,7 @@ launch(cudaStream_t stream__, K const& k__, int num_blocks__, int num_shared__)
     static std::atomic<size_t> allowed{48 * 1024};
     if (shared_bytes > allowed) {
 #if defined(__CUDACC__)
-        cudaError_t err = cudaFuncSetAttribute(run_kernel<K>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaError_t err = cudaFuncSetAttribute(Kernel_function<K>::value, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(shared_bytes));
 #else
         cudaError_t err = cuda_standin::allow_shared_memory<K>(shared_bytes);
@@ -185,7 +214,7 @@ launch(cudaStream_t stream__, K const& k__, int num_blocks__, int num_shared__)
     /* forget what earlier calls have left: an event which was not ready, a failed allocation somewhere else */
     cudaGetLastError();
 #if defined(__CUDACC__)
-    run_kernel<K><<<num_blocks__, K::num_threads, shared_bytes, stream__>>>(k__);
+    Kernel_function<K>::value<<<num_blocks__, K::num_threads, shared_bytes, stream__>>>(k__);
 #else
     cuda_standin::launch(stream__, k__, num_blocks__, shared_bytes);
 #endif

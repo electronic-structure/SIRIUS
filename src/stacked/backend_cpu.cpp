@@ -152,10 +152,10 @@ struct Sphere
 class Lane_transform
 {
   private:
-    static const int max_lanes = 8;
+    static constexpr int max_lanes = 8;
 
     /* number of z-columns which are transformed one after another before they are written to planes */
-    static const int block = 8;
+    static constexpr int block = 8;
 
     int n0_;
     int n1_;

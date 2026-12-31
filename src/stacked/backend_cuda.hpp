@@ -32,7 +32,9 @@ have_cuda_device() noexcept;
  *  - SIRIUS_STACKED_GPU_WORK: part of it which is kept for the work space of the kernels in MB (default: a quarter,
  *    but not more than 4096); everything else is available for allocate();
  *  - SIRIUS_STACKED_FFT_CHUNK: size of the FFT buffers filled by one set of launches in MB (default: 2048);
- *  - SIRIUS_STACKED_FFT: native (default: whole planes in shared memory if they fit), planes, lines or cufft;
+ *  - SIRIUS_STACKED_FFT: native (default: whole planes in shared memory if they fit), planes, lines, cufft or
+ *    planes_general (planes without the short kernels of gpu/fft_plane.hpp, for comparison: the same operations, the
+ *    last digits can differ);
  *  - SIRIUS_STACKED_GEMM: auto (default: our kernel for small products, cuBLAS one by one for large ones), native,
  *    cublas or cublas_batched (the results may then depend on the other jobs in the same call);
  *  - SIRIUS_STACKED_GEMM_LARGE: from how many million operations on a product is large (default: 100);

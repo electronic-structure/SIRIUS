@@ -41,6 +41,7 @@
 #include "stacked/failed_matrix.hpp"
 #include "stacked/gpu/dense.hpp"
 #include "stacked/gpu/fft.hpp"
+#include "stacked/gpu/fft_plane.hpp"
 #include "stacked/gpu/memory.hpp"
 
 namespace sirius::stacked {
@@ -181,7 +182,8 @@ class Backend_cuda : public Backend
         fft_native,
         fft_cufft,
         fft_lines,
-        fft_planes
+        fft_planes,
+        fft_planes_general
     };
     enum gemm_method
     {
@@ -250,7 +252,9 @@ class Backend_cuda : public Backend
     /* tables of one-dimensional transforms */
     void* tables_{nullptr};
     Fft_line const* lines_{nullptr};
-    std::vector<int> line_supported_;
+    /* number of stages, 0 if a length is not supported */
+    std::vector<int> line_stages_;
+    zc const* zero_{nullptr};
     /* shared memory that a block may use, in bytes */
     int max_shared_{0};
 
@@ -619,7 +623,23 @@ class Backend_cuda : public Backend
             stick[xy]     = 0;
             xmap[xy % n0] = 0;
         }
+        /* first one of the numbers for which f is true if they follow each other in a periodic sense, otherwise -1 */
+        auto start = [](int n, auto&& f) {
+            int first{-1};
+            for (int i = 0; i < n; i++) {
+                if (f(i) && !f((i + n - 1) % n)) {
+                    if (first >= 0) {
+                        return -1;
+                    }
+                    first = i;
+                }
+            }
+            return first < 0 ? 0 : first;
+        };
         Sphere s{};
+        s.x0      = start(n0, [&](int x) { return xmap[x] == 0; });
+        s.compact = (s.x0 >= 0);
+        std::vector<Fft_column> column(n0);
         std::vector<int> xlist;
         std::vector<int> xself(n0, -1);
         for (int x = 0; x < n0; x++) {
@@ -627,16 +647,22 @@ class Backend_cuda : public Backend
                 xmap[x]  = s.num_x++;
                 xself[x] = x;
                 xlist.push_back(x);
-                for (int y = 0; y < n1; y++) {
-                    if (stick[x + n0 * y] == 0) {
-                        stick[x + n0 * y] = s.num_sticks++;
+                int const y0 = start(n1, [&](int y) { return stick[x + n0 * y] >= 0; });
+                s.compact    = s.compact && y0 >= 0;
+                column[x]    = Fft_column{s.num_sticks, std::max(y0, 0), 0};
+                for (int i = 0; i < n1; i++) {
+                    int& e = stick[x + n0 * ((column[x].y0 + i) % n1)];
+                    if (e == 0) {
+                        e = s.num_sticks++;
                     }
                 }
+                column[x].num = s.num_sticks - column[x].stick;
             }
         }
         size_t const size_z = static_cast<size_t>(s.num_sticks) * n2;
         size_t const size_y = static_cast<size_t>(s.num_x) * n1;
-        size_t const bytes  = (size_z + size_y + 2 * n0 + s.num_x) * sizeof(int);
+        size_t const size   = aligned((size_z + size_y + 2 * n0 + s.num_x) * sizeof(int));
+        size_t const bytes  = size + s.num_x * sizeof(Fft_column);
 
         void* memory = spheres_memory_.allocate(bytes);
         if (!memory) {
@@ -673,7 +699,12 @@ class Backend_cuda : public Backend
             std::copy(xmap.begin(), xmap.end(), h + size_z + size_y);
             std::copy(xself.begin(), xself.end(), h + size_z + size_y + n0);
             std::copy(xlist.begin(), xlist.end(), h + size_z + size_y + 2 * n0);
+            auto* const c = reinterpret_cast<Fft_column*>(reinterpret_cast<char*>(h) + size);
+            for (int i = 0; i < s.num_x; i++) {
+                c[i] = column[(std::max(s.x0, 0) + i) % n0];
+            }
             CALL_CUDA(cudaMemcpyAsync, (d, h, bytes, cudaMemcpyHostToDevice, stream_));
+            s.columns = reinterpret_cast<Fft_column const*>(reinterpret_cast<char*>(d) + size);
             s.zmap  = d;
             s.ymap  = d + size_z;
             s.xmap  = d + size_z + size_y;
@@ -744,6 +775,13 @@ class Backend_cuda : public Backend
         return {width, width * n1__};
     }
 
+    /// Shared memory for a plane and for one more element, which is zero.
+    static int
+    plane_shared_size(int points__, int nspin__, bool density__)
+    {
+        return fft_shared_size(points__, nspin__, density__) + 1;
+    }
+
     /// Kernels for planes need the whole plane in shared memory.
     /** The potential takes many short kernels: at least two blocks should run on a processor at the same time.
      *  This is decided by the box of the job alone, results do not depend on the other jobs. */
@@ -754,9 +792,17 @@ class Backend_cuda : public Backend
             return false;
         }
         size_t const bytes =
-                sizeof(zc) * fft_shared_size(plane_size(job__.box[0], job__.box[1]).second, job__.nspin, density__);
+                sizeof(zc) * plane_shared_size(plane_size(job__.box[0], job__.box[1]).second, job__.nspin, density__);
         size_t const most = max_shared_;
-        return bytes <= ((density__ || fft_ == fft_planes) ? most : most / 2);
+        return bytes <= ((density__ || fft_ == fft_planes || fft_ == fft_planes_general) ? most : most / 2);
+    }
+
+    /// Short kernels for planes work for all usual spheres and boxes; this also depends on the job alone.
+    bool
+    use_short(Fft_piece const& p__) const
+    {
+        return fft_ != fft_planes_general && p__.sphere.compact && line_stages_[p__.n0] >= 2 &&
+               line_stages_[p__.n1] >= 2;
     }
 
     /// Common entry: check, choose the method.
@@ -793,7 +839,7 @@ class Backend_cuda : public Backend
             stats_.num_fft += static_cast<int64_t>(e.nvec) * e.nspin * (density__ ? 1 : 2);
             bool ok = (fft_ != fft_cufft);
             for (int i = 0; i < 3; i++) {
-                ok = ok && e.box[i] <= fft_max_size && line_supported_[e.box[i]];
+                ok = ok && e.box[i] <= fft_max_size && line_stages_[e.box[i]] > 0;
             }
             (ok ? (use_planes(e, density__) ? planes : lines) : library).push_back(e);
         }
@@ -860,6 +906,9 @@ class Backend_cuda : public Backend
             p.plane_lines  = num_lines(p.n2, std::max(p.n0, p.n1));
             p.plane_blocks = (p.n2 + p.plane_lines - 1) / p.plane_lines;
             p.width        = plane_size(p.n0, p.n1).first;
+            p.inv_num_x    = reciprocal(s.num_x);
+            p.inv_n1       = reciprocal(p.n1);
+            p.zero         = zero_;
             p.ngk          = e.ngk;
             p.ld_psi       = e.ld_psi;
             p.ld_hpsi      = e.ld_hpsi;
@@ -995,8 +1044,9 @@ class Backend_cuda : public Backend
         /* descriptors: pieces and for each launch the number of the first block of each piece:
             - transforms along z;
             - lines along y (not for planes);
-            - lines along x or planes (large ones separately), first for collinear, then for spinor wave-functions */
-        constexpr int num_prefix = 6;
+            - lines along x or planes (large ones separately), first for collinear, then for spinor wave-functions;
+            - planes with the short kernels: three numbers of threads for each kind of wave-functions */
+        constexpr int num_prefix = 12;
         constexpr int points_128 = 3072;
         std::array<int, num_prefix> num_shared{};
         Descriptors descr(*this, Descriptors::bytes<Fft_piece>(n) + num_prefix * Descriptors::bytes<int>(n + 1) +
@@ -1023,14 +1073,20 @@ class Backend_cuda : public Backend
             int64_t const nt = static_cast<int64_t>(p.nspin) * p.nband;
             num_blocks[0] += nt * p.stick_blocks;
             int const points = planes__ ? plane_size(p.n0, p.n1).second : fft_block_points;
-            int const k      = 2 * p.nspin + (planes__ && points > points_128);
+            int const shared = planes__ ? plane_shared_size(points, p.nspin, density__)
+                                        : fft_shared_size(points, p.nspin, density__);
+            int k            = 2 * p.nspin + (planes__ && points > points_128);
+            if (planes__ && use_short(p)) {
+                int const threads = plane_num_threads(p.nspin, shared);
+                k                 = 3 + 3 * p.nspin + (threads > 128) + (threads > 256);
+            }
             if (planes__) {
                 num_blocks[k] += static_cast<int64_t>(p.n2) * (density__ ? 1 : p.nband);
             } else {
                 num_blocks[1] += nt * p.plane_blocks * p.sphere.num_x;
                 num_blocks[k] += static_cast<int64_t>(p.plane_blocks) * p.n1 * (density__ ? 1 : p.nband);
             }
-            num_shared[k]   = std::max(num_shared[k], fft_shared_size(points, p.nspin, density__));
+            num_shared[k]   = std::max(num_shared[k], shared);
             pieces.first[i] = p;
             if (*std::max_element(num_blocks.begin(), num_blocks.end()) > INT_MAX) {
                 throw std::runtime_error("stacked engine: too much work for one launch");
@@ -1060,11 +1116,21 @@ class Backend_cuda : public Backend
                 go(Fft_plane_density_kernel<1, 256>{}, 3, num_shared[3]);
                 go(Fft_plane_density_kernel<2, 128>{}, 4, num_shared[4]);
                 go(Fft_plane_density_kernel<2, 256>{}, 5, num_shared[5]);
+                go(Plane_density_kernel<1, 128>{}, 6, num_shared[6]);
+                go(Plane_density_kernel<1, 256>{}, 7, num_shared[7]);
+                go(Plane_density_kernel<1, 512>{}, 8, num_shared[8]);
+                go(Plane_density_kernel<2, 256>{}, 10, num_shared[10]);
+                go(Plane_density_kernel<2, 512>{}, 11, num_shared[11]);
             } else {
                 go(Fft_plane_local_kernel<1, 128>{}, 2, num_shared[2]);
                 go(Fft_plane_local_kernel<1, 256>{}, 3, num_shared[3]);
                 go(Fft_plane_local_kernel<2, 128>{}, 4, num_shared[4]);
                 go(Fft_plane_local_kernel<2, 256>{}, 5, num_shared[5]);
+                go(Plane_local_kernel<1, 128>{}, 6, num_shared[6]);
+                go(Plane_local_kernel<1, 256>{}, 7, num_shared[7]);
+                go(Plane_local_kernel<1, 512>{}, 8, num_shared[8]);
+                go(Plane_local_kernel<2, 256>{}, 10, num_shared[10]);
+                go(Plane_local_kernel<2, 512>{}, 11, num_shared[11]);
                 go(Fft_yz_kernel<z_back, true>{}, 0, fft_block_points);
             }
         } else {
@@ -1676,7 +1742,9 @@ class Backend_cuda : public Backend
         size_t const num_points = static_cast<size_t>(fft_max_size) * (fft_max_size + 1) / 2;
         size_t const bytes_line = aligned(sizeof(Fft_line) * (fft_max_size + 1));
         size_t const bytes_root = aligned(sizeof(zc) * num_points);
-        size_t const bytes      = bytes_line + bytes_root + aligned(sizeof(int) * num_points);
+        size_t const bytes_used = bytes_line + bytes_root + aligned(sizeof(int) * num_points);
+        /* the last element is zero */
+        size_t const bytes = bytes_used + aligned(sizeof(zc));
         CALL_CUDA(cudaMalloc, (&tables_, bytes));
 
         std::unique_ptr<zc[]> host(new zc[bytes / sizeof(zc)]());
@@ -1689,14 +1757,15 @@ class Backend_cuda : public Backend
         auto* const dev_idx  = reinterpret_cast<int*>(d + bytes_line + bytes_root);
 
         lines_ = static_cast<Fft_line const*>(tables_);
-        line_supported_.assign(fft_max_size + 1, 0);
+        zero_  = reinterpret_cast<zc const*>(d + bytes_used);
+        line_stages_.assign(fft_max_size + 1, 0);
         size_t pos{0};
         for (int n = 1; n <= fft_max_size; n++) {
             auto const radix = find_radices(n);
             if (radix.empty()) {
                 continue;
             }
-            line_supported_[n] = 1;
+            line_stages_[n]    = static_cast<int>(radix.size());
             line[n].n          = n;
             line[n].num_stages = static_cast<int>(radix.size());
             int length         = n;
@@ -1753,7 +1822,7 @@ class Backend_cuda : public Backend
     void
     setup(double share__)
     {
-        fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes"});
+        fft_       = env_choice("SIRIUS_STACKED_FFT", {"native", "cufft", "lines", "planes", "planes_general"});
         gemm_      = env_choice("SIRIUS_STACKED_GEMM", {"auto", "native", "cublas", "cublas_batched"});
         gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE",
                                 {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8", "64x64x16", "32x32x64"});
