@@ -62,8 +62,10 @@ static bool
 is_reproducible(Backend const& b__)
 {
 #if defined(SIRIUS_STACKED_CUDA_STANDIN)
-    /* a failure is planted by position in the batch: such jobs are done by another solver */
-    return b__.name() == "cpu" || !std::getenv("CUDA_STANDIN_SYEV_FAIL");
+    /* a failure is planted by position in the batch: such jobs are done by another solver; merged batches have another
+       padding if the other jobs are different */
+    char const* merge = std::getenv("SIRIUS_STACKED_EIG_MERGE");
+    return b__.name() == "cpu" || (!std::getenv("CUDA_STANDIN_SYEV_FAIL") && merge && std::string(merge) == "0");
 #else
     return b__.name() == "cpu";
 #endif
@@ -667,6 +669,80 @@ test_heevd_degenerate(Backend& b__, std::string label__, std::array<int, 3> size
         diff += x == y ? 0 : 1;
     }
     report("heevd, " + label__ + ", one of them alone", diff, is_reproducible(b__) ? 0 : tol);
+}
+
+/// A step of the band solver: many matrices, but only few of them have the same size.
+/** The device pads neighbours to one size. The result is compared with the solver of the CPU, and there must be fewer
+ *  calls of the library than sizes. */
+static void
+test_heevd_mixed(Backend& b__)
+{
+    std::vector<int> sizes;
+    for (int i = 0; i < 40; i++) {
+        sizes.push_back(irnd(1, 230));
+    }
+    sizes.insert(sizes.end(), {31, 32, 33, 128, 129, 300});
+    std::vector<Heevd_job> jobs, ref;
+    std::vector<std::unique_ptr<Pair<complex_t>>> h;
+    std::vector<std::vector<complex_t>> r;
+    for (int n : sizes) {
+        h.push_back(std::make_unique<Pair<complex_t>>(b__, random_hpd(n, n, -0.5 * n)));
+        Heevd_job e;
+        e.n = e.lda = n;
+        e.a         = h.back()->d.data();
+        jobs.push_back(e);
+        r.push_back(h.back()->h);
+        e.a = r.back().data();
+        ref.push_back(e);
+    }
+    auto count = [&]() {
+        int64_t c{0};
+        for (auto const& e : b__.stats().eig) {
+            c += e.num_calls;
+        }
+        return c;
+    };
+    auto const before   = count();
+    auto const repeated = b__.stats().num_eig_repeated;
+    b__.heevd(jobs);
+    auto const num_calls = count() - before;
+    double diff_eval{0};
+    double diff{0};
+    int num_bad{0};
+    for (size_t i = 0; i < jobs.size(); i++) {
+        int const n = sizes[i];
+        heevd_host(ref[i]);
+        if (jobs[i].info) {
+            num_bad++;
+            continue;
+        }
+        diff_eval    = std::max(diff_eval, max_diff(jobs[i].eval, ref[i].eval) / n);
+        auto const z = h[i]->get();
+        for (int j = 0; j < n; j += 1 + n / 16) {
+            for (int k = 0; k < n; k++) {
+                complex_t s = -jobs[i].eval[j] * z[k + n * j];
+                complex_t o = k == j ? -1 : 0;
+                for (int l = 0; l < n; l++) {
+                    s += h[i]->h[k + n * l] * z[l + n * j];
+                    o += std::conj(z[l + n * k]) * z[l + n * j];
+                }
+                diff = std::max({diff, std::abs(s) / n, std::abs(o)});
+            }
+        }
+    }
+    report("heevd, mixed sizes, eigen-values / n", diff_eval, 1e-13);
+    report("heevd, mixed sizes, eigen-vectors", diff, 1e-12);
+    report("heevd, mixed sizes, number of failures", num_bad, 0);
+    char const* merge  = std::getenv("SIRIUS_STACKED_EIG_MERGE");
+    char const* method = std::getenv("SIRIUS_STACKED_EIG");
+    /* matrices which are repeated one by one count, too */
+    if (b__.name() != "cpu" && b__.stats().num_eig_repeated == repeated && !method &&
+        !(merge && std::string(merge) == "0")) {
+        /* sizes after padding: 4 up to 32, 6 up to 128, 4 up to 256, 1 */
+        std::printf("%i matrices in %lld calls of the library\n", static_cast<int>(jobs.size()),
+                    static_cast<long long>(num_calls));
+        report("heevd, mixed sizes, batches are merged", num_calls <= 8 ? 0 : 1, 0);
+    }
 }
 
 static void
@@ -3116,6 +3192,203 @@ scan_heevd(std::string const& name__, bool small__, int repeat__)
     std::fflush(stdout);
 }
 
+/// Calls with many small launches while the other stack keeps the device busy with large ones.
+/** Each launch of the eigen-solver or of potrf needs the result of the one before. If it waits behind the kernels of the
+ *  other stack, such a call takes much longer than alone. Does a CUDA stream of high priority help, and what does it cost
+ *  the other stack? */
+static void
+scan_waiting(std::string const& name__, bool small__, int repeat__)
+{
+    /* the other stack: local potential for all bands of a k-point, or large products */
+    int const box   = small__ ? 18 : 72;
+    int const bands = small__ ? 2 : 800;
+    auto other      = make_backend(name__, 0.25);
+    Sphere_data const sphere({box, box, box}, 0.237, true);
+    int const ngk = static_cast<int>(sphere.index.size());
+    Pair<int> index(*other, sphere.index);
+    Pair<double> v(*other, random_vector<double>(size_t(box) * box * box));
+    Pair<double> ekin(*other, random_vector<double>(ngk));
+    Pair<complex_t> psi(*other, random_vector<complex_t>(size_t(ngk) * bands));
+    Pair<complex_t> hpsi(*other, psi.h);
+    Local_job local;
+    local.box       = sphere.box;
+    local.ngk       = ngk;
+    local.nvec      = bands;
+    local.box_index = index.d.data();
+    local.ekin      = ekin.d.data();
+    local.v[0]      = v.d.data();
+    local.psi       = psi.d.data();
+    local.hpsi      = hpsi.d.data();
+    local.ld_psi = local.ld_hpsi = ngk;
+    int const m                  = small__ ? 64 : 800;
+    int const l                  = small__ ? 64 : 40000;
+    Device_array<complex_t> a(*other, size_t(l) * m);
+    Device_array<complex_t> c(*other, size_t(m) * m);
+    other->zero(a.data(), a.size() * sizeof(complex_t));
+    Gemm_job product;
+    product.op_a = 'C';
+    product.m = product.n = m;
+    product.k             = l;
+    product.a = product.b = a.data();
+    product.c             = c.data();
+    product.lda = product.ldb = l;
+    product.ldc               = m;
+    std::vector<std::function<void()>> const load(
+            {[&]() { other->apply_local({local}); }, [&]() { other->gemm({product}); }});
+    auto wait = [&]() {
+        char dummy;
+        other->copy_to_host(&dummy, c.data(), 1);
+    };
+
+    struct Row
+    {
+        std::string label;
+        std::vector<int> sizes;
+        bool potrf;
+        char const* merge;
+    };
+    /* sizes in a step of the band solver, a crystal with 16 k-points and 400 bands */
+    std::vector<int> const mixture(
+            small__ ? std::vector<int>({40, 30, 24, 17})
+                    : std::vector<int>({792, 760, 728, 700, 640, 610, 560, 497, 430, 396, 396, 330, 260, 180, 90, 26}));
+    int const num   = small__ ? 2 : 16;
+    int const n1    = small__ ? 24 : 256;
+    int const n2    = small__ ? 40 : 800;
+    auto const name = [](std::string s__, int n__) { return s__ + " " + std::to_string(n__); };
+    std::vector<Row> const rows({{name("potrf", n1), std::vector<int>(num, n1), true, "1"},
+                                 {name("potrf", n2), std::vector<int>(num, n2), true, "1"},
+                                 {name("eigen-solver", n1), std::vector<int>(num, n1), false, "1"},
+                                 {name("eigen-solver", n2), std::vector<int>(num, n2), false, "1"},
+                                 {"mixed sizes, not merged", mixture, false, "0"},
+                                 {"mixed sizes, merged", mixture, false, "1"}});
+    std::printf(
+            "\nms per call with %i matrices alone and while another stack works on the device without a break; "
+            "%%: speed of the other stack,\n100 - as if it had the device for itself; priority: the calls of this row "
+            "are in a CUDA stream of high priority\n",
+            num);
+    std::printf("%-26s %9s %17s %17s | %9s %17s %17s\n", "", "alone", "potential", "products", "priority:", "potential",
+                "products");
+    /* calls of the other stack per ms without a second stack */
+    std::array<double, 2> speed;
+    for (int w = 0; w < 2; w++) {
+        load[w]();
+        wait();
+        double t{1e10};
+        for (int r = 0; r < repeat__; r++) {
+            t = std::min(t, time_at_once({[&]() {
+                             for (int i = 0; i < 4; i++) {
+                                 load[w]();
+                             }
+                             wait();
+                         }}));
+        }
+        speed[w] = 4 / t;
+    }
+    int64_t num_queries{0};
+    double seconds_queries{0};
+    for (auto const& row : rows) {
+        size_t size{0};
+        for (int n : row.sizes) {
+            size += static_cast<size_t>(n) * n;
+        }
+        std::vector<complex_t> h(size, 0);
+        size_t pos{0};
+        for (int n : row.sizes) {
+            for (int j = 0; j < n; j++) {
+                for (int i = 0; i < j; i++) {
+                    h[pos + i + size_t(n) * j] = complex_t(rnd(), rnd());
+                }
+                /* positive definite for potrf */
+                h[pos + j + size_t(n) * j] = 2 * n;
+            }
+            pos += static_cast<size_t>(n) * n;
+        }
+        std::printf("%-26s", row.label.c_str());
+        for (char const* priority : {"0", "1"}) {
+            Environment env({{"SIRIUS_STACKED_PRIORITY", priority}, {"SIRIUS_STACKED_EIG_MERGE", row.merge}});
+            auto b = make_backend(name__, 0.25);
+            Device_array<complex_t> matrix(*b, size), work(*b, size);
+            b->copy_to_device(matrix.data(), h.data(), size * sizeof(complex_t));
+            auto call = [&]() {
+                Copy_job copy;
+                copy.m = copy.ld_src = copy.ld_dst = static_cast<int>(size);
+                copy.src                           = matrix.data();
+                copy.dst                           = work.data();
+                copy.col                           = {0};
+                b->copy({copy});
+                char dummy;
+                b->copy_to_host(&dummy, work.data(), 1);
+                std::vector<Heevd_job> eig;
+                std::vector<Potrf_job> chol;
+                size_t p{0};
+                for (int n : row.sizes) {
+                    if (row.potrf) {
+                        Potrf_job j;
+                        j.n = j.lda = n;
+                        j.a         = work.data() + p;
+                        chol.push_back(j);
+                    } else {
+                        Heevd_job j;
+                        j.n = j.lda = n;
+                        j.a         = work.data() + p;
+                        eig.push_back(j);
+                    }
+                    p += static_cast<size_t>(n) * n;
+                }
+                return time_at_once({[&]() { row.potrf ? b->potrf(chol) : b->heevd(eig); }});
+            };
+            /* tables and code of the library are loaded by the first call */
+            call();
+            for (int w = -1; w < 2; w++) {
+                std::atomic<bool> stop{false};
+                std::atomic<int> calls{0};
+                std::thread thread;
+                if (w >= 0) {
+                    thread = std::thread([&]() {
+                        while (!stop) {
+                            for (int i = 0; i < 4; i++) {
+                                load[w]();
+                            }
+                            wait();
+                            calls += 4;
+                        }
+                    });
+                    while (!calls) {
+                        std::this_thread::yield();
+                    }
+                }
+                int const before = calls;
+                auto const start = std::chrono::steady_clock::now();
+                double t{0};
+                for (int r = 0; r < repeat__; r++) {
+                    t += call() / repeat__;
+                }
+                /* a short call: the other stack is watched for longer, but then its speed says little */
+                int const done  = calls - before;
+                double const ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                stop            = true;
+                if (thread.joinable()) {
+                    thread.join();
+                }
+                if (w < 0) {
+                    std::printf("%s %9.2f", priority[0] == '1' ? " |" : "", t);
+                } else if (done >= 8) {
+                    std::printf(" %11.2f %4.0f%%", t, 100 * done / ms / speed[w]);
+                } else {
+                    std::printf(" %11.2f    - ", t);
+                }
+            }
+            auto const s = b->stats();
+            num_queries += s.num_eig_queries;
+            seconds_queries += s.seconds_eig_queries;
+        }
+        std::printf("\n");
+    }
+    std::printf("size of the work space of the eigen-solver: %lld questions to the library, %.3f ms each\n",
+                static_cast<long long>(num_queries), 1e3 * seconds_queries / std::max<int64_t>(1, num_queries));
+    std::fflush(stdout);
+}
+
 /// Time of one H application for a given box, all bands in one job.
 static void
 benchmark(Backend& b__, int n__, int nvec__)
@@ -3178,6 +3451,7 @@ main(int argn, char** argv)
             test_lapack(*backend);
             test_heevd_degenerate(*backend, "degenerate levels", {64, 61, 48}, 384, 1);
             test_heevd_degenerate(*backend, "large", {600, 520, 870}, 3, 29);
+            test_heevd_mixed(*backend);
             test_heevd_host(*backend);
             test_projectors(*backend);
             test_residuals(*backend);
@@ -3235,6 +3509,7 @@ main(int argn, char** argv)
             scan_gemm(name, small, n);
             scan_fft(name, small, n);
             scan_heevd(name, small, n);
+            scan_waiting(name, small, n);
         }
     }
     sirius::finalize(1);

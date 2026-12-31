@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <new>
@@ -234,6 +235,10 @@ class Backend_cuda : public Backend
     int gemm_streams_{1};
     int plane_rows_{1};
     int eig_{eig_auto};
+    bool eig_merge_{true};
+    /* second stream, its kernels go before those of all other streams; not used by default */
+    cudaStream_t urgent_{nullptr};
+    cudaEvent_t handover_{nullptr};
     bool check_{false};
     /* time of each kernel: the queue is emptied before and after it, which costs some speed */
     bool profile_{false};
@@ -417,6 +422,41 @@ class Backend_cuda : public Backend
             b_.poison(b_.work_, b_.work_touched_);
             b_.work_touched_ = 0;
             b_.stats_.seconds += seconds_since(start_);
+        }
+    };
+
+    /// Work with many small launches, one after the other: between two of them the device can go to another stack.
+    /** Each launch then waits for large kernels which are already in the queue. In a stream of high priority it is the
+     *  next one as soon as there is room. */
+    class Urgent
+    {
+      private:
+        Backend_cuda& b_;
+        cudaStream_t const usual_;
+
+      public:
+        explicit Urgent(Backend_cuda& b__)
+            : b_{b__}
+            , usual_{b__.stream_}
+        {
+            if (b_.urgent_) {
+                CALL_CUDA(cudaEventRecord, (b_.handover_, usual_));
+                CALL_CUDA(cudaStreamWaitEvent, (b_.urgent_, b_.handover_, 0));
+                b_.stream_ = b_.urgent_;
+            }
+        }
+        Urgent(Urgent const&) = delete;
+        Urgent&
+        operator=(Urgent const&) = delete;
+        ~Urgent()
+        {
+            if (b_.urgent_) {
+                if (cudaEventRecord(b_.handover_, b_.urgent_) != cudaSuccess ||
+                    cudaStreamWaitEvent(usual_, b_.handover_, 0) != cudaSuccess) {
+                    cudaStreamSynchronize(b_.urgent_);
+                }
+                b_.stream_ = usual_;
+            }
         }
     };
 
@@ -1508,6 +1548,7 @@ class Backend_cuda : public Backend
         std::array<int, 3> const key{method__, size__, batch__};
         auto it = eig_work_.find(key);
         if (it == eig_work_.end()) {
+            auto const start = std::chrono::steady_clock::now();
             std::pair<size_t, size_t> w{0, 0};
             if (method__ == eig_jacobi) {
                 int lwork{0};
@@ -1528,8 +1569,111 @@ class Backend_cuda : public Backend
                 eig_work_.clear();
             }
             it = eig_work_.emplace(key, w).first;
+            stats_.num_eig_queries++;
+            stats_.seconds_eig_queries += seconds_since(start);
         }
         return it->second;
+    }
+
+    /// Estimate of the time of one call of the library in ms.
+    /** Measured on a GH200 with random matrices (cuSOLVER of CUDA 13.4): the batched solver is not faster than one matrix
+     *  after the other for up to three or four of them, and a larger batch costs almost nothing but a fixed time, which
+     *  comes from the launches for each column. The jump at 128 belongs to the library. Only the choice of the batches
+     *  depends on these numbers. */
+    static double
+    eig_time(int size__, int batch__)
+    {
+        struct Row
+        {
+            int n;
+            double alone, fixed, each;
+        };
+        static constexpr std::array<Row, 13> table({{{32, 0.4, 0.4, 0.002},
+                                                     {48, 0.55, 0.33, 0.0036},
+                                                     {64, 0.7, 0.42, 0.0046},
+                                                     {112, 1.2, 1.1, 0.0194},
+                                                     {128, 1.35, 1.4, 0.031},
+                                                     {144, 1.5, 4.8, 0.032},
+                                                     {192, 1.95, 6.0, 0.054},
+                                                     {224, 2.3, 7.0, 0.088},
+                                                     {384, 4.27, 12.5, 0.313},
+                                                     {576, 7.16, 23.5, 0.843},
+                                                     {800, 10.5, 37.4, 1.69},
+                                                     {1184, 18.5, 55, 4.7},
+                                                     {1536, 28, 75, 10}}});
+        size_t i{1};
+        while (i + 1 < table.size() && size__ > table[i].n) {
+            i++;
+        }
+        auto const& a  = table[i - 1];
+        auto const& b  = table[i];
+        double const x = std::max(0.0, static_cast<double>(size__ - a.n) / (b.n - a.n));
+        auto mix       = [x](double u, double v) { return u + x * (v - u); };
+        return std::min(batch__ * mix(a.alone, b.alone), mix(a.fixed, b.fixed) + batch__ * mix(a.each, b.each));
+    }
+
+    /// Matrices which the library gets together, all padded to the same size.
+    struct Eig_group
+    {
+        int method;
+        int size;
+        int first;
+        int count;
+    };
+
+    /// Sort the list and divide it into groups.
+    /** All matrices of one size are in one group. In a step of the band solver every k-point has another number of new
+     *  bands: many groups with few matrices. With merge__ neighbours are united and padded to the size of the largest one
+     *  if this is faster according to eig_time(). */
+    std::vector<Eig_group>
+    eig_groups(std::vector<Heevd_job> const& jobs__, std::vector<int>& list__, bool again__) const
+    {
+        auto method = [&](int i) { return again__ ? static_cast<int>(eig_single) : find_eig_method(jobs__[i].n); };
+        auto size   = [&](int i) { return eig_size(jobs__[i].n, method(i)); };
+        std::stable_sort(list__.begin(), list__.end(), [&](int i, int j) {
+            return std::pair<int, int>(method(i), size(i)) < std::pair<int, int>(method(j), size(j));
+        });
+        std::vector<Eig_group> groups;
+        for (int k = 0; k < static_cast<int>(list__.size()); k++) {
+            int const i = list__[k];
+            if (groups.empty() || groups.back().size != size(i) || groups.back().method != method(i)) {
+                groups.push_back({method(i), size(i), k, 0});
+            }
+            groups.back().count++;
+        }
+        if (!eig_merge_ || again__) {
+            return groups;
+        }
+        /* best[i]: shortest time for the first i groups, the last batch begins with group from[i] */
+        size_t const n = groups.size();
+        std::vector<double> best(n + 1, 0);
+        std::vector<size_t> from(n + 1, 0);
+        for (size_t i = 1; i <= n; i++) {
+            auto const& last = groups[i - 1];
+            best[i]          = std::numeric_limits<double>::max();
+            int count{0};
+            for (size_t j = i; j-- > 0;) {
+                count += groups[j].count;
+                double const t = best[j] + eig_time(last.size, count);
+                if (t < best[i]) {
+                    best[i] = t;
+                    from[i] = j;
+                }
+                if (last.method == eig_single) {
+                    /* one matrix after the other: nothing to win */
+                    break;
+                }
+            }
+        }
+        std::vector<Eig_group> merged;
+        for (size_t i = n; i > 0; i = from[i]) {
+            auto g  = groups[i - 1];
+            g.first = groups[from[i]].first;
+            g.count = groups[i - 1].first + groups[i - 1].count - g.first;
+            merged.push_back(g);
+        }
+        std::reverse(merged.begin(), merged.end());
+        return merged;
     }
 
     static char const*
@@ -1578,16 +1722,12 @@ class Backend_cuda : public Backend
             return;
         }
         int const num = static_cast<int>(list__.size());
-        auto method   = [&](int i) { return again__ ? static_cast<int>(eig_single) : find_eig_method(jobs__[i].n); };
-        auto size     = [&](int i) { return eig_size(jobs__[i].n, method(i)); };
-        std::stable_sort(list__.begin(), list__.end(), [&](int i, int j) {
-            return std::pair<int, int>(method(i), size(i)) < std::pair<int, int>(method(j), size(j));
-        });
+        auto const groups = this->eig_groups(jobs__, list__, again__);
 
         /* results of all jobs are fetched together: eigen-values, norms and traces, status, info of the solver */
         size_t num_eval{0};
-        for (int i : list__) {
-            num_eval += size(i);
+        for (auto const& g : groups) {
+            num_eval += static_cast<size_t>(g.size) * g.count;
         }
         size_t const result_bytes = (num_eval + 2 * num) * sizeof(double) + 2 * num * sizeof(int);
         char* const result        = static_cast<char*>(work_allocate(result_bytes));
@@ -1598,6 +1738,8 @@ class Backend_cuda : public Backend
         /* error code of the library if it has refused the call; size of the batch */
         std::vector<int> library_error(num, 0);
         std::vector<int> batch(num, 0);
+        std::vector<int> size(num, 0);
+        std::vector<int> method(num, 0);
         /* host work space must live until the device is done, also if something below throws */
         struct Host_work
         {
@@ -1614,13 +1756,14 @@ class Backend_cuda : public Backend
 
         size_t const mark = work_used_;
         size_t w_pos{0};
+        size_t group{0};
         for (int first = 0; first < num;) {
-            int const n0  = size(list__[first]);
-            int const mth = method(list__[first]);
-            int last      = first;
-            while (last < num && size(list__[last]) == n0 && method(list__[last]) == mth) {
-                last++;
+            if (first == groups[group].first + groups[group].count) {
+                group++;
             }
+            int const n0   = groups[group].size;
+            int const mth  = groups[group].method;
+            int const last = groups[group].first + groups[group].count;
             /* a batch must fit into the work space; it is also kept below 2 GB and 32768 matrices as other users of
                the batched solver do */
             size_t const matrix_bytes = sizeof(zc) * n0 * n0;
@@ -1673,6 +1816,15 @@ class Backend_cuda : public Backend
             auto* zz        = reinterpret_cast<cuDoubleComplex*>(z);
             double* const e = w + w_pos;
             int err{0};
+            auto& stat =
+                    stats_.eig[std::lower_bound(Backend_stats::eig_sizes.begin(), Backend_stats::eig_sizes.end(), n0) -
+                               Backend_stats::eig_sizes.begin()];
+            int const together = mth == eig_single ? 1 : count;
+            stat.num_calls += count / together;
+            stat.num_matrices += count;
+            stat.num_alone += together == 1 ? count : 0;
+            stat.largest             = std::max<int64_t>(stat.largest, together);
+            auto const start_library = std::chrono::steady_clock::now();
             if (mth == eig_jacobi) {
                 timed("cusolverDnZheevjBatched", count, [&]() {
                     err = cusolverDnZheevjBatched(solver_, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, n0, zz, n0,
@@ -1698,6 +1850,7 @@ class Backend_cuda : public Backend
                     });
                 }
             }
+            stats_.seconds_eig_library += seconds_since(start_library);
             if (err == 0) {
                 run(Eig_check_kernel{items.second}, count);
                 run(Eig_unpack_kernel{items.second, prefix.second, count}, num_col);
@@ -1705,13 +1858,17 @@ class Backend_cuda : public Backend
                 /* the call was refused: the matrices of these jobs are still intact */
                 std::fill(library_error.begin() + first, library_error.begin() + first + count, err);
             }
-            std::fill(batch.begin() + first, batch.begin() + first + count, mth == eig_single ? 1 : count);
+            std::fill_n(batch.begin() + first, count, together);
+            std::fill_n(size.begin() + first, count, n0);
+            std::fill_n(method.begin() + first, count, mth);
             w_pos += static_cast<size_t>(n0) * count;
             first += count;
             work_used_ = mark;
         }
 
-        char const* h       = this->fetch(result, result_bytes);
+        double const waiting = stats_.seconds_waiting;
+        char const* h        = this->fetch(result, result_bytes);
+        stats_.seconds_eig_waiting += stats_.seconds_waiting - waiting;
         host_work.in_use    = false;
         double const* h_w   = reinterpret_cast<double const*>(h);
         double const* h_nrm = h_w + num_eval;
@@ -1728,10 +1885,10 @@ class Backend_cuda : public Backend
                    put in order, for the vectors this change is not larger than their error */
                 std::sort(job.eval.begin(), job.eval.end());
             } else {
-                describe_failure(job, again__ ? "Xsyevd in reversed order" : eig_name(method(i)), size(i), batch[k],
+                describe_failure(job, again__ ? "Xsyevd in reversed order" : eig_name(method[k]), size[k], batch[k],
                                  num, status__[i], library_error[k], h_status[num + k], h_w + w_pos, h_nrm + 2 * k);
             }
-            w_pos += size(i);
+            w_pos += size[k];
         }
     }
 
@@ -1787,6 +1944,13 @@ class Backend_cuda : public Backend
         cudaSetDevice(device_);
         if (stream_) {
             cudaStreamSynchronize(stream_);
+        }
+        if (urgent_) {
+            cudaStreamSynchronize(urgent_);
+            cudaStreamDestroy(urgent_);
+        }
+        if (handover_) {
+            cudaEventDestroy(handover_);
         }
         for (auto& e : extra_) {
             if (e.stream) {
@@ -1942,6 +2106,7 @@ class Backend_cuda : public Backend
         gemm_tile_ = env_choice("SIRIUS_STACKED_GEMM_TILE", {"32x32x32", "64x32x32", "64x64x32", "64x64x32r8",
                                                              "64x64x16", "32x32x64", "32x32x32simple"});
         eig_       = env_choice("SIRIUS_STACKED_EIG", {"auto", "jacobi", "batched", "single"});
+        eig_merge_ = env_choice("SIRIUS_STACKED_EIG_MERGE", {"1", "0"}) == 0;
         check_     = env_choice("SIRIUS_STACKED_CHECK", {"0", "1"}) == 1;
         profile_   = env_choice("SIRIUS_STACKED_PROFILE", {"0", "1"}) == 1;
         times_     = env_choice("SIRIUS_STACKED_TIMES", {"1", "0"}) == 0;
@@ -1977,7 +2142,12 @@ class Backend_cuda : public Backend
             CALL_LIB(cublasSetStream, (e.blas, e.stream));
         }
         CALL_LIB(cusolverDnCreate, (&solver_));
-        CALL_LIB(cusolverDnSetStream, (solver_, stream_));
+        if (env_choice("SIRIUS_STACKED_PRIORITY", {"0", "1"}) == 1) {
+            /* the number is clamped to the highest priority which the device has */
+            CALL_CUDA(cudaStreamCreateWithPriority, (&urgent_, cudaStreamNonBlocking, -100));
+            CALL_CUDA(cudaEventCreateWithFlags, (&handover_, cudaEventDisableTiming));
+        }
+        CALL_LIB(cusolverDnSetStream, (solver_, urgent_ ? urgent_ : stream_));
         CALL_LIB(cusolverDnCreateParams, (&solver_params_));
         CALL_LIB(cusolverDnCreateSyevjInfo, (&jacobi_params_));
         CALL_LIB(cusolverDnXsyevjSetSortEig, (jacobi_params_, 1));
@@ -2430,6 +2600,7 @@ class Backend_cuda : public Backend
     potrf(std::vector<Potrf_job>& jobs__) override
     {
         Entry entry(*this, work_t::potrf, jobs__.size());
+        Urgent urgent(*this);
         stats_.num_jobs += jobs__.size();
         /* largest first: the launch for a panel takes only those that still have it */
         std::vector<int> list;
@@ -2519,6 +2690,7 @@ class Backend_cuda : public Backend
     heevd(std::vector<Heevd_job>& jobs__) override
     {
         Entry entry(*this, work_t::heevd, jobs__.size());
+        Urgent urgent(*this);
         stats_.num_jobs += jobs__.size();
         std::vector<int> list;
         for (size_t i = 0; i < jobs__.size(); i++) {

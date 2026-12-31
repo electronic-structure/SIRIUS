@@ -214,6 +214,16 @@ struct Work_time
 };
 
 /// Counters which show how well the work is stacked.
+/// Calls of the eigen-solver library for matrices of similar size.
+struct Eig_batches
+{
+    /* number of calls, of matrices and of calls with a single matrix; largest number of matrices in a call */
+    int64_t num_calls{0};
+    int64_t num_matrices{0};
+    int64_t num_alone{0};
+    int64_t largest{0};
+};
+
 struct Backend_stats
 {
     /* number of jobs received */
@@ -243,6 +253,15 @@ struct Backend_stats
      * device; what is left is the preparation of launches */
     double seconds{0};
     double seconds_waiting{0};
+    /* batches of the eigen-solver by the size of the matrices after padding, up to eig_sizes[i], the last ones are larger;
+     * parts of the seconds above: questions for the size of the work space and how many, calls of the library, waiting for
+     * the results */
+    static constexpr std::array<int, 6> eig_sizes{32, 128, 256, 512, 1024, 1 << 30};
+    std::array<Eig_batches, 6> eig;
+    int64_t num_eig_queries{0};
+    double seconds_eig_queries{0};
+    double seconds_eig_library{0};
+    double seconds_eig_waiting{0};
     /* time on the device for each kind of calls, and the time between the calls when the queue of this backend was empty;
      * only a backend for a device fills it */
     std::array<Work_time, static_cast<int>(work_t::num)> work;

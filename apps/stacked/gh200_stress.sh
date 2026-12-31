@@ -182,7 +182,7 @@ def flat(x):
     return sum((flat(y) for y in x), []) if isinstance(x, list) else [x]
 
 
-first, bad, solved, repeated, different, largest, other, other_diff = {}, 0, 0, 0, 0, 0.0, 0, 0.0
+first, bad, solved, repeated, different, largest, steps, other, other_diff = {}, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0
 for n in range(num):
     name = "%s/stress.%i.jsonl" % (work, n)
     count = 0
@@ -205,15 +205,19 @@ for n in range(num):
             other_diff = max([other_diff, abs(x[1] - y[1])])
         elif x != y:
             different += 1
-            largest = max([largest] + [abs(p - q) for p, q in zip(x[1:], y[1:])])
-            if len(x) != len(y) or x[0] != y[0]:
+            d = max([abs(p - q) for p, q in zip(x[1:], y[1:])] + [0.0 if len(x) == len(y) else 1.0])
+            if x[0] == y[0]:
+                largest = max(largest, d)
+            else:
+                # rounding errors depend on the other crystals: one more step ends at another density within the tolerance
+                steps = max(steps, d)
                 print("run %i, %s: %i SCF steps, before %i" % (n, d["id"], x[0], y[0]))
     if count != crystals and n != num - 1:
         print("run %i: only %i of %i crystals" % (n, count, crystals))
-print("%i results, %i failed, %i were repeated, %i not identical to the first one, largest difference %.1e" %
-      (solved, bad, repeated, different, largest))
+print("%i results, %i failed, %i were repeated, %i not identical to the first one, largest difference %.1e, with another number "
+      "of SCF steps %.1e" % (solved, bad, repeated, different, largest, steps))
 print("SIRIUS_STACKED_EIG=single: %i results, largest difference of the energy %.1e Ha" % (other, other_diff))
-sys.exit(bad + repeated > 0 or largest > 1e-7 or other_diff > 1e-5 or not solved)
+sys.exit(bad + repeated > 0 or largest > 1e-7 or steps > 1e-6 or other_diff > 1e-5 or not solved)
 PY
     [ "${PIPESTATUS[0]}" = 0 ] || problem "some crystals have failed, were repeated or have different results"
 fi

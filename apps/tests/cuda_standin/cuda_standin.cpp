@@ -484,6 +484,12 @@ cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned)
 }
 
 cudaError_t
+cudaStreamCreateWithPriority(cudaStream_t* stream, unsigned flags, int)
+{
+    return cudaStreamCreateWithFlags(stream, flags);
+}
+
+cudaError_t
 cudaStreamDestroy(cudaStream_t stream)
 {
     STANDIN_LOCK;

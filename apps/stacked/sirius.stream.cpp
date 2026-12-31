@@ -83,6 +83,8 @@ Options:
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
   --stacks=N            stacks which are in work on the device at the same time (default 2); each has its own thread and
                         its own part of the device memory; one for the rest of the run after a crystal which needs more
+  --reserve_cores=yes|no
+                        each device thread has a core of its own and there are as many host threads less (default no)
   --open_stack=yes|no   crystals enter and leave a stack before each step of the band solver and not only when all of
                         them are finished; the results are the same (default no)
   --max_active=N        most crystals on the device at once, all stacks together (default 512)
@@ -192,6 +194,11 @@ parse_options(int argn__, char** argv__)
             o.stream.num_device_threads = std::max(1, static_cast<int>(number()));
         } else if (key == "--stacks") {
             o.stream.num_stacks = std::max(1, static_cast<int>(number()));
+        } else if (key == "--reserve_cores") {
+            if (val != "yes" && val != "no") {
+                bad_usage("--reserve_cores must be yes or no");
+            }
+            o.stream.reserve_cores = val == "yes";
         } else if (key == "--open_stack") {
             if (val != "yes" && val != "no") {
                 bad_usage("--open_stack must be yes or no");
@@ -737,10 +744,10 @@ compute(Options const& o__, std::set<std::string> const& only__)
                  * backend is host work which keeps the device idle. */
                 auto const& d = s.device;
                 std::cout << std::setprecision(2) << "\ndevice thread" << (s.num_stacks > 1 ? "s" : "") << " ("
-                          << s.num_stacks << "), seconds: idle " << s.device_idle
-                          << ", waiting for the device " << d.seconds_waiting << ", starting work on the device "
-                          << d.seconds - d.seconds_waiting << ", own work " << s.device_busy - d.seconds
-                          << "\n  stages:";
+                          << s.num_stacks << "), seconds: idle " << s.device_idle << ", waiting for the device "
+                          << d.seconds_waiting << ", starting work on the device " << d.seconds - d.seconds_waiting
+                          << ", own work " << s.device_busy - d.seconds << "; ready but without a core "
+                          << s.device_no_core << "\n  stages:";
                 for (auto const& e : s.stage_seconds) {
                     std::cout << " " << e.first << " " << e.second;
                 }
@@ -770,6 +777,25 @@ compute(Options const& o__, std::set<std::string> const& only__)
                     }
                     std::printf("\n%-14s %9.2f %6.1f%%   the queue of a stack is empty", "between", d.seconds_between,
                                 100 * d.seconds_between / sum);
+                    std::fflush(stdout);
+                }
+                if (d.num_eig_queries) {
+                    std::printf("\neigen-solver, seconds of the device threads: %.2f in %lld questions for the size of "
+                                "the work "
+                                "space, %.2f in calls of the library, %.2f in waiting for the results",
+                                d.seconds_eig_queries, static_cast<long long>(d.num_eig_queries), d.seconds_eig_library,
+                                d.seconds_eig_waiting);
+                    for (size_t i = 0; i < d.eig.size(); i++) {
+                        auto const& e = d.eig[i];
+                        if (e.num_calls) {
+                            std::printf("\n  n up to %-10s %9lld calls %11lld matrices %8.1f in a batch %7lld at most "
+                                        "%9lld alone",
+                                        i + 1 < d.eig.size() ? std::to_string(d.eig_sizes[i]).c_str() : "any",
+                                        static_cast<long long>(e.num_calls), static_cast<long long>(e.num_matrices),
+                                        static_cast<double>(e.num_matrices) / e.num_calls,
+                                        static_cast<long long>(e.largest), static_cast<long long>(e.num_alone));
+                        }
+                    }
                     std::fflush(stdout);
                 }
                 if (s.united > 0) {

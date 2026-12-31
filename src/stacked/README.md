@@ -11,8 +11,9 @@ Solves many small crystals together. Bands, k-points and crystals are packed int
 - `stream`: takes crystals from a queue, admits as many as fit into the device memory, relaxes them, lets finished
   ones leave and new ones enter. A failing crystal is reported and removed; the others never notice.
 
-Rules: a crystal gives the same answer alone, in any batch and in any order; energies, forces and stresses agree with
-`sirius.scf` to 1e-6 at tight convergence.
+Rules: a crystal gives the same answer alone, in any batch and in any order, apart from rounding errors; energies, forces
+and stresses agree with `sirius.scf` to 1e-6 at tight convergence. Rounding errors depend on the other crystals because the
+eigen-solver of the device pads matrices of different size to one size (see "CUDA backend").
 
 ## Band solver
 
@@ -51,10 +52,12 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 - Stacks: bands are computed when a quarter of the active crystals is ready (`--min_stack`), density when all crystals
   of the last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
   nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- `--reserve_cores=yes` gives each device thread a core of its own and starts as many host threads less. The summary
+  prints how long the device threads were ready but had no core; the option can only win this time.
 - `--stacks=2` (the default) keeps two stacks in work: two device threads, each with its own backend (CUDA stream) and
   half of the device memory. A crystal stays with one of them. While the device works on one stack the thread of the other
   one prepares launches. A crystal gets the same answer with one and with two stacks
-  (checked on the CPU stand-in to the last bit). If a crystal needs more than half of the device, no other one enters, and
+  (checked on the CPU stand-in, with `SIRIUS_STACKED_EIG_MERGE=0` to the last bit). If a crystal needs more than half of the device, no other one enters, and
   when the device is empty a single stack gets all of it for the rest of the run ("one stack after" in the summary).
 - Measured on one GH200 with 72 host threads, crystals of 1 to 5 atoms, SCF, forces and stress, steady state:
 
@@ -154,6 +157,16 @@ Only the steady state tells the speed for a long list. The table also says why t
 The table before it has the time on the device for each kind of call (from CUDA events, `SIRIUS_STACKED_TIMES=0` switches them
 off). `between` is the time without any call in the queue. Two stacks share the device: a call takes longer then, and what one
 kind of call costs is only seen with `--stacks=1`.
+
+In a step of the band solver each k-point has another number of new bands, so there are many matrices, but few of the same
+size. cuSOLVER needs matrices of one size, and a batch of 16 takes hardly longer than one of 4 (n = 800 on a GH200: 65 and
+40 ms). Therefore neighbours are padded to one size and solved together where measured times (`eig_time()`) say that this is
+faster. A crystal then has other rounding errors in another stack, and degenerate levels can get other eigen-vectors.
+`SIRIUS_STACKED_EIG_MERGE=0` switches this off. The summary of `sirius.stream` lists the batches.
+
+The eigen-solver and `potrf` make many small launches, one after the other. If another stack has large kernels in the queue,
+each of these launches may have to wait. `SIRIUS_STACKED_PRIORITY=1` gives them a CUDA stream of high priority; if it helps
+is not known yet, the comparison of versions (`--scan`) measures it.
 
 cuSOLVER does not converge for some matrices of crystals with high symmetry. Such a matrix is solved again alone with
 `Xsyevd`, with its rows and columns in reversed order (in the same order 49 of 134 matrices failed again; eight of
