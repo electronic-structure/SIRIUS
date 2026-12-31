@@ -35,6 +35,7 @@ Environment variables:
   GH200_PROCESSES       numbers of processes (default: \"1 4 8 16 32\")
   GH200_CRYSTALS        length of the list (default: 192)
   GH200_CORES           number of host cores (default: all, but not more than 72)
+  GH200_STREAM_OPTIONS  more options for sirius.stream (default: none)
   GH200_MINUTES         time for everything (default: 57)
   GH200_WORK            folder for temporary files (default: a new one in /dev/shm, removed at the end)
   GH200_PART            only these runs, for example \"stream 1 4\": stream and numbers of processes. There is no
@@ -676,7 +677,8 @@ if [ $run_stream = 1 ]; then
     mark start "compare: stream"
     CUDA_VISIBLE_DEVICES="$gpu" CUDA_MPS_PIPE_DIRECTORY="$work/no_mps" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
         $LAUNCH timeout --foreground -s TERM -k 60 "$limit" taskset -c "$core_list" "$stream" --input="$work/list.jsonl" \
-        --output="$work/stream.out.jsonl" --backend=cuda --threads="$num_cores" --quiet --overwrite > "$work/stream.log" 2>&1 &
+        --output="$work/stream.out.jsonl" --backend=cuda --threads="$num_cores" --quiet --overwrite \
+        $GH200_STREAM_OPTIONS > "$work/stream.log" 2>&1 &
     child=$!
     wait $child
     code=$?

@@ -46,7 +46,7 @@ Environment variables:
   GH200_CELLS_ITERATIONS      SCF iterations of the cells after the first one (default: 4)
   GH200_CELLS_HOST_MEMORY     --host_memory of sirius.stream in GB (default: 90)
   GH200_CELLS_HOST_LIMIT      a run with more host memory in GB is stopped (default: 105, a module has 120)
-  GH200_CELLS_STREAM_OPTIONS  more options for sirius.stream
+  GH200_CELLS_STREAM_OPTIONS  more options for sirius.stream (default: GH200_STREAM_OPTIONS)
   GH200_SPECIES               folder which was written by larger_cells/make_species.py: nothing is downloaded
 "
 log=gh200_large.log

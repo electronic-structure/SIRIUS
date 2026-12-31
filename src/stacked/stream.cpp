@@ -22,7 +22,10 @@
 #include <mutex>
 #include <thread>
 #include <tuple>
+#include <fstream>
+#include <set>
 #include <malloc.h>
+#include <sched.h>
 #include <unistd.h>
 #include <gsl/gsl_errno.h>
 #include "core/omp.hpp"
@@ -67,6 +70,69 @@ process_memory(std::string const& key__)
     return 0;
 }
 
+/// Memory of the NUMA nodes to which the cores of this process belong, or of the machine.
+/** On a node with several modules each program gets the memory of its own module. The memory of the GPU can be a NUMA node
+ *  without cores (GH200); it is counted by sysconf(). */
+size_t
+host_memory()
+{
+    cpu_set_t cores;
+    size_t kb{0};
+    std::ifstream online("/sys/devices/system/node/has_cpu");
+    if (online && sched_getaffinity(0, sizeof(cores), &cores) == 0) {
+        /* lists like 0-3,8 */
+        auto read_list = [](std::istream& in__) {
+            std::vector<int> v;
+            int a{0};
+            while (in__ >> a) {
+                int b = a;
+                if (in__.peek() == '-') {
+                    in__.get();
+                    in__ >> b;
+                }
+                for (int i = a; i <= b; i++) {
+                    v.push_back(i);
+                }
+                if (in__.peek() != ',') {
+                    break;
+                }
+                in__.get();
+            }
+            return v;
+        };
+        for (int node : read_list(online)) {
+            auto const folder = "/sys/devices/system/node/node" + std::to_string(node);
+            std::ifstream list(folder + "/cpulist");
+            auto const v = read_list(list);
+            if (std::none_of(v.begin(), v.end(), [&](int i) { return i < CPU_SETSIZE && CPU_ISSET(i, &cores); })) {
+                continue;
+            }
+            std::ifstream info(folder + "/meminfo");
+            std::string word;
+            while (info >> word) {
+                if (word == "MemTotal:") {
+                    size_t n{0};
+                    info >> n;
+                    kb += n;
+                    break;
+                }
+            }
+        }
+    }
+    size_t const all = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
+    return kb ? std::min(all, kb << 10) : all;
+}
+
+/// Memory which this process occupies at the moment.
+size_t
+resident_memory()
+{
+    std::ifstream f("/proc/self/statm");
+    size_t total{0}, resident{0};
+    f >> total >> resident;
+    return resident * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
+}
+
 class Stream
 {
   private:
@@ -78,6 +144,10 @@ class Stream
         std::unique_ptr<Crystal> crystal;
         /* occupies memory of the device */
         bool active{false};
+        /* which part of the device; only for active crystals */
+        int lane{0};
+        /* copy of Crystal::stage(): searches do not have to touch each crystal */
+        stage_t stage{stage_t::host};
         Device_memory memory;
         /* known after the setup */
         size_t host_bytes{0};
@@ -89,31 +159,50 @@ class Stream
         int64_t queue{0};
     };
 
+    /// One thread of the device with its backend and the crystals which live there.
+    struct Lane
+    {
+        int index{0};
+        std::unique_ptr<Backend> backend;
+        /* copy after the last stage, for the other threads */
+        Backend_stats stats;
+        std::condition_variable cv;
+        size_t limit{0};
+        /* what active crystals store on the device, and work space which they could use */
+        size_t used{0};
+        size_t work{0};
+        int num_active{0};
+    };
+
     Stream_options const& options_;
     std::function<bool(Job&)> next_job_;
     std::function<void(Crystal const&)> done_;
     std::function<void(Crystal const&)> dropped_;
     std::atomic<bool> const& stop_;
 
-    std::unique_ptr<Backend> backend_;
-    /* true if there is a device thread */
+    /* without a device thread there is one lane which only counts memory */
+    std::vector<std::unique_ptr<Lane>> lanes_;
+    /* true if there are device threads */
     std::atomic<bool> stack_{false};
 
     std::mutex mutex_;
     std::mutex mutex_done_;
     std::mutex mutex_next_;
     std::condition_variable cv_host_;
-    std::condition_variable cv_device_;
     std::list<Item> items_;
     bool no_more_jobs_{false};
     int num_reading_{0};
     int num_active_{0};
     int num_idle_{0};
-    size_t device_limit_{0};
-    /* what active crystals store on the device, and work space which they could use */
-    size_t device_used_{0};
-    size_t device_work_{0};
+    /* cores which are used by the workers */
+    int num_cores_used_{0};
     size_t host_limit_{0};
+    /* seconds since the start when the free memory was looked at */
+    std::atomic<double> last_trim_{0};
+    /* memory of the process and when it was read */
+    size_t resident_{0};
+    double last_resident_{-1};
+    clock_t::time_point start_;
     /* largest crystal so far */
     size_t host_largest_{0};
     /* number of crystals of known size so far */
@@ -126,7 +215,6 @@ class Stream
     /* part of the run, see Stream_stats */
     int phase_{Stream_stats::start};
     clock_t::time_point phase_start_;
-    clock_t::time_point run_start_;
     int num_finished_{0};
 
     /* all functions below with the name ending with "locked" need the mutex */
@@ -185,6 +273,53 @@ class Stream
         }
     }
 
+    void
+    notify_devices()
+    {
+        for (auto& l : lanes_) {
+            l->cv.notify_all();
+        }
+    }
+
+    void
+    notify_all()
+    {
+        cv_host_.notify_all();
+        notify_devices();
+    }
+
+    /// Wake up as many workers as there is work for: each one which looks for work needs the mutex.
+    void
+    notify_workers_locked()
+    {
+        if (!num_idle_) {
+            return;
+        }
+        int n = want_job_locked() ? 1 : 0;
+        for (auto& e : items_) {
+            n += !e.in_work && for_host(e);
+        }
+        for (int i = 0; i < std::min(n, num_idle_); i++) {
+            cv_host_.notify_one();
+        }
+    }
+
+    /// True if a worker can do the next stage of this crystal.
+    bool
+    for_host(Item const& e__) const
+    {
+        return e__.stage == stage_t::host ||
+               (!stack_ && on_device(e__.stage) && (e__.stage != stage_t::open || e__.active));
+    }
+
+    /// Crystal::cancel() may change the stage.
+    static void
+    cancel(Item& e__, std::string const& reason__)
+    {
+        e__.crystal->cancel(reason__);
+        e__.stage = e__.crystal->stage();
+    }
+
     /// Count time which ends now; what was before a change of the phase belongs to the phases before.
     void
     count_locked(double Stream_phase::*what__, double seconds__)
@@ -198,31 +333,48 @@ class Stream
         }
     }
 
-    /// The device thread had nothing to do for some time: why?
+    /// A device thread had nothing to do for some time: why?
     void
-    count_idle_locked(double seconds__)
+    count_idle_locked(Lane const& lane__, double seconds__)
     {
         stats_.device_idle += seconds__;
-        count_locked(num_active_ == 0 ? &Stream_phase::idle_empty
-                     : num_idle_ == 0 ? &Stream_phase::idle_threads
-                                      : &Stream_phase::idle_serial,
+        count_locked(lane__.num_active == 0 ? &Stream_phase::idle_empty
+                     : num_idle_ == 0         ? &Stream_phase::idle_threads
+                                              : &Stream_phase::idle_serial,
                      seconds__);
     }
 
-    /// True if one more crystal fits into the device.
+    /// True if one more crystal fits into this part of the device.
     bool
-    device_memory_left_locked(Device_memory const& m__) const
+    device_memory_left_locked(Lane const& lane__, Device_memory const& m__) const
     {
-        size_t stored  = device_used_ + m__.stored();
-        size_t work    = device_work_ + m__.work;
+        size_t stored  = lane__.used + m__.stored();
+        size_t work    = lane__.work + m__.work;
         size_t largest = m__.largest_work;
         for (auto& e : items_) {
-            if (e.active) {
+            if (e.active && e.lane == lane__.index) {
                 largest = std::max(largest, e.memory.largest_work);
             }
         }
         /* without the device thread several workers call the solver, each for its own crystal */
-        return stored + (stack_ ? shared_work_bytes(device_limit_, work, largest) : work) <= device_limit_;
+        return stored + (stack_ ? shared_work_bytes(lane__.limit, work, largest) : work) <= lane__.limit;
+    }
+
+    /// The part of the device with the smallest number of crystals which has room for one more, or null.
+    /** The result of a crystal does not depend on this choice. */
+    Lane*
+    find_lane_locked(Device_memory const& m__) const
+    {
+        int const n    = static_cast<int>(lanes_.size());
+        int const most = (options_.max_active + n - 1) / n;
+        Lane* best{nullptr};
+        for (auto& l : lanes_) {
+            if ((!best || l->num_active < best->num_active) &&
+                (l->num_active == 0 || (l->num_active < most && device_memory_left_locked(*l, m__)))) {
+                best = l.get();
+            }
+        }
+        return best;
     }
 
     /// Allow crystals to enter the device: first in the queue first, a large one does not block smaller ones behind.
@@ -231,7 +383,7 @@ class Stream
     {
         std::vector<Item*> list;
         for (auto& e : items_) {
-            if (!e.active && !e.in_work && e.crystal->stage() == stage_t::open) {
+            if (!e.active && !e.in_work && e.stage == stage_t::open) {
                 list.push_back(&e);
             }
         }
@@ -239,19 +391,23 @@ class Stream
         for (auto e : list) {
             auto m   = e->crystal->device_memory();
             size_t d = m.stored() + shared_work_bytes(0, m.work, m.largest_work);
-            if (d > device_limit_) {
+            if (d > lanes_[0]->limit) {
                 std::stringstream s;
-                s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (device_limit_ >> 20)
+                s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (lanes_[0]->limit >> 20)
                   << " MB";
-                e->crystal->cancel(s.str());
+                if (lanes_.size() > 1) {
+                    s << " for each of " << lanes_.size() << " stacks";
+                }
+                cancel(*e, s.str());
                 continue;
             }
-            bool fits = num_active_ == 0 || (num_active_ < options_.max_active && device_memory_left_locked(m));
-            if (fits) {
+            if (auto lane = find_lane_locked(m)) {
                 e->active = true;
+                e->lane   = lane->index;
                 e->memory = m;
-                device_used_ += m.stored();
-                device_work_ += m.work;
+                lane->used += m.stored();
+                lane->work += m.work;
+                lane->num_active++;
                 num_active_++;
                 stats_.max_active = std::max(stats_.max_active, num_active_);
             }
@@ -263,8 +419,8 @@ class Stream
     cancel_waiting_locked()
     {
         for (auto& e : items_) {
-            if (!e.active && !e.in_work && e.crystal->stage() == stage_t::open) {
-                e.crystal->cancel("stopped");
+            if (!e.active && !e.in_work && e.stage == stage_t::open) {
+                cancel(e, "stopped");
             }
         }
     }
@@ -274,10 +430,29 @@ class Stream
     {
         if (e__.active) {
             e__.active = false;
-            device_used_ -= e__.memory.stored();
-            device_work_ -= e__.memory.work;
+            auto& lane   = *lanes_[e__.lane];
+            lane.used -= e__.memory.stored();
+            lane.work -= e__.memory.work;
+            lane.num_active--;
             num_active_--;
         }
+    }
+
+    /// Number of OpenMP threads for the next work of a worker.
+    int
+    num_omp_threads_locked() const
+    {
+        if (options_.omp_threads) {
+            return options_.omp_threads;
+        }
+        int num_ready{1};
+        for (auto& e : items_) {
+            num_ready += !e.in_work && for_host(e);
+        }
+        /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
+        int const part = options_.num_workers / std::max(1, num_active_);
+        int const free = (options_.num_workers - num_cores_used_) / num_ready;
+        return std::max(1, std::min({part, free, 16}));
     }
 
     /// Host work with the highest priority.
@@ -288,34 +463,39 @@ class Stream
     {
         Item* best{nullptr};
         for (auto& e : items_) {
-            if (e.in_work) {
+            if (e.in_work || !for_host(e)) {
                 continue;
             }
-            auto s    = e.crystal->stage();
-            bool mine = s == stage_t::host || (!stack_ && on_device(s) && (s != stage_t::open || e.active));
             auto rank = [](Item const& i) { return std::make_tuple(!i.active, i.coming != stage_t::density, i.queue); };
-            if (mine && (!best || rank(e) < rank(*best))) {
+            if (!best || rank(e) < rank(*best)) {
                 best = &e;
             }
         }
         return best;
     }
 
-    /// Next work of the device or stage_t::done if it has to wait. Argument: how long it waits already.
+    /// Next work of a device thread or stage_t::done if it has to wait. waited__: how long it waits already.
     stage_t
-    pick_device_locked(double waited__) const
+    pick_device_locked(Lane const& lane__, double waited__) const
     {
         std::map<stage_t, int> ready;
         std::map<stage_t, int> coming;
         int num_long{0};
+        int num_new{0};
         for (auto& e : items_) {
-            auto s = e.in_work ? stage_t::host : e.crystal->stage();
+            auto s = e.in_work ? stage_t::host : e.stage;
+            if (!e.active) {
+                /* nobody knows yet which part of the device will get it */
+                num_new += e.in_work && e.coming == stage_t::open;
+                continue;
+            }
+            if (e.lane != lane__.index) {
+                continue;
+            }
             if (s == stage_t::host) {
-                if (e.active || e.in_work) {
-                    coming[e.coming]++;
-                    num_long += e.active && e.coming == stage_t::done;
-                }
-            } else if (s != stage_t::done && (s != stage_t::open || e.active)) {
+                coming[e.coming]++;
+                num_long += e.coming == stage_t::done;
+            } else if (s != stage_t::done) {
                 ready[s]++;
             }
         }
@@ -335,7 +515,7 @@ class Stream
         /* these will come if we wait */
         int num_more = coming[stage_t::bands] + coming[stage_t::density] + ready[stage_t::density] + num_long;
         if (num_active_ < options_.max_active) {
-            num_more += coming[stage_t::open];
+            num_more += coming[stage_t::open] + num_new / static_cast<int>(lanes_.size());
         }
         if (num_ready && (late || num_ready >= options_.min_stack * (num_ready + num_more))) {
             for (auto s : {stage_t::open, stage_t::move}) {
@@ -350,24 +530,38 @@ class Stream
 
     /// True if the host has memory for one more crystal.
     /** All crystals which were read are counted. The size of a crystal is known only after its setup: until then it is
-     *  taken as large as the largest one, as 1/8 of the memory while only a few are known, and as one half of it before
-     *  the first one is known: eight crystals with 50 atoms can need more than the memory of a module with GH200. */
+     *  taken as large as the largest one, and as 1/8 of the memory while only a few are known. The estimate of a crystal
+     *  can be three times too large. When there are enough of them it is corrected with the memory of the process; what is
+     *  there is counted with a quarter more, as young crystals still grow. */
     bool
-    host_memory_left_locked() const
+    host_memory_left_locked()
     {
-        size_t unknown = num_known_ == 0   ? host_limit_ / 2
-                         : num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8)
-                                           : host_largest_;
-        size_t used    = (num_reading_ + 1) * unknown;
+        size_t unknown = num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8) : host_largest_;
+        size_t known{0};
+        int num_unknown = num_reading_ + 1;
+        int num_items{0};
         for (auto& e : items_) {
-            used += e.host_bytes ? e.host_bytes : unknown;
+            known += e.host_bytes;
+            num_unknown += e.host_bytes == 0;
+            num_items += e.host_bytes != 0;
+        }
+        size_t used = known + num_unknown * unknown;
+        if (used > host_limit_ && num_items >= 16) {
+            double const now = seconds_since(start_);
+            if (now > last_resident_ + 0.5) {
+                last_resident_ = now;
+                resident_      = resident_memory();
+            }
+            double const scale = std::min(1.0, 1.25 * resident_ / known);
+            /* the largest one is not typical if there are many */
+            used = static_cast<size_t>(scale * (known + num_unknown * (known / num_items)));
         }
         return used <= host_limit_ || (items_.empty() && num_reading_ == 0);
     }
 
     /// True if it is worth to prepare one more crystal.
     bool
-    want_job_locked() const
+    want_job_locked()
     {
         if (no_more_jobs_ || stop_ || !host_memory_left_locked()) {
             return false;
@@ -406,6 +600,7 @@ class Stream
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto e : list__) {
             e->in_work = false;
+            e->stage   = e->crystal->stage();
             e->coming  = e->crystal->coming_stage();
             e->queue   = counter_++;
             /* the stage is over, nobody else changes the crystal now */
@@ -413,10 +608,10 @@ class Stream
             e->host_bytes = e->crystal->host_bytes();
             host_largest_ = std::max(host_largest_, e->host_bytes);
             /* the wave-functions are gone from the device */
-            if (!e->crystal->has_bands() && e->crystal->stage() != stage_t::open) {
+            if (!e->crystal->has_bands() && e->stage != stage_t::open) {
                 release_locked(*e);
             }
-            if (e->crystal->stage() == stage_t::done) {
+            if (e->stage == stage_t::done) {
                 num_finished_++;
                 stats_.phase[phase_].num_done += !stop_;
                 items_.remove_if([e](Item& i) { return &i == e; });
@@ -424,14 +619,57 @@ class Stream
         }
         admit_locked();
         update_phase_locked();
-        cv_host_.notify_all();
-        cv_device_.notify_all();
+        size_t bytes{0};
+        for (auto& e : items_) {
+            bytes += e.host_bytes;
+        }
+        stats_.host_estimate = std::max(stats_.host_estimate, bytes);
+        notify_workers_locked();
+        if (finished_locked()) {
+            cv_host_.notify_all();
+        }
+        notify_devices();
+    }
+
+    /// Memory of a finished crystal is used again by the next ones; give it back only if it becomes short.
+    void
+    trim_memory()
+    {
+        if (options_.trim_memory) {
+            malloc_trim(size_t(64) << 20);
+            return;
+        }
+        double now  = seconds_since(start_);
+        double last = last_trim_;
+        /* one thread looks from time to time */
+        if (now < last + 2 || !last_trim_.compare_exchange_strong(last, now)) {
+            return;
+        }
+        /* before it keeps new crystals out */
+        if (resident_memory() > host_limit_ / 4 * 3) {
+            malloc_trim(size_t(64) << 20);
+            last_trim_ = seconds_since(start_) + 10;
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.num_trims++;
+        }
+    }
+
+    /// The other OpenMP threads of a worker: private timer, no record of events, which are shared by all threads.
+    static void
+    prepare_helpers()
+    {
+#pragma omp parallel
+        if (omp_get_thread_num()) {
+            static thread_local rt_graph::Timer timer(1);
+            timer.clear(1000);
+            thread_rtgraph_timer()    = &timer;
+            power::Profile::enabled() = false;
+        }
     }
 
     void
     worker()
     {
-        omp_set_num_threads(options_.omp_threads);
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
         power::Profile::enabled() = false;
@@ -447,12 +685,12 @@ class Stream
         while (true) {
             Item* item{nullptr};
             bool read{false};
+            int num_threads{1};
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 while (true) {
                     if (finished_locked()) {
-                        cv_host_.notify_all();
-                        cv_device_.notify_all();
+                        notify_all();
                         if (options_.print_profile) {
                             std::cout << timer.process().print({rt_graph::Stat::Count, rt_graph::Stat::Total,
                                                                 rt_graph::Stat::Percentage,
@@ -476,13 +714,21 @@ class Stream
                     if (item) {
                         break;
                     }
-                    num_idle_++;
-                    cv_device_.notify_all();
+                    /* the first idle thread changes the time which the device may wait */
+                    if (num_idle_++ == 0) {
+                        notify_devices();
+                    }
                     cv_host_.wait_for(lock, std::chrono::milliseconds(200));
                     num_idle_--;
                 }
                 if (item) {
                     item->in_work = true;
+                    num_threads   = num_omp_threads_locked();
+                    num_cores_used_ += num_threads;
+                }
+                /* there can be more */
+                if (read) {
+                    notify_workers_locked();
                 }
             }
             if (read) {
@@ -499,15 +745,20 @@ class Stream
                     items_.back().crystal = std::make_unique<Crystal>(std::move(job));
                     items_.back().order   = counter_++;
                     items_.back().queue   = items_.back().order;
+                    notify_workers_locked();
                 } else {
                     no_more_jobs_ = true;
                     update_phase_locked();
+                    cv_host_.notify_all();
                 }
-                cv_host_.notify_all();
                 continue;
             }
             bool done{false};
             auto const start = clock_t::now();
+            omp_set_num_threads(num_threads);
+            if (num_threads > 1) {
+                prepare_helpers();
+            }
             {
                 In_work w(item->crystal->id());
                 auto& c = *item->crystal;
@@ -533,15 +784,15 @@ class Stream
             warnings.clear();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                count_locked(&Stream_phase::host_busy, seconds_since(start));
+                count_locked(&Stream_phase::host_busy, num_threads * seconds_since(start));
+                num_cores_used_ -= num_threads;
             }
             put_back({item});
             if (!options_.print_profile) {
                 timer.clear(1000);
             }
             if (done) {
-                /* give the memory of the finished crystal back to the system */
-                malloc_trim(size_t(64) << 20);
+                trim_memory();
             }
         }
     }
@@ -550,8 +801,12 @@ class Stream
     void
     print_progress()
     {
-        auto const d = backend_->stats();
         std::lock_guard<std::mutex> lock(mutex_);
+        /* each device thread changes only its own numbers, this is a copy of them */
+        Backend_stats d;
+        for (auto& l : lanes_) {
+            add(d, l->stats);
+        }
         double host{0};
         for (auto& p : stats_.phase) {
             host += p.host_busy;
@@ -559,16 +814,17 @@ class Stream
         std::printf("progress: %.2f s, %i crystals on the device, %i wait for it, %i finished, %lld SCF iterations, "
                     "device thread busy %.2f s, waits for the device %.2f s, host threads busy %.2f s, device memory "
                     "%.2f GB, largest %.2f GB, host memory %.2f GB, largest %.2f GB\n",
-                    seconds_since(run_start_), num_active_, num_waiting_locked(), num_finished_,
+                    seconds_since(start_), num_active_, num_waiting_locked(), num_finished_,
                     static_cast<long long>(stats_.num_band_crystals), stats_.device_busy, d.seconds_waiting, host,
                     d.bytes_allocated * 1e-9, d.bytes_peak * 1e-9, process_memory("VmRSS:"), process_memory("VmHWM:"));
         std::fflush(stdout);
     }
 
-    /// The only thread which touches the device.
+    /// The only thread which touches this part of the device.
     void
-    device()
+    device(Lane& lane__)
     {
+        auto& backend = *lane__.backend;
         omp_set_num_threads(options_.num_device_threads);
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
@@ -577,7 +833,7 @@ class Stream
         rte::warning_stream() = &warnings;
 
         /* do not count the start of the backend */
-        backend_->reset_stats();
+        backend.reset_stats();
         auto last_progress = clock_t::now();
         while (true) {
             std::vector<Item*> list;
@@ -588,13 +844,13 @@ class Stream
                 auto last = t0;
                 while (true) {
                     if (finished_locked()) {
-                        cv_host_.notify_all();
+                        notify_all();
                         break;
                     }
-                    stage = pick_device_locked(std::chrono::duration<double>(clock_t::now() - t0).count());
+                    stage = pick_device_locked(lane__, std::chrono::duration<double>(clock_t::now() - t0).count());
                     if (stage != stage_t::done) {
                         for (auto& e : items_) {
-                            if (!e.in_work && e.crystal->stage() == stage && (stage != stage_t::open || e.active)) {
+                            if (e.active && e.lane == lane__.index && !e.in_work && e.stage == stage) {
                                 e.in_work = true;
                                 e.coming  = stage_t::done;
                                 list.push_back(&e);
@@ -602,8 +858,8 @@ class Stream
                         }
                         break;
                     }
-                    cv_device_.wait_for(lock, std::chrono::milliseconds(20));
-                    count_idle_locked(seconds_since(last));
+                    lane__.cv.wait_for(lock, std::chrono::milliseconds(20));
+                    count_idle_locked(lane__, seconds_since(last));
                     last = clock_t::now();
                 }
             }
@@ -611,14 +867,14 @@ class Stream
                 break;
             }
             t0                   = clock_t::now();
-            double const waiting = backend_->stats().seconds_waiting;
+            double const waiting = backend.stats().seconds_waiting;
             std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
             std::vector<Crystal*> crystals;
             int num_problems{0};
             size_t max_work{0};
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                max_work = device_limit_ - std::min(device_limit_ - 1, device_used_);
+                max_work = lane__.limit - std::min(lane__.limit - 1, lane__.used);
             }
             for (auto e : list) {
                 crystals.push_back(e->crystal.get());
@@ -632,43 +888,70 @@ class Stream
                     }
                     for (auto c : crystals) {
                         if (c->stage() == stage_t::close) {
-                            Crystal::run_device(*backend_, stage_t::close, {c});
+                            Crystal::run_device(backend, stage_t::close, {c});
                         }
                     }
                 } else {
-                    Crystal::run_device(*backend_, stage, crystals, max_work);
+                    Crystal::run_device(backend, stage, crystals, max_work);
                 }
             }
             warnings.str("");
             warnings.clear();
             timer.clear(1000);
             double const seconds = seconds_since(t0);
-            stats_.device_busy += seconds;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                stats_.device_busy += seconds;
                 count_locked(&Stream_phase::device_busy, seconds);
-                count_locked(&Stream_phase::device_waiting, backend_->stats().seconds_waiting - waiting);
-            }
-            stats_.stage_seconds[to_string(stage)] += seconds;
-            stats_.num_calls++;
-            stats_.num_stacked += crystals.size();
-            if (stage == stage_t::bands) {
-                stats_.num_band_calls++;
-                stats_.num_band_crystals += crystals.size();
-                stats_.num_band_problems += num_problems;
-                stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
+                count_locked(&Stream_phase::device_waiting, backend.stats().seconds_waiting - waiting);
+                lane__.stats = backend.stats();
+                stats_.stage_seconds[to_string(stage)] += seconds;
+                stats_.num_calls++;
+                stats_.num_stacked += crystals.size();
+                if (stage == stage_t::bands) {
+                    stats_.num_band_calls++;
+                    stats_.num_band_crystals += crystals.size();
+                    stats_.num_band_problems += num_problems;
+                    stats_.max_band_problems = std::max(stats_.max_band_problems, num_problems);
+                }
             }
             put_back(list);
-            if (options_.progress > 0 && stage == stage_t::bands && seconds_since(last_progress) >= options_.progress) {
+            if (options_.progress > 0 && lane__.index == 0 && stage == stage_t::bands &&
+                seconds_since(last_progress) >= options_.progress) {
                 last_progress = clock_t::now();
                 print_progress();
             }
         }
-        if (options_.progress > 0) {
+        if (options_.progress > 0 && lane__.index == 0) {
             print_progress();
         }
-        stats_.device = backend_->stats();
-        backend_.reset();
+        std::lock_guard<std::mutex> lock(mutex_);
+        add(stats_.device, backend.stats());
+        lane__.backend.reset();
+    }
+
+    static void
+    add(Backend_stats& a__, Backend_stats const& b__)
+    {
+        if (a__.first_eig_repeated.empty()) {
+            a__.first_eig_repeated = b__.first_eig_repeated;
+        }
+        a__.num_jobs += b__.num_jobs;
+        a__.num_fft += b__.num_fft;
+        a__.num_fft_calls += b__.num_fft_calls;
+        a__.num_device_calls += b__.num_device_calls;
+        a__.num_waits += b__.num_waits;
+        a__.bytes_allocated += b__.bytes_allocated;
+        a__.bytes_peak += b__.bytes_peak;
+        a__.num_copies += b__.num_copies;
+        a__.bytes_to_device += b__.bytes_to_device;
+        a__.bytes_to_host += b__.bytes_to_host;
+        a__.num_eig_bad_input += b__.num_eig_bad_input;
+        a__.num_eig_repeated += b__.num_eig_repeated;
+        a__.num_eig_failed += b__.num_eig_failed;
+        a__.num_eig_host += b__.num_eig_host;
+        a__.seconds += b__.seconds;
+        a__.seconds_waiting += b__.seconds_waiting;
     }
 
     void
@@ -681,8 +964,7 @@ class Stream
             if (!error_) {
                 error_ = std::current_exception();
             }
-            cv_host_.notify_all();
-            cv_device_.notify_all();
+            notify_all();
         }
     }
 
@@ -702,42 +984,55 @@ class Stream
     run()
     {
         auto t0      = clock_t::now();
-        run_start_   = t0;
+        start_       = t0;
         phase_start_ = t0;
+
         stats_.phase[phase_].begin = seconds_since_1970();
 
-        size_t ram  = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
-        host_limit_ = options_.host_memory ? options_.host_memory : ram / 10 * 8;
+        host_limit_        = options_.host_memory ? options_.host_memory : host_memory() / 10 * 8;
+        stats_.host_limit  = host_limit_;
 
         /* each worker would take most of the memory of a GPU for itself: only one worker can have its own */
         stack_ = options_.stack != Stream_options::stack_t::no ||
                  (options_.num_workers > 1 && options_.backend != "cpu");
-        std::vector<std::thread> threads;
-        std::atomic<bool> device_ready{false};
+        for (int i = 0; i < (stack_ ? std::max(1, options_.num_stacks) : 1); i++) {
+            lanes_.push_back(std::make_unique<Lane>());
+            lanes_[i]->index = i;
+        }
         if (stack_) {
-            threads.emplace_back([&]() {
-                guarded([&]() {
-                    /* a GPU context belongs to the thread which works with it */
-                    backend_ = make_backend(options_.backend);
-                    if (backend_->name() == "cpu" && options_.stack != Stream_options::stack_t::yes) {
+            /* one after another, each takes its part of the memory which is free */
+            guarded([&]() {
+                for (auto& l : lanes_) {
+                    l->backend = make_backend(options_.backend, 1.0 / lanes_.size());
+                    if (l->backend->name() == "cpu" && options_.stack != Stream_options::stack_t::yes) {
                         /* cores are the same for host and device stages, a queue between them would only cost time */
                         stack_ = false;
-                        backend_.reset();
-                    } else {
-                        device_limit_ = options_.device_memory ? options_.device_memory : backend_->available();
+                        break;
                     }
-                });
-                device_ready = true;
-                if (stack_ && !error_) {
-                    guarded([&]() { device(); });
+                    /* the CPU backend has no memory of its own */
+                    l->limit = l->backend->available() / (l->backend->name() == "cpu" ? lanes_.size() : 1);
+                    if (options_.device_memory) {
+                        l->limit = options_.device_memory / lanes_.size();
+                    }
                 }
             });
-            while (!device_ready) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
         }
-        if (!stack_) {
-            device_limit_ = options_.device_memory ? options_.device_memory : host_limit_;
+        if (!stack_ && !error_) {
+            lanes_.resize(1);
+            lanes_[0]->backend.reset();
+            lanes_[0]->limit = options_.device_memory ? options_.device_memory : host_limit_;
+        }
+        /* the smallest one decides which crystals are too large */
+        std::sort(lanes_.begin(), lanes_.end(), [](auto& a, auto& b) { return a->limit < b->limit; });
+        for (int i = 0; i < static_cast<int>(lanes_.size()); i++) {
+            lanes_[i]->index = i;
+        }
+        std::vector<std::thread> threads;
+        if (stack_ && !error_) {
+            stats_.num_stacks = static_cast<int>(lanes_.size());
+            for (auto& l : lanes_) {
+                threads.emplace_back([&, lane = l.get()]() { guarded([&]() { device(*lane); }); });
+            }
         }
         for (int i = 0; i < options_.num_workers; i++) {
             threads.emplace_back([&]() { guarded([&]() { worker(); }); });

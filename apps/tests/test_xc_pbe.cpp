@@ -6,7 +6,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/* Compare the vectorised PBE and PBEsol functionals with Libxc on points from the tail of an atom to its core. */
+/* Compare the vectorised LDA, PBE and PBEsol functionals with Libxc on points from the tail of an atom to its core. */
 
 #include <algorithm>
 #include <array>
@@ -87,7 +87,8 @@ main(int argn, char** argv)
     }
 
     int err{0};
-    for (int id : {XC_GGA_X_PBE, XC_GGA_C_PBE, XC_GGA_X_PBE_SOL, XC_GGA_C_PBE_SOL}) {
+    for (int id : {XC_LDA_X, XC_LDA_C_PZ, XC_LDA_C_PW, XC_LDA_C_PW_MOD, XC_GGA_X_PBE, XC_GGA_C_PBE, XC_GGA_X_PBE_SOL,
+                   XC_GGA_C_PBE_SOL}) {
         for (int ns : {1, 2}) {
             xc_func_type f;
             xc_func_init(&f, id, ns);
@@ -95,14 +96,21 @@ main(int argn, char** argv)
 
             std::vector<double> e(n), v(2 * n), s(3 * n), e1(n), vu(n), vd(n), s1(n), s2(n), s3(n);
             auto t0 = std::chrono::steady_clock::now();
-            if (ns == 1) {
+            bool const lda = (f.info->family == XC_FAMILY_LDA);
+            if (lda) {
+                xc_lda_exc_vxc(&f, n, ns == 1 ? rho.data() : rho2.data(), e.data(), v.data());
+            } else if (ns == 1) {
                 xc_gga_exc_vxc(&f, n, rho.data(), sig.data(), e.data(), v.data(), s.data());
             } else {
                 xc_gga_exc_vxc(&f, n, rho2.data(), sig2.data(), e.data(), v.data(), s.data());
             }
             auto t1 = std::chrono::steady_clock::now();
             bool done{false};
-            if (ns == 1) {
+            if (lda && ns == 1) {
+                done = pbe::evaluate_lda(f, n, rho.data(), e1.data(), vu.data());
+            } else if (lda) {
+                done = pbe::evaluate_lda(f, n, up.data(), dn.data(), e1.data(), vu.data(), vd.data());
+            } else if (ns == 1) {
                 done = pbe::evaluate(f, n, rho.data(), sig.data(), e1.data(), vu.data(), s1.data());
             } else {
                 done = pbe::evaluate(f, n,

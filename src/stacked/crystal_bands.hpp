@@ -23,6 +23,7 @@ namespace sirius {
 class Simulation_context;
 class K_point_set;
 class Density;
+class Potential;
 template <typename T>
 class Hamiltonian0;
 } // namespace sirius
@@ -125,9 +126,21 @@ class Crystal_bands
     /// Write fetched wave-functions into the k-point set; does nothing if they were not fetched.
     void
     unpack_wave_functions();
+    /// The wave-functions of the k-point set are not needed any more: give their memory back.
+    /** They are written again by unpack_wave_functions(). Without this they would double the host memory of a crystal with
+     *  many k-points. */
+    void
+    release_host_wave_functions();
     /// Host part of generate_valence() for requests with split = true.
     void
     finish_valence(Density& density__);
+
+    /// Nonlocal part of forces (3, atom) and stress (9, atom) on the host, not symmetrized.
+    /** Uses the wave-functions in the k-point set and the projections which generate_valence() has brought to the host.
+     *  Returns false if this case is left to the normal code. */
+    bool
+    nonlocal_forces_stress(Potential const& potential__, mdarray<double, 2>& forces__,
+                           mdarray<double, 2>& stress__) const;
 
     /// The atoms or the lattice have changed: refresh G+k vectors and projectors, keep the wave-functions.
     void

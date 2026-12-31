@@ -41,9 +41,9 @@ finalize(bool)
 const double twopi = 6.2831853071795864769;
 namespace stacked {
 std::unique_ptr<Backend>
-make_backend(std::string const&)
+make_backend(std::string const&, double share__)
 {
-    return make_backend_cuda();
+    return make_backend_cuda(share__);
 }
 } // namespace stacked
 } // namespace sirius
@@ -1335,6 +1335,67 @@ test_many_spheres(Backend& b__)
     report("many different spheres", diff, 1e-13);
 }
 
+/// Products which use the results of the products queued before: the same with and without waiting in between.
+/** Large products run in several streams and must not start before their input is ready, and the next call must not
+ *  start before all of them are done. */
+static void
+test_chain_of_products(Backend& b__)
+{
+    int const num  = 5;
+    int const rows = 1300;
+    int const cols = 100;
+    /* one large and one small problem in turn */
+    auto num_rows       = [&](int i) { return i % 2 ? 40 : rows; };
+    auto num_cols       = [&](int i) { return i % 2 ? 8 : cols; };
+    size_t const size_x = size_t(rows) * cols;
+    size_t const size_q = size_t(cols) * cols;
+
+    Pair<complex_t> x(b__, random_vector<complex_t>(size_x * num));
+    Pair<complex_t> y(b__, std::vector<complex_t>(size_x * num));
+    Pair<complex_t> q(b__, std::vector<complex_t>(size_q * num));
+
+    std::vector<complex_t> result[2];
+    for (bool wait : {true, false}) {
+        b__.copy_to_device(x.d.data(), x.h.data(), x.h.size() * sizeof(complex_t));
+        for (int r = 0; r < 4; r++) {
+            /* Q = X^H X, Y = X Q, X = Y / rows^2 Q */
+            for (int step = 0; step < 3; step++) {
+                std::vector<Gemm_job> jobs;
+                for (int i = 0; i < num; i++) {
+                    auto* px = x.d.data() + size_x * i;
+                    auto* py = y.d.data() + size_x * i;
+                    auto* pq = q.d.data() + size_q * i;
+                    Gemm_job j;
+                    j.op_a = step == 0 ? 'C' : 'N';
+                    j.m    = step == 0 ? num_cols(i) : num_rows(i);
+                    j.n    = num_cols(i);
+                    j.k    = step == 0 ? num_rows(i) : num_cols(i);
+                    j.a    = step == 2 ? py : px;
+                    j.lda  = rows;
+                    j.b    = step == 0 ? px : pq;
+                    j.ldb  = step == 0 ? rows : cols;
+                    j.c    = step == 0 ? pq : (step == 1 ? py : px);
+                    j.ldc  = step == 0 ? cols : rows;
+                    if (step == 2) {
+                        j.alpha = 1.0 / (double(num_rows(i)) * num_rows(i));
+                    }
+                    jobs.push_back(j);
+                }
+                /* a problem should not always meet the same stream */
+                std::rotate(jobs.begin(), jobs.begin() + (r + 2 * step) % num, jobs.end());
+                b__.gemm(jobs);
+                if (wait) {
+                    complex_t z;
+                    b__.copy_to_host(&z, q.d.data(), sizeof(complex_t));
+                }
+            }
+        }
+        result[wait] = x.get();
+    }
+    bool const same = std::memcmp(result[0].data(), result[1].data(), result[0].size() * sizeof(complex_t)) == 0;
+    report("chain of products", same ? 0 : 1, 0.5);
+}
+
 /// Thousands of small jobs must end up in a few launches.
 static void
 test_stacking(Backend& b__)
@@ -1387,6 +1448,8 @@ struct Bench_options
     int kpoints;
     int bands;
     int repeat;
+    /* average side of the FFT box; the number of plane-waves is 0.056 of its volume */
+    int box;
 };
 
 /// Rate of copies between ordinary host memory and the device, in the sizes which the stream uses.
@@ -1430,7 +1493,9 @@ benchmark_copies(Backend& b__, int repeat__)
     }
 }
 
-/// Kernels for crystals of about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors.
+/// Kernels for the job lists of crystals.
+/** The default is about 10 atoms: 1000 bohr^3, 45 Ry, 60 bands, 30 k-points, 180 projectors. A crystal of 24 to 60 atoms has
+ *  100 to 450 bands and boxes of 64^3 to 96^3 points. */
 static void
 benchmark_stacked(Backend& b__, Bench_options o__)
 {
@@ -1440,6 +1505,21 @@ benchmark_stacked(Backend& b__, Bench_options o__)
     int const nsub = 2 * nb;
     /* boxes of different crystals around 45^3; the sphere is a bit smaller than the box allows as in SIRIUS */
     std::vector<int> sides({45, 48, 40, 45, 50, 45, 48, 45});
+    if (o__.box != 45) {
+        for (auto& n : sides) {
+            n = n * o__.box / 45;
+            /* next number without large prime factors */
+            for (bool good = false; !good; n += !good) {
+                int k = n;
+                for (int p : {2, 3, 5}) {
+                    while (k % p == 0) {
+                        k /= p;
+                    }
+                }
+                good = k == 1;
+            }
+        }
+    }
 
     struct Kpoint
     {
@@ -2352,15 +2432,19 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
         char const* label;
         char const* method;
         char const* tile;
+        char const* streams;
     };
-    std::vector<Variant> const variants({{"32x32x32", "native", "32x32x32"},
-                                         {"64x32x32", "native", "64x32x32"},
-                                         {"64x64x32", "native", "64x64x32"},
-                                         {"64x64x32r8", "native", "64x64x32r8"},
-                                         {"64x64x16", "native", "64x64x16"},
-                                         {"32x32x64", "native", "32x32x64"},
-                                         {"cublas", "cublas", ""},
-                                         {"batched", "cublas_batched", ""}});
+    std::vector<Variant> const variants({{"32x32x32", "native", "32x32x32", ""},
+                                         {"64x32x32", "native", "64x32x32", ""},
+                                         {"64x64x32", "native", "64x64x32", ""},
+                                         {"64x64x32r8", "native", "64x64x32r8", ""},
+                                         {"64x64x16", "native", "64x64x16", ""},
+                                         {"32x32x64", "native", "32x32x64", ""},
+                                         {"1 stream", "cublas", "", "1"},
+                                         {"2 streams", "cublas", "", "2"},
+                                         {"4 streams", "cublas", "", "4"},
+                                         {"8 streams", "cublas", "", "8"},
+                                         {"batched", "cublas_batched", "", ""}});
     struct Case
     {
         bool inner;
@@ -2368,10 +2452,12 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
         int npw;
         int num_jobs;
         std::vector<double> time;
-        /* results of all bits: our kernels against each other, the library in batches of 1, 2 and all jobs */
-        std::vector<complex_t> native, library;
+        /* results of all bits: our kernels against each other, single calls of the library in one and in several
+           streams, the library in batches of 1, 2 and all jobs */
+        std::vector<complex_t> native, single, batched;
         bool same_native{true};
-        bool same_library{true};
+        bool same_single{true};
+        bool same_batched{true};
     };
     std::vector<Case> cases;
     size_t const most_input  = small__ ? 4000000 : 200000000;
@@ -2397,7 +2483,9 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
     auto const noise = random_vector<complex_t>(small__ ? 100000 : 4000000);
 
     for (auto const& v : variants) {
-        Environment env({{"SIRIUS_STACKED_GEMM", v.method}, {"SIRIUS_STACKED_GEMM_TILE", v.tile}});
+        Environment env({{"SIRIUS_STACKED_GEMM", v.method},
+                         {"SIRIUS_STACKED_GEMM_TILE", v.tile},
+                         {"SIRIUS_STACKED_GEMM_STREAMS", v.streams}});
         auto backend = make_backend(name__);
         auto& b      = *backend;
         Device_array<complex_t> input(b, most_input);
@@ -2439,36 +2527,45 @@ scan_gemm(std::string const& name__, bool small__, int repeat__)
                     std::printf("FAILED: %s, %i bands, %i plane waves\n", v.label, c.bands, c.npw);
                 }
             };
-            bool const native = (std::string(v.method) == "native");
-            check(native ? c.native : c.library, native ? c.same_native : c.same_library);
-            if (std::string(v.method) == "cublas_batched") {
+            if (std::string(v.method) == "native") {
+                check(c.native, c.same_native);
+            } else if (std::string(v.method) == "cublas") {
+                check(c.single, c.same_single);
+            } else {
+                check(c.batched, c.same_batched);
                 for (int n : {1, 2}) {
                     for (int i = 0; i + n <= 4 && i + n <= c.num_jobs; i += n) {
                         b.gemm({jobs.begin() + i, jobs.begin() + i + n});
                     }
-                    check(c.library, c.same_library);
+                    check(c.batched, c.same_batched);
                 }
             }
         }
     }
-    std::printf(
-            "\nmatrix products, us per job; cublas - one call per job (the choice for large jobs), batched - one call "
-            "for all jobs of equal shape\n");
-    std::printf(
-            "bits: ours - all tiles give the same bits; library - single calls and batches of 1, 2 and all jobs do\n");
+    std::printf("\nmatrix products, us per job; streams - one call of the library per job in so many streams (the "
+                "choice for "
+                "large jobs), batched - one call for all jobs of equal shape\n");
+    std::printf("bits: ours - all tiles give the same bits; single - the number of streams does not matter; batched - "
+                "batches of 1, 2 and all jobs do not differ\n");
     std::printf("%-20s %6s %8s", "bands x plane waves", "jobs", "Mflop");
     for (auto const& v : variants) {
         std::printf(" %10s", v.label);
     }
-    std::printf(" %10s %6s %7s\n", "best TF/s", "ours", "library");
+    std::printf(" %10s %6s %6s %7s\n", "best TF/s", "ours", "single", "batched");
     for (auto const& c : cases) {
         double const work = 8.0 * c.bands * c.bands * c.npw;
         std::printf("%-8s %3i x %5i %6i %8.1f", c.inner ? "A^H B" : "A z", c.bands, c.npw, c.num_jobs, work / 1e6);
         for (double t : c.time) {
             std::printf(" %10.2f", t * 1e6);
         }
-        std::printf(" %10.2f %6s %7s\n", work / *std::min_element(c.time.begin(), c.time.end()) / 1e12,
-                    c.same_native ? "same" : "differ", c.same_library ? "same" : "differ");
+        std::printf(" %10.2f %6s %6s %7s\n", work / *std::min_element(c.time.begin(), c.time.end()) / 1e12,
+                    c.same_native ? "same" : "differ", c.same_single ? "same" : "differ",
+                    c.same_batched ? "same" : "differ");
+        /* the engine relies on this */
+        if (!c.same_single) {
+            num_failed++;
+            std::printf("FAILED: the result of the library depends on the number of streams\n");
+        }
     }
     std::fflush(stdout);
 }
@@ -2639,10 +2736,11 @@ main(int argn, char** argv)
     cmd_args args(argn, argv,
                   {{"backend=", "(string) name of the backend: cpu, cuda or auto"},
                    {"benchmark", "measure apply_local for one job"},
-                   {"bench", "measure job lists of crystals with about 10 atoms"},
+                   {"bench", "measure job lists of crystals, by default with about 10 atoms"},
                    {"crystals=", "(int) number of crystals for --bench (default: 1, 8 and 32, as far as they fit)"},
                    {"kpoints=", "(int) number of k-points for --bench (default: 30)"},
                    {"bands=", "(int) number of bands for --bench (default: 60)"},
+                   {"box=", "(int) side of the FFT box for --bench (default: 45)"},
                    {"repeat=", "(int) number of measurements for --bench (default: 5)"},
                    {"stress=", "(double) seconds of large stacks, each answer is compared with the first one"},
                    {"seed=", "(int) random numbers of --stress (default: 42)"},
@@ -2668,6 +2766,7 @@ main(int argn, char** argv)
             test_independence(*backend);
             test_memory(*backend);
             test_many_spheres(*backend);
+            test_chain_of_products(*backend);
             test_stacking(*backend);
             report("memory is returned", backend->stats().bytes_allocated, 0);
             auto s = backend->stats();
@@ -2690,7 +2789,7 @@ main(int argn, char** argv)
             for (int c : crystals) {
                 try {
                     benchmark_stacked(*backend, {c, args.value<int>("kpoints", 30), args.value<int>("bands", 60),
-                                                 args.value<int>("repeat", 5)});
+                                                 args.value<int>("repeat", 5), args.value<int>("box", 45)});
                 } catch (std::bad_alloc const&) {
                     std::printf("%i crystals do not fit into the memory\n", c);
                 }

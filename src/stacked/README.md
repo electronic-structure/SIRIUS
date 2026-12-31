@@ -48,9 +48,21 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 `crystal.hpp` the state machine of one crystal: host stages run in worker threads, device stages in one thread.
 
 - Physics and tolerances of the SCF loop are those of `DFT_ground_state::find()`.
-- Stacks: bands are computed when half of the active crystals is ready (`--min_stack`), density when all crystals of the
-  last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
+- Stacks: bands are computed when a quarter of the active crystals is ready (`--min_stack`), density when all crystals
+  of the last band stage are back. The device waits at most `--max_wait` seconds if host threads are idle and not at all if
   nothing else can come. Results do not depend on it. The summary prints the average stack in band problems.
+- `--stacks=2` keeps two stacks in work: two device threads, each with its own backend (CUDA stream) and half of the
+  device memory. A crystal stays with one of them. While the device works on one stack the thread of the other one
+  prepares launches. A crystal gets the same answer with one and with two stacks
+  (checked on the CPU stand-in to the last bit, not yet on a GPU). The default is one.
+- Free memory of the host is kept and given back only if it becomes short (three quarters of the limit). The limit is 80%
+  of the memory of the NUMA nodes of the program, one crystal of 1 to 5 atoms takes 0.05 to 0.2 GB. If there are more
+  crystals than memory, fewer of them are in work at once: see "host memory" in the summary.
+- Large crystals (24 to 60 atoms) have 10 to 130 k-points: one of them already fills a stack. Several must still be in work,
+  because the device would wait for the host part of a single one. Estimates, not yet measured on a GPU: the device is the
+  limit and not the host, `--stacks=2` helps if only 4 to 16 crystals fit, and one crystal takes about 5 to 20 GB on the
+  host and 1 to 18 GB on the device. Host copies of the wave-functions exist only for forces, stress and a new basis.
+  `--omp_threads=0` gives idle cores to the crystals in work.
 - The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more
   active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.
 - Relaxation: BFGS with a Hessian from springs or from `relax_hint` of the input. Steps keep the symmetry of the start.
@@ -93,7 +105,8 @@ The complete program needs SIRIUS with `-DSIRIUS_USE_CUDA=ON -DCMAKE_CUDA_ARCHIT
 `sirius.stream`; SpFFT and SPLA must have been built with CUDA, but the engine does not use them on the device.
 
 `apps/stacked/gh200_first_run.sh` does all of this on a machine with a GPU: test, benchmark, comparison with the CPU and
-the stream with a long list of crystals and 72, 36, 18 and 1 host threads. It writes one log file (`--help`).
+the stream with a long list of crystals and several values of `--max_active`, `--min_stack` and `--stacks`.
+It writes one log file (`--help`).
 
 At the end `sirius.stream` prints a table for start, steady state and end of the run. The start lasts until two times
 as many crystals are finished as were in work at once, the end begins when there is nothing left to replace finished crystals.

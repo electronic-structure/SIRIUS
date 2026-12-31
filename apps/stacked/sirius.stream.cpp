@@ -74,14 +74,18 @@ Options:
   --task=NAME           default task: energy (default), relax_atoms, relax_cell
   --backend=NAME        cpu, cuda or auto (default: auto)
   --threads=N           number of host threads (default: all cores available to the process)
+  --omp_threads=N       cores for the host work of one crystal (default 1); 0: more than one, at most 16, if there are
+                        fewer crystals on the device than host threads
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
                         (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
-  --max_active=N        most crystals on the device at once (default 256)
-  --min_stack=X         compute bands when this part of the active crystals is ready (default 0.5)
+  --stacks=N            stacks which are in work on the device at the same time (default 1); each has its own thread and
+                        its own part of the device memory
+  --max_active=N        most crystals on the device at once, all stacks together (default 256)
+  --min_stack=X         compute bands when this part of the active crystals is ready (default 0.25)
   --max_wait=S          but do not let the device wait longer than S seconds while host threads are idle (default 1)
   --device_memory=GB    limit of the device memory (default: all that is free)
-  --host_memory=GB      limit of the host memory (default: 80% of the machine)
+  --host_memory=GB      limit of the host memory (default: 80% of the memory which belongs to the cores)
   --table_dir=FOLDER    keep tables of radial integrals here and use them in the next run
   --set=SECTION.KEY=VALUE  change a parameter of all inputs, for example --set=parameters.density_tol=1e-9;
                         can be repeated
@@ -171,6 +175,8 @@ parse_options(int argn__, char** argv__)
             o.stream.backend = val;
         } else if (key == "--threads") {
             o.stream.num_workers = std::max(1, static_cast<int>(number()));
+        } else if (key == "--omp_threads") {
+            o.stream.omp_threads = std::max(0, static_cast<int>(number(true)));
         } else if (key == "--stack") {
             using s = Stream_options::stack_t;
             std::map<std::string, s> const m{{"yes", s::yes}, {"no", s::no}, {"auto", s::automatic}};
@@ -180,6 +186,8 @@ parse_options(int argn__, char** argv__)
             o.stream.stack = m.at(val);
         } else if (key == "--device_threads") {
             o.stream.num_device_threads = std::max(1, static_cast<int>(number()));
+        } else if (key == "--stacks") {
+            o.stream.num_stacks = std::max(1, static_cast<int>(number()));
         } else if (key == "--max_active") {
             o.stream.max_active = std::max(1, static_cast<int>(number()));
         } else if (key == "--min_stack") {
@@ -543,6 +551,7 @@ static void
 print_phases(Stream_stats const& s__, Stream_options const& options__)
 {
     auto percent = [](double x, double y) { return y > 0 ? 100 * x / y : 0.0; };
+    int const n  = std::max(1, s__.num_stacks);
     std::printf("\n%-8s %8s %9s %10s | %9s %9s | %29s | %8s\n", "", "seconds", "finished", "per hour", "device",
                 "device", "device idle, % of time", "threads");
     std::printf("%-8s %8s %9s %10s | %9s %9s | %9s %9s %9s | %8s\n", "", "", "", "", "thread, %", "works, %", "empty",
@@ -551,9 +560,9 @@ print_phases(Stream_stats const& s__, Stream_options const& options__)
     for (int i = 0; i < 3; i++) {
         auto const& p = s__.phase[i];
         std::printf("%-8s %8.1f %9i %10.0f | %9.0f %9.0f | %9.0f %9.0f %9.0f | %8.0f\n", names[i], p.seconds,
-                    p.num_done, p.seconds > 0 ? p.num_done * 3600 / p.seconds : 0.0, percent(p.device_busy, p.seconds),
-                    percent(p.device_waiting, p.seconds), percent(p.idle_empty, p.seconds),
-                    percent(p.idle_threads, p.seconds), percent(p.idle_serial, p.seconds),
+                    p.num_done, p.seconds > 0 ? p.num_done * 3600 / p.seconds : 0.0, percent(p.device_busy, p.seconds * n),
+                    percent(p.device_waiting, p.seconds * n), percent(p.idle_empty, p.seconds * n),
+                    percent(p.idle_threads, p.seconds * n), percent(p.idle_serial, p.seconds * n),
                     percent(p.host_busy, p.seconds * options__.num_workers));
     }
     std::printf("start: until two times as many crystals are finished as were in work at once; end: no crystals are "
@@ -562,6 +571,11 @@ print_phases(Stream_stats const& s__, Stream_options const& options__)
                 "device idle: empty - no crystal is ready for it; threads - all host threads are busy; serial - all "
                 "crystals are in\n             their host part, but there are free host threads: more crystals at once "
                 "would help\n");
+    if (n > 1) {
+        std::printf("all columns of the device are mean values of %i device threads: the device itself works more than the "
+                    "second column says\n",
+                    n);
+    }
     auto const& p = s__.phase[Stream_stats::steady];
     if (p.num_done < s__.max_active || p.seconds < 5) {
         std::printf("NO STEADY STATE: the list or the time was too short, at least %i crystals must be finished\n",
@@ -686,7 +700,8 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 /* The device is the limit if the thread mostly waits for it (or for host threads); time outside of the
                  * backend is host work which keeps the device idle. */
                 auto const& d = s.device;
-                std::cout << std::setprecision(2) << "\ndevice thread, seconds: idle " << s.device_idle
+                std::cout << std::setprecision(2) << "\ndevice thread" << (s.num_stacks > 1 ? "s" : "") << " ("
+                          << s.num_stacks << "), seconds: idle " << s.device_idle
                           << ", waiting for the device " << d.seconds_waiting << ", starting work on the device "
                           << d.seconds - d.seconds_waiting << ", own work " << s.device_busy - d.seconds
                           << "\n  stages:";
@@ -717,7 +732,10 @@ compute(Options const& o__, std::set<std::string> const& only__)
                 auto seconds = [](timeval const& t) { return t.tv_sec + 1e-6 * t.tv_usec; };
                 std::cout << "\nhost: " << std::setprecision(1) << seconds(u.ru_utime) << " s in the program, "
                           << seconds(u.ru_stime) << " s in the operating system, " << u.ru_minflt << " page faults, "
-                          << u.ru_nivcsw << " times a thread had to give up its core";
+                          << u.ru_nivcsw << " times a thread had to give up its core"
+                          << "\nhost memory: largest " << u.ru_maxrss / 1048576.0 << " GB, estimate for the crystals "
+                          << s.host_estimate / 1073741824.0 << " GB, limit " << s.host_limit / 1073741824.0
+                          << " GB; free memory was given back " << s.num_trims << " times because it was short";
             }
             std::cout << "\nradial tables: " << c[2] << " computed, " << c[1] << " read from disk, " << c[0]
                       << " reused" << std::endl;
@@ -852,24 +870,26 @@ watch(Options const& o__)
 
 /// Keep freed memory in the program.
 /** By default glibc returns large arrays to the operating system and gets them back again and again. All threads of the
- *  program share one lock for that. SIRIUS_STACKED_MALLOC=default switches this off to measure the difference. */
-static void
+ *  program share one lock for that. SIRIUS_STACKED_MALLOC=default switches this off to measure the difference: then free memory is
+ *  also given back after each crystal and not only when the memory of the host gets short. */
+static bool
 keep_memory()
 {
     auto e = std::getenv("SIRIUS_STACKED_MALLOC");
     if (e && std::string(e) == "default") {
-        return;
+        return false;
     }
     /* the largest value that glibc accepts */
     mallopt(M_MMAP_THRESHOLD, 32 << 20);
     mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    return true;
 }
 
 int
 main(int argn, char** argv)
 {
-    keep_memory();
-    auto o = parse_options(argn, argv);
+    auto o               = parse_options(argn, argv);
+    o.stream.trim_memory = !keep_memory();
     try {
         auto folder = fs::absolute(o.output).parent_path();
         fs::create_directories(folder);

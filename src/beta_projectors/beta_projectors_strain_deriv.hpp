@@ -103,25 +103,42 @@ class Beta_projectors_strain_deriv : public Beta_projectors_base<T>
 
         int lmax  = uc.lmax();
         int lmmax = sf::lmmax(lmax);
+        int ngk   = this->num_gkvec_loc();
 
-        mdarray<double, 2> rlm_g({lmmax, this->num_gkvec_loc()});
-        mdarray<double, 3> rlm_dg({lmmax, 3, this->num_gkvec_loc()});
+        /* real spherical harmonics, their derivatives and G+k; the index of G+k is the first one because the loops over
+         * G+k are the inner ones */
+        mdarray<double, 2> rlm_g({ngk, lmmax});
+        mdarray<double, 3> rlm_dg({ngk, lmmax, 3});
+        mdarray<double, 2> gk({ngk, 3});
+        std::vector<double> gk_len(ngk);
+        std::vector<double> inv_len(ngk);
 
-        /* array of real spherical harmonics and derivatives for each G-vector */
-        #pragma omp parallel for schedule(static)
-        for (int igkloc = 0; igkloc < this->num_gkvec_loc(); igkloc++) {
-            auto gvc = this->gkvec_.gkvec_cart(gvec_index_t::local(igkloc));
-            auto rtp = r3::spherical_coordinates(gvc);
+        #pragma omp parallel
+        {
+            std::vector<double> rlm(lmmax);
+            mdarray<double, 2> drlm({lmmax, 3});
+            #pragma omp for schedule(static)
+            for (int igkloc = 0; igkloc < ngk; igkloc++) {
+                auto gvc = this->gkvec_.gkvec_cart(gvec_index_t::local(igkloc));
+                /* vs = {r, theta, phi} */
+                auto gvs = r3::spherical_coordinates(gvc);
 
-            double theta = rtp[1];
-            double phi   = rtp[2];
+                sf::spherical_harmonics(lmax, gvs[1], gvs[2], rlm.data());
+                sf::dRlm_dr(lmax, gvc, drlm);
 
-            sf::spherical_harmonics(lmax, theta, phi, &rlm_g(0, igkloc));
-            mdarray<double, 2> rlm_dg_tmp({lmmax, 3}, &rlm_dg(0, 0, igkloc));
-            sf::dRlm_dr(lmax, gvc, rlm_dg_tmp);
+                gk_len[igkloc]  = gvs[0];
+                inv_len[igkloc] = (gvs[0] < 1e-10) ? 0 : 1.0 / gvs[0];
+                for (int lm = 0; lm < lmmax; lm++) {
+                    rlm_g(igkloc, lm) = rlm[lm];
+                    for (int x = 0; x < 3; x++) {
+                        rlm_dg(igkloc, lm, x) = drlm(lm, x);
+                    }
+                }
+                for (int x = 0; x < 3; x++) {
+                    gk(igkloc, x) = gvc[x];
+                }
+            }
         }
-
-        this->pw_coeffs_t_.zero(memory_t::host);
 
         /* (-i)^l * 4 * pi / sqrt(omega) */
         std::vector<std::complex<double>> zl(lmax + 1);
@@ -130,35 +147,49 @@ class Beta_projectors_strain_deriv : public Beta_projectors_base<T>
         }
 
         /* compute d <G+k|beta> / d epsilon_{mu, nu} */
-        #pragma omp parallel for schedule(static)
-        for (int igkloc = 0; igkloc < this->num_gkvec_loc(); igkloc++) {
-            auto gvc = this->gkvec_.gkvec_cart(gvec_index_t::local(igkloc));
-            /* vs = {r, theta, phi} */
-            auto gvs = r3::spherical_coordinates(gvc);
+        for (int iat = 0; iat < uc.num_atom_types(); iat++) {
+            auto& atom_type = uc.atom_type(iat);
+            int nbf         = atom_type.mt_basis_size();
+            int nrf         = atom_type.mt_radial_basis_size();
+            if (!nbf) {
+                continue;
+            }
 
-            auto inv_len = (gvs[0] < 1e-10) ? 0 : 1.0 / gvs[0];
+            /* radial integrals and their derivatives */
+            mdarray<double, 2> ri0({ngk, nrf});
+            mdarray<double, 2> ri1({ngk, nrf});
+            #pragma omp parallel for schedule(static)
+            for (int igkloc = 0; igkloc < ngk; igkloc++) {
+                auto v0 = beta_ri0.values(iat, gk_len[igkloc]);
+                auto v1 = beta_ri1.values(iat, gk_len[igkloc]);
+                for (int i = 0; i < nrf; i++) {
+                    ri0(igkloc, i) = v0(i);
+                    ri1(igkloc, i) = v1(i);
+                }
+            }
 
-            for (int iat = 0; iat < uc.num_atom_types(); iat++) {
-                auto& atom_type = uc.atom_type(iat);
+            #pragma omp parallel for schedule(static)
+            for (int xi = 0; xi < nbf; xi++) {
+                int lm    = atom_type.indexb(xi).lm;
+                int idxrf = atom_type.indexb(xi).idxrf;
+                auto z    = zl[atom_type.indexb(xi).am.l()];
 
-                auto ri0 = beta_ri0.values(iat, gvs[0]);
-                auto ri1 = beta_ri1.values(iat, gvs[0]);
-
+                double const* r  = &rlm_g(0, lm);
+                double const* v0 = &ri0(0, idxrf);
+                double const* v1 = &ri1(0, idxrf);
                 for (int nu = 0; nu < 3; nu++) {
+                    double const* dr   = &rlm_dg(0, lm, nu);
+                    double const* g_nu = &gk(0, nu);
                     for (int mu = 0; mu < 3; mu++) {
-                        double p = (mu == nu) ? 0.5 : 0;
-
-                        for (int xi = 0; xi < atom_type.mt_basis_size(); xi++) {
-                            int l     = atom_type.indexb(xi).am.l();
-                            int lm    = atom_type.indexb(xi).lm;
-                            int idxrf = atom_type.indexb(xi).idxrf;
-
-                            auto d1 = ri0(idxrf) * (-gvc[mu] * rlm_dg(lm, nu, igkloc) - p * rlm_g(lm, igkloc));
-
-                            auto d2 = ri1(idxrf) * rlm_g(lm, igkloc) * (-gvc[mu] * gvc[nu] * inv_len);
-
-                            this->pw_coeffs_t_(igkloc, offset_t[atom_type.id()] + xi, mu + nu * 3) =
-                                    static_cast<std::complex<T>>(zl[l] * (d1 + d2));
+                        double p           = (mu == nu) ? 0.5 : 0;
+                        double const* g_mu = &gk(0, mu);
+                        auto* out = reinterpret_cast<T*>(&this->pw_coeffs_t_(0, offset_t[iat] + xi, mu + nu * 3));
+                        #pragma omp simd
+                        for (int ig = 0; ig < ngk; ig++) {
+                            double d1       = v0[ig] * (-g_mu[ig] * dr[ig] - p * r[ig]);
+                            double d2       = v1[ig] * r[ig] * (-g_mu[ig] * g_nu[ig] * inv_len[ig]);
+                            out[2 * ig]     = static_cast<T>(z.real() * (d1 + d2));
+                            out[2 * ig + 1] = static_cast<T>(z.imag() * (d1 + d2));
                         }
                     }
                 }

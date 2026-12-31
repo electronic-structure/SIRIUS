@@ -99,6 +99,23 @@ struct Crystal_bands::Impl
 
     std::array<int, 3> box{{0, 0, 0}};
 
+    /* Settings which the band solver needs for each problem in each step. They are read once: a look into the
+     * configuration of the context parses the name of the entry and was half of the work of the device thread. */
+    struct Settings
+    {
+        int num_starting_orbitals;
+        int num_spins;
+        int min_num_res;
+        double early_restart;
+        double residual_tolerance;
+        /* bands with a smaller occupancy are empty */
+        double min_occupancy;
+        double max_occupancy;
+        bool converge_by_energy;
+        bool extra_ortho;
+        bool locking;
+    } settings;
+
     /* device arrays; all k-points one after another */
     /* Projectors are made on the device when they are needed. This is what they are made from: beta-projectors of atom
      * types [ngk, num_beta_type], phase factors of atoms [ngk, atom_beta.size()], Hubbard projectors [ngk, num_hub]. */
@@ -130,12 +147,26 @@ struct Crystal_bands::Impl
     std::vector<complex_t> psi_host;
     std::vector<complex_t> becp_host;
     std::vector<double> rho_host;
+    /* the data are new; the memory is kept and not filled with zeros again */
+    bool has_rho{false};
     /* what upload() has to do */
     bool new_geometry{false};
     bool new_potential{false};
     bool new_wave_functions{false};
     /* wave-functions are in psi_host */
     bool fetched{false};
+
+    /// The same as K_point::num_occupied_bands().
+    int
+    num_occupied_bands(int ik__, int ispn__) const
+    {
+        int n = num_bands;
+        while (n > 0 &&
+               !(std::abs(k[ik__].kp->band_occupancy(n - 1, num_sc == 2 ? 0 : ispn__)) > settings.min_occupancy)) {
+            n--;
+        }
+        return n;
+    }
 
     /// Must be called when wave-functions, atoms or lattice have changed.
     void
@@ -160,10 +191,7 @@ struct Crystal_bands::Impl
     int
     num_starting_orbitals() const
     {
-        if (ctx.cfg().iterative_solver().init_subspace() == "lcao") {
-            return ctx.unit_cell().num_ps_atomic_wf().first;
-        }
-        return 0;
+        return settings.num_starting_orbitals;
     }
 
     /// Size of the starting subspace.
@@ -200,7 +228,7 @@ struct Crystal_bands::Impl
     double const*
     diag_ptr(Device_array<double> const& a__, int ik__, int ispn__) const
     {
-        return a__.data() + k[ik__].gk_offset * ctx.num_spins() + static_cast<size_t>(k[ik__].ngk) * ispn__;
+        return a__.data() + k[ik__].gk_offset * settings.num_spins + static_cast<size_t>(k[ik__].ngk) * ispn__;
     }
 
     size_t
@@ -246,6 +274,13 @@ struct Crystal_bands::Impl
     {
         auto s = problem_size(ik__);
         return k[ik__].becp_offset + static_cast<size_t>(s.np) * s.nb * ispn__;
+    }
+
+    /// Size of the common array of projections.
+    size_t
+    becp_size() const
+    {
+        return becp_offset(static_cast<int>(k.size()) - 1, num_spin_steps);
     }
 };
 

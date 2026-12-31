@@ -484,8 +484,9 @@ test_bands(std::string const& fname__, json const& change__, Backend& backend__,
     bands.wave_functions_to_device();
     std::vector<Band_request> init(1);
 
-    int num_steps = 60;
     for (double tol : {1e-2, 1e-5, tol__}) {
+        /* the last empty bands converge slowly */
+        int num_steps = (tol == tol__) ? 200 : 60;
         double etol = (tol == tol__) ? 0 : c.empty_tolerance(tol);
         initialize_subspace(*c.kset, H0);
         bands.wave_functions_to_device();
@@ -548,9 +549,9 @@ test_bands(std::string const& fname__, json const& change__, Backend& backend__,
     std::printf("  after a change of geometry:\n");
     test_h_s(c, backend__, bands, H1);
     c.occupy_all_bands();
-    req    = stacked_diagonalize(c, backend__, bands, 1e-10, 0, 3 * num_steps);
+    req    = stacked_diagonalize(c, backend__, bands, 1e-10, 0, 200);
     e1     = c.band_energies();
-    auto r = sirius::diagonalize<double, double>(H1, *c.kset, 1e-10, 3 * num_steps);
+    auto r = sirius::diagonalize<double, double>(H1, *c.kset, 1e-10, 200);
     std::printf("  converged %i (normal) %i (stacked)\n", static_cast<int>(r.converged),
                 static_cast<int>(req.converged));
     report("band energies", max_diff(c.band_energies(), e1), 1e-8);
@@ -838,11 +839,20 @@ test_hard_cases(std::vector<std::string> const& fname__, json const& change__, B
     std::printf("device_bytes() of all crystals: %.1f MB\n", estimate / 1048576.0);
     report("memory stays below the estimate", peak <= estimate ? 0 : 1, 0);
 
+    /* bands which are locked early keep their place even if a lower one is found later: the order can depend on the
+     * starting functions */
+    auto sorted = [&](size_t i, std::vector<double> e) {
+        size_t n = crystals[i]->ctx->num_bands();
+        for (size_t j = 0; j + n <= e.size(); j += n) {
+            std::sort(e.begin() + j, e.begin() + j + n);
+        }
+        return e;
+    };
     auto compare = [&](std::string const& label, std::vector<std::vector<double>> const& e, size_t skip, double tol) {
         double d{0};
         for (size_t i = 0; i < e.size(); i++) {
             if (i != skip) {
-                d = std::max(d, max_diff(e0[i], e[i]));
+                d = std::max(d, max_diff(sorted(i, e0[i]), sorted(i, e[i])));
                 if (!error[i].empty()) {
                     std::printf("  error: %s\n", error[i].c_str());
                     d = 1e100;

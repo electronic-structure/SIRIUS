@@ -13,8 +13,11 @@ help_text="All four modules of a node with GH200: a node hour costs the same if 
   LOG           name of the log file (default: gh200_node.log)
 
 First, side by side, each with its own GPU, host cores, memory, MPS server and folder:
-  module 0      gh200_first_run.sh, then gh200_stress.sh (8 minutes)
-  module 1-3    the runs of gh200_compare.sh, two on each: sirius.stream and 1 process of sirius.scf, 4 and 8, 16 and 32
+  module 0      gh200_first_run.sh
+  module 1      gh200_compare.sh with sirius.stream and 16 processes of sirius.scf, then gh200_stress.sh (8 minutes)
+  module 2      gh200_large.sh, part 1: sirius.stream and sirius.scf by the size of the crystal, 2 to 60 atoms (15 minutes)
+  module 3      gh200_large.sh, part 2: the cells of GH200_CELLS_DIR (15 minutes), nothing without this folder
+                Without this script modules 2 and 3: gh200_compare.sh with 8 and with 32 processes of sirius.scf
 The comparison is printed when all are ready. Then a long list of the same crystals:
   one module    sirius.stream on module 0 with a quarter of the list, the other modules do nothing
   four modules  one sirius.stream on each module with its quarter of the list, at the same time
@@ -25,7 +28,12 @@ Needed: what gh200_first_run.sh and gh200_compare.sh need, and all four GPUs vis
 Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the two scripts, and
   GH200_FIRST_RUN       0: without the two scripts, module 0 is not used in the first part (default: 1)
   SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
-  GH200_PART_MINUTES    time for the first part (default: 30)
+  GH200_STREAM_OPTIONS  more options for sirius.stream in the long runs and in the comparison, for example
+                        \"--stacks=2 --max_active=512\" (default: none)
+  GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 15)
+  GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
+                        gh200_large.sh next to this script, if it is there; none: without)
+  GH200_LARGE_MINUTES   time for it (default: 15)
   GH200_NODE_SECONDS    time of each of the two runs with the long list (default: 240)
   GH200_NODE_CRYSTALS   length of the long list (default: 16384)
   GH200_GSSR            program gssr-record of the GPU Saturation Scorer (ci/build-gssr.sh): the use of the GPUs is recorded
@@ -42,17 +50,26 @@ for a in "$@"; do
 done
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 log="$(cd "$(dirname "$log")" 2> /dev/null && pwd)/$(basename "$log")"
-part_minutes="${GH200_PART_MINUTES:-30}"
+part_minutes="${GH200_PART_MINUTES:-15}"
+large="${GH200_LARGE:-$root/apps/stacked/gh200_large.sh}"
+large_minutes="${GH200_LARGE_MINUTES:-15}"
 seconds="${GH200_NODE_SECONDS:-240}"
 crystals="${GH200_NODE_CRYSTALS:-16384}"
 first_run="${GH200_FIRST_RUN:-1}"
-parts=("" "stream 1" "4 8" "16 32")
+parts=("" "stream 16" "8" "32")
+names=("gh200_first_run.sh" "gh200_compare.sh (${parts[1]}) and gh200_stress.sh" "gh200_compare.sh (${parts[2]})"
+    "gh200_compare.sh (${parts[3]})")
+if [ -f "$large" ]; then
+    parts=("" "stream 16" "" "")
+    names[2]="gh200_large.sh, by the size of the crystal"
+    names[3]="gh200_large.sh, cells of GH200_CELLS_DIR"
+fi
 
 stop() {
     echo "gh200_node.sh can't start: $*" >&2
     exit 1
 }
-for x in "$part_minutes" "$seconds" "$crystals" "$first_run"; do
+for x in "$part_minutes" "$large_minutes" "$seconds" "$crystals" "$first_run"; do
     case "$x" in "" | *[!0-9]*) stop "'$x' is not a number" ;; esac
 done
 for x in python3 taskset timeout nvidia-smi; do
@@ -259,19 +276,26 @@ for m in 0 1 2 3; do
 done
 
 # ------------------------------------------------------------------------------------------- first part: side by side
-title "first part: gh200_first_run.sh and the runs of gh200_compare.sh side by side"
+title "first part: side by side"
 t0=$SECONDS
 for m in 0 1 2 3; do
     mkdir -p "$work/part$m"
     # the scripts take the host cores which they are allowed to use
     if [ $m = 0 ]; then
         [ "$first_run" = 1 ] || continue
-        # problems of the first script do not stop the second one
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part0" \
+            taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part0.log" > "$work/part$m.screen" 2>&1 &
+    elif [ $m -gt 1 ] && [ -f "$large" ]; then
+        CUDA_VISIBLE_DEVICES="${gpus[m]}" GH200_WORK="$work/part$m" GH200_PART=$((m - 1)) GH200_MINUTES="$large_minutes" \
+            SIRIUS_STREAM="$stream" taskset -c "${cores[m]}" bash "$large" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
+    elif [ $m = 1 ] && [ "$first_run" = 1 ]; then
+        # problems of the first script do not stop the second one, which takes the test program of module 0
         (
             export CUDA_VISIBLE_DEVICES="${gpus[m]}"
             child=""
             trap '[ -z "$child" ] || { kill $child 2> /dev/null; wait $child; }; exit 130' TERM INT
-            GH200_WORK="$work/part0" taskset -c "${cores[m]}" "$root/apps/stacked/gh200_first_run.sh" "$work/part0.log" &
+            GH200_WORK="$work/part1" GH200_PART="${parts[m]}" GH200_MINUTES="$part_minutes" \
+                taskset -c "${cores[m]}" "$root/apps/stacked/gh200_compare.sh" "$work/part1.log" &
             child=$!
             wait $child
             code=$?
@@ -287,7 +311,7 @@ for m in 0 1 2 3; do
             taskset -c "${cores[m]}" "$root/apps/stacked/gh200_compare.sh" "$work/part$m.log" > "$work/part$m.screen" 2>&1 &
     fi
     children[m]=$!
-    say "module $m: ${parts[m]:-gh200_first_run.sh and gh200_stress.sh}"
+    say "module $m: ${names[m]}"
 done
 codes=()
 for m in "${!children[@]}"; do
@@ -297,9 +321,9 @@ done
 children=()
 say "time: $((SECONDS - t0)) s"
 for m in "${!codes[@]}"; do
-    title "module $m: ${parts[m]:-gh200_first_run.sh and gh200_stress.sh}, exit code ${codes[m]}"
+    title "module $m: ${names[m]}, exit code ${codes[m]}"
     clean < "$work/part$m.screen" | tee -a "$log"
-    [ "${codes[m]}" = 0 ] || problem "module $m (${parts[m]:-gh200_first_run.sh and gh200_stress.sh}) has problems, see its log"
+    [ "${codes[m]}" = 0 ] || problem "module $m (${names[m]}) has problems, see its log"
 done
 
 title "sirius.stream and sirius.scf, each on one module"
@@ -337,6 +361,7 @@ start_stream() {
             $LAUNCH timeout --foreground -s TERM -k 60 "$seconds" taskset -c "${cores[m]}" "$stream" \
             --input="$work/long.jsonl.$m" --output="$d/out.jsonl" --table_dir="$d/tables" --backend=cuda \
             --threads="$(echo "${cores[m]}" | tr ',' '\n' | wc -l)" --host_memory="$host_memory" --quiet --overwrite \
+            $GH200_STREAM_OPTIONS \
             > "$d/log" 2>&1 &
         pid=$!
         trap 'kill $pid $smi 2> /dev/null; wait $pid; exit 130' TERM INT

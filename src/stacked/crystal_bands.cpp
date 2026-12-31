@@ -11,6 +11,8 @@
  *  \brief Device data of one crystal.
  */
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include "context/simulation_context.hpp"
 #include "hamiltonian/hamiltonian.hpp"
 #include "hamiltonian/local_operator.hpp"
@@ -142,6 +144,20 @@ Crystal_bands::Impl::Impl(Simulation_context& ctx__, K_point_set& kset__)
     num_hub        = num_hubbard_projectors(ctx);
     num_beta_type  = num_type_projectors(ctx);
     has_q          = ctx.unit_cell().augment();
+
+    auto const& itso = ctx.cfg().iterative_solver();
+
+    settings.num_starting_orbitals = itso.init_subspace() == "lcao" ? ctx.unit_cell().num_ps_atomic_wf().first : 0;
+    settings.num_spins             = ctx.num_spins();
+    settings.min_num_res           = itso.min_num_res();
+    settings.early_restart         = itso.early_restart();
+    settings.residual_tolerance    = itso.residual_tolerance();
+    settings.max_occupancy         = ctx.max_occupancy();
+    settings.min_occupancy         = ctx.min_occupancy() * ctx.max_occupancy();
+    settings.converge_by_energy    = itso.converge_by_energy();
+    settings.extra_ortho           = itso.extra_ortho();
+    settings.locking               = itso.locking();
+
     for (int x : {0, 1, 2}) {
         box[x] = ctx.fft_coarse_grid()[x];
     }
@@ -778,6 +794,33 @@ Crystal_bands::unpack_wave_functions()
     buf.clear();
     buf.shrink_to_fit();
     c.fetched = false;
+}
+
+void
+Crystal_bands::release_host_wave_functions()
+{
+#if defined(__linux__)
+    /* The arrays belong to the k-points and stay valid. The system takes back whole pages inside of them, which then read as
+     * zeros and get memory again when they are written. The context works on the host only, so this is ordinary memory. */
+    auto& c           = *impl_;
+    auto const page   = static_cast<uintptr_t>(sysconf(_SC_PAGE_SIZE));
+    auto const last_j = wf::band_index(c.num_bands - 1);
+    if (c.ctx.processing_unit() != device_t::CPU) {
+        return;
+    }
+    for (auto& e : c.k) {
+        auto& wf = e.kp->spinor_wave_functions();
+        for (int is = 0; is < c.settings.num_spins; is++) {
+            auto a = reinterpret_cast<uintptr_t>(wf.at(memory_t::host, 0, wf::spin_index(is), wf::band_index(0)));
+            auto b = reinterpret_cast<uintptr_t>(wf.at(memory_t::host, 0, wf::spin_index(is), last_j) + e.ngk);
+            a      = (a + page - 1) / page * page;
+            b      = b / page * page;
+            if (b > a) {
+                madvise(reinterpret_cast<void*>(a), b - a, MADV_DONTNEED);
+            }
+        }
+    }
+#endif
 }
 
 void

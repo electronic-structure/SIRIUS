@@ -114,22 +114,23 @@ class Augmentation_sum
     std::vector<std::complex<double>>
     values(int igloc__) const;
 
-    /// Compute \f$ S_{j}({\bf G}) = \sum_{i} w_i n_{ij} Q_i({\bf G}) \f$ and call f__(igloc, S) for each local G-vector.
-    /** The index j counts atoms and then the components of the density matrix dm__(xi12, atom, component). The function
-     *  is called by several threads with different G-vectors. */
+    /// Compute \f$ S_{j}({\bf G}) = \sum_{i} w_i n_{ij} Q_i({\bf G}) \f$ and call f__(n, igloc, S) for blocks of G-vectors.
+    /** The function gets the number of G-vectors, their local indices and S(j, n). The index j counts atoms and then the
+     *  components of the density matrix dm__(xi12, atom, component). The function is called by several threads with
+     *  different G-vectors. */
     void
     sum_projectors(mdarray<double, 3> const& dm__,
-                   std::function<void(int, std::complex<double> const*)> const& f__) const;
+                   std::function<void(int, int const*, std::complex<double> const*)> const& f__) const;
 
     /// The same with \f$ \Omega\, \partial Q_i({\bf G}) / \partial G_{\nu} \f$; S has the additional last index nu.
     void
     sum_projectors_deriv(Radial_integrals_aug<true> const& ri_dq__, mdarray<double, 3> const& dm__,
-                         std::function<void(int, std::complex<double> const*)> const& f__) const;
+                         std::function<void(int, int const*, std::complex<double> const*)> const& f__) const;
 
     /// Compute \f$ d_{ij} = {\rm Re} \sum_{\bf G} Q_i^{*}({\bf G}) v_{j}({\bf G}) \f$.
-    /** The function f__(igloc, v) returns v for one local G-vector; j has the order of the last two indices of d__. */
+    /** The function f__(n, igloc, v) returns v(j, n) for n G-vectors; j has the order of the last two indices of d__. */
     void
-    sum_gvec(std::function<void(int, std::complex<double>*)> const& f__, mdarray<double, 3>& d__) const;
+    sum_gvec(std::function<void(int, int const*, std::complex<double>*)> const& f__, mdarray<double, 3>& d__) const;
 };
 
 } // namespace sirius

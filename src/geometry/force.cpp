@@ -100,6 +100,13 @@ Force::calc_forces_nonloc()
 {
     PROFILE("sirius::Force::calc_forces_nonloc");
 
+    if (nonlocal_sum_.size()) {
+        forces_nonloc_ = std::move(nonlocal_sum_);
+        nonlocal_sum_  = mdarray<double, 2>();
+        symmetrize_forces(ctx_.unit_cell(), forces_nonloc_);
+        return forces_nonloc_;
+    }
+
     if (ctx_.cfg().parameters().precision_wf() == "fp32") {
 #if defined(SIRIUS_USE_FP32)
         this->calc_forces_nonloc_aux<float>();
@@ -491,23 +498,29 @@ Force::calc_forces_us()
             /* contributions of all G-vectors; kept for each thread and added in a fixed order */
             mdarray<double, 3> f({3, na, omp_get_max_threads()});
             f.zero();
-            aug_op.sum().sum_projectors(dm, [&](int igloc, std::complex<double> const* s) {
-                int ig   = ctx_.gvec().offset() + igloc;
-                auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc));
-                for (int iv = 0; iv < nv; iv++) {
-                    auto v = potential_.component(iv).rg().f_pw_local(igloc);
-                    if (ctx_.cb().external_xc_) {
-                        // Reconstructed XC excludes the Fourier Q augmentation,
-                        // just as in the corresponding PAW nonlocal operator.
-                        v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
-                                     : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(igloc);
-                    }
-                    for (int i = 0; i < na; i++) {
-                        /* i * G * exp[-iGRn] Veff*(G) Q(G) */
-                        auto z = std::imag(std::conj(s[i + na * iv]) *
-                                           ctx_.gvec_phase_factor(ig, atom_type.atom_id(i)) * v);
-                        for (int x : {0, 1, 2}) {
-                            f(x, i, omp_get_thread_num()) += gvc[x] * z;
+            aug_op.sum().sum_projectors(dm, [&](int n, int const* igloc, std::complex<double> const* s) {
+                std::vector<double> phase(2 * n);
+                double* re = phase.data();
+                double* im = phase.data() + n;
+                for (int i = 0; i < na; i++) {
+                    ctx_.gvec_phase_factors(atom_type.atom_id(i), n, igloc, re, im);
+                    double* fi = &f(0, i, omp_get_thread_num());
+                    for (int j = 0; j < n; j++) {
+                        auto gvc = ctx_.gvec().gvec_cart(gvec_index_t::local(igloc[j]));
+                        for (int iv = 0; iv < nv; iv++) {
+                            auto v = potential_.component(iv).rg().f_pw_local(igloc[j]);
+                            if (ctx_.cb().external_xc_) {
+                                // Reconstructed XC excludes the Fourier Q augmentation,
+                                // just as in the corresponding PAW nonlocal operator.
+                                v -= iv == 0 ? potential_.xc_potential().rg().f_pw_local(igloc[j])
+                                             : potential_.effective_magnetic_field(iv - 1).rg().f_pw_local(igloc[j]);
+                            }
+                            /* i * G * exp[-iGRn] Veff*(G) Q(G) */
+                            auto z = std::imag(std::conj(s[i + na * (iv + nv * j)]) *
+                                               std::complex<double>(re[j], im[j]) * v);
+                            for (int x : {0, 1, 2}) {
+                                fi[x] += gvc[x] * z;
+                            }
                         }
                     }
                 }

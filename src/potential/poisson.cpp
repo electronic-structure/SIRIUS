@@ -129,7 +129,7 @@ Potential::poisson_add_pseudo_pw(mdarray<std::complex<double>, 2>& qmt__, mdarra
 }
 
 void
-Potential::poisson(Periodic_function<double> const& rho__)
+Potential::poisson(Periodic_function<double> const& rho__, bool transform_to_rg__)
 {
     PROFILE("sirius::Potential::poisson");
 
@@ -257,6 +257,13 @@ Potential::poisson(Periodic_function<double> const& rho__)
                 hartree_potential_->rg().f_pw_local(ig) = 0;
             }
         }
+    }
+
+    if (!ctx_.full_potential() && !transform_to_rg__) {
+        /* the potential has no other plane waves than the density has: the sum is the same as the integral over the
+         * real-space grid */
+        energy_vha_ = sirius::inner_pw(rho__.rg(), hartree_potential().rg());
+        return;
     }
 
     /* transform Hartree potential to real space */

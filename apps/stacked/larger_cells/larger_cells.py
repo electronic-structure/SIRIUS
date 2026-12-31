@@ -248,7 +248,8 @@ def stream(gpu, folder, jobs, seconds, options=()):
     info["start"] = time.time()
     p = gpu.start([os.environ["SIRIUS_STREAM"], "--input=in.jsonl", "--output=out.jsonl", "--backend=cuda", "--progress=0.2",
                    "--threads=%i" % len(gpu.cores), "--host_memory=%i" % number("GH200_CELLS_HOST_MEMORY", 90),
-                   "--quiet", "--overwrite"] + list(options) + shlex.split(os.environ.get("GH200_CELLS_STREAM_OPTIONS", "")),
+                   "--quiet", "--overwrite"] + list(options) + shlex.split(
+                       os.environ.get("GH200_CELLS_STREAM_OPTIONS") or os.environ.get("GH200_STREAM_OPTIONS", "")),
                   folder, gpu.cores, {"OMP_NUM_THREADS": "1", "CUDA_MPS_PIPE_DIRECTORY": folder + "/no_mps"}, "log")
     if p:
         try:

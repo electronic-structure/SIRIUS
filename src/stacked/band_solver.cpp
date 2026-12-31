@@ -542,8 +542,7 @@ class Stacked_solver
                     p->again = true;
                     continue;
                 }
-                p->again =
-                        ratio < min_ratio || (p->num_pass == 1 && p->g->c->ctx.cfg().iterative_solver().extra_ortho());
+                p->again = ratio < min_ratio || (p->num_pass == 1 && p->g->c->settings.extra_ortho);
                 auto X  = p->phi_col(p->N);
                 auto bX = p->bphi_col(p->N);
                 if (p->N) {
@@ -829,7 +828,7 @@ class Stacked_solver
     {
         Problems todo;
         for (auto p : list__) {
-            auto& itso = p->g->c->ctx.cfg().iterative_solver();
+            auto& itso = p->g->c->settings;
             auto conv  = [&](int j) { return std::abs(p->eval[j] - p->eval_old[j]) <= p->tol[j]; };
             p->sel.clear();
             p->num_lockable = 0;
@@ -842,7 +841,7 @@ class Stacked_solver
                 }
             }
             p->num_unconverged = static_cast<int>(p->sel.size());
-            if (!itso.converge_by_energy()) {
+            if (!itso.converge_by_energy) {
                 p->sel.clear();
                 for (int j = p->L; j < p->nb; j++) {
                     p->sel.push_back(j);
@@ -945,11 +944,11 @@ class Stacked_solver
         std::vector<Copy_job> pack, unpack;
         for (size_t i = 0; i < todo.size(); i++) {
             auto p     = todo[i];
-            auto& itso = p->g->c->ctx.cfg().iterative_solver();
+            auto& itso = p->g->c->settings;
             int ns     = static_cast<int>(p->sel.size());
             double tol = p->g->req->residual_tolerance;
             if (tol <= 0) {
-                tol = itso.residual_tolerance();
+                tol = itso.residual_tolerance;
             }
             p->keep.clear();
             for (int j = 0; j < ns; j++) {
@@ -964,7 +963,7 @@ class Stacked_solver
                 continue;
             }
             p->num_unconverged = static_cast<int>(p->keep.size());
-            if (p->num_unconverged <= itso.min_num_res()) {
+            if (p->num_unconverged <= itso.min_num_res) {
                 p->converged = true;
                 p->done      = true;
                 continue;
@@ -977,7 +976,7 @@ class Stacked_solver
             }
             p->keep.resize(p->n);
             p->restart = (p->N + p->n > p->cap) ||
-                         (p->num_lockable > 5 && p->num_unconverged < itso.early_restart() * p->num_lockable);
+                         (p->num_lockable > 5 && p->num_unconverged < itso.early_restart * p->num_lockable);
             if (p->restart) {
                 restart.push_back(p);
             }
@@ -1026,7 +1025,7 @@ class Stacked_solver
                 copy1.push_back(make_copy(p->np, p->small1, p->np, n, p->bphi_col(p->L), p->np));
             }
             /* converged lowest bands do not take part in the next steps, but new functions are orthogonal to them */
-            if (p->g->c->ctx.cfg().iterative_solver().locking()) {
+            if (p->g->c->settings.locking) {
                 p->L += p->num_lockable;
             }
             p->N   = p->nb;
@@ -1204,8 +1203,7 @@ class Stacked_solver
                 if (!init_) {
                     auto& kp = *g.c->k[g.ik].kp;
                     for (int j = 0; j < g.size.nb; j++) {
-                        bool empty = std::abs(kp.band_occupancy(j, ispn)) <
-                                     g.c->ctx.min_occupancy() * g.c->ctx.max_occupancy();
+                        bool empty = std::abs(kp.band_occupancy(j, ispn)) < g.c->settings.min_occupancy;
                         p.tol.push_back(g.req->tolerance + (empty ? g.req->empty_tolerance : 0));
                     }
                 }
@@ -1362,7 +1360,7 @@ class Stacked_solver
                 for (auto& kd : c.k) {
                     for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
                         for (int j = 0; j < c.num_bands; j++) {
-                            kd.kp->band_occupancy(j, ispn, c.ctx.max_occupancy());
+                            kd.kp->band_occupancy(j, ispn, c.settings.max_occupancy);
                         }
                     }
                 }

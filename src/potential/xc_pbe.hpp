@@ -8,9 +8,9 @@
 
 /** \file xc_pbe.hpp
  *
- *  \brief Vectorised PBE and PBEsol exchange and correlation.
+ *  \brief Vectorised LDA, PBE and PBEsol exchange and correlation.
  *
- *  Libxc computes one point after another; for PBE this is a large part of the host work of a small crystal. The
+ *  Libxc computes one point after another; this is a large part of the host work of a small crystal. The
  *  functions below compute the same energy density and first derivatives for a block of points in one vectorised loop.
  *  Thresholds and the treatment of points at the thresholds are those of Libxc 7 and the results agree with Libxc to
  *  rounding (see apps/tests/test_xc_pbe.cpp).
@@ -55,6 +55,16 @@ exchange(exchange_t const& p__, int n__, double const* rho__, double const* sigm
 void
 correlation(correlation_t const& p__, int n__, double const* rho__, double const* sigma__, double* e__, double* vrho__,
             double* vsigma__);
+
+/// Compute exc and vxc of the exchange and of the Perdew-Zunger and Perdew-Wang correlation of LDA.
+/** Arguments as in xc_lda_exc_vxc() of Libxc. Returns false if the functional is another one, see evaluate(). */
+bool
+evaluate_lda(xc_func_type const& f__, int n__, double const* rho__, double* e__, double* vrho__);
+
+/// Spin-polarised version; spin components are in separate arrays.
+bool
+evaluate_lda(xc_func_type const& f__, int n__, double const* rho_up__, double const* rho_dn__, double* e__,
+             double* vrho_up__, double* vrho_dn__);
 
 /// Input and output arrays of a spin-polarised calculation.
 struct spin_arrays_t

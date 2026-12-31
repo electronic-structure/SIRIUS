@@ -523,18 +523,19 @@ sinxn(int n__, double x__)
     Do[Print[FullSimplify[TrigExpand[D[Rlm[l, m, theta, phi], phi]/Sin[theta]]]], {l, 0, 4}, {m, -l, l}]
     \endverbatim
  */
-inline void
-dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool divide_by_r__ = true)
+/// Two parts of the gradient of real spherical harmonics.
+/** The derivative over a Cartesian component is (dR_dt * dtheta[x] + dR_dp * dphi[x]) / r; the length r is returned
+ *  (zero for a zero vector; the arrays are not set in this case). */
+inline double
+dRlm_dr_parts(int lmax__, r3::vector<double> const& r__, double* dR_dt__, double* dR_dp__, r3::vector<double>& dtheta__,
+              r3::vector<double>& dphi__)
 {
     // Compute the trigonometric factors directly to avoid an angle round trip near the poles.
-    double transverse = std::hypot(r__[0], r__[1]);
-    double radius     = std::hypot(transverse, r__[2]);
+    double transverse = std::sqrt(r__[0] * r__[0] + r__[1] * r__[1]);
+    double radius     = std::sqrt(r__[0] * r__[0] + r__[1] * r__[1] + r__[2] * r__[2]);
     if (radius < 1e-12) {
-        data__.zero();
-        return;
+        return 0;
     }
-
-    int lmmax = (lmax__ + 1) * (lmax__ + 1);
 
     double sint = transverse / radius;
     double sinp = transverse == 0 ? 0 : r__[1] / transverse;
@@ -542,25 +543,23 @@ dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool di
     double cosp = transverse == 0 ? 1 : r__[0] / transverse;
 
     /* nominators of angle derivatives */
-    r3::vector<double> dtheta_dr({cost * cosp, cost * sinp, -sint});
-    r3::vector<double> dphi_dr({-sinp, cosp, 0});
+    dtheta__ = r3::vector<double>({cost * cosp, cost * sinp, -sint});
+    dphi__   = r3::vector<double>({-sinp, cosp, 0});
 
-    std::vector<double> dRlm_dt(lmmax);
-    std::vector<double> dRlm_dp_sin_t(lmmax);
-
-    std::vector<double> plm((lmax__ + 1) * (lmax__ + 2) / 2);
-    std::vector<double> dplm((lmax__ + 1) * (lmax__ + 2) / 2);
-    std::vector<double> plm_y((lmax__ + 1) * (lmax__ + 2) / 2);
+    /* this function is called for each G-vector: do not allocate every time */
+    thread_local std::vector<double> buf;
+    int n = (lmax__ + 1) * (lmax__ + 2) / 2;
+    buf.assign(3 * n, 0);
+    double* plm   = buf.data();
+    double* dplm  = buf.data() + n;
+    double* plm_y = buf.data() + 2 * n;
 
     auto ilm = [](int l, int m) { return l * (l + 1) / 2 + m; };
 
-    dRlm_dt[0]       = 0;
-    dRlm_dp_sin_t[0] = 0;
-
     /* compute Legendre polynomials */
-    sf::legendre_plm(lmax__, cost, ilm, plm.data(), sint);
+    sf::legendre_plm(lmax__, cost, ilm, plm, sint);
     /* compute sin(theta) * (dPlm/dx)  and Plm / sin(theta) */
-    sf::legendre_plm_aux(lmax__, cost, ilm, plm.data(), dplm.data(), plm_y.data(), sint);
+    sf::legendre_plm_aux(lmax__, cost, ilm, plm, dplm, plm_y, sint);
 
     double c0 = cosp;
     double c1 = 1;
@@ -570,9 +569,12 @@ dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool di
 
     double const t = std::sqrt(2.0);
 
+    dR_dt__[0] = 0;
     for (int l = 0; l <= lmax__; l++) {
-        dRlm_dt[sf::lm(l, 0)]       = -dplm[ilm(l, 0)];
-        dRlm_dp_sin_t[sf::lm(l, 0)] = 0;
+        if (l) {
+            dR_dt__[sf::lm(l, 0)] = -dplm[ilm(l, 0)];
+        }
+        dR_dp__[sf::lm(l, 0)] = 0;
     }
 
     int phase{-1};
@@ -584,17 +586,36 @@ dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool di
         s0       = s1;
         s1       = s;
         for (int l = m; l <= lmax__; l++) {
-            double p                     = -dplm[ilm(l, m)];
-            dRlm_dt[sf::lm(l, m)]        = t * p * c;
-            dRlm_dt[sf::lm(l, -m)]       = -t * p * s * phase;
-            p                            = plm_y[ilm(l, m)];
-            dRlm_dp_sin_t[sf::lm(l, m)]  = -t * p * s * m;
-            dRlm_dp_sin_t[sf::lm(l, -m)] = -t * p * c * m * phase;
+            double p               = -dplm[ilm(l, m)];
+            dR_dt__[sf::lm(l, m)]  = t * p * c;
+            dR_dt__[sf::lm(l, -m)] = -t * p * s * phase;
+            p                      = plm_y[ilm(l, m)];
+            dR_dp__[sf::lm(l, m)]  = -t * p * s * m;
+            dR_dp__[sf::lm(l, -m)] = -t * p * c * m * phase;
         }
 
         phase = -phase;
     }
+    return radius;
+}
 
+inline void
+dRlm_dr(int lmax__, r3::vector<double>& r__, mdarray<double, 2>& data__, bool divide_by_r__ = true)
+{
+    int lmmax = (lmax__ + 1) * (lmax__ + 1);
+
+    thread_local std::vector<double> buf;
+    buf.resize(2 * lmmax);
+    double* dRlm_dt       = buf.data();
+    double* dRlm_dp_sin_t = buf.data() + lmmax;
+
+    r3::vector<double> dtheta_dr;
+    r3::vector<double> dphi_dr;
+    double radius = dRlm_dr_parts(lmax__, r__, dRlm_dt, dRlm_dp_sin_t, dtheta_dr, dphi_dr);
+    if (radius == 0) {
+        data__.zero();
+        return;
+    }
     if (!divide_by_r__) {
         radius = 1;
     }

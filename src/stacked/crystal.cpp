@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <numeric>
 #include "core/json.hpp"
 #include "core/rte/rte.hpp"
 #include "function3d/make_periodic_function.hpp"
+#include "hamiltonian/diagonalize.hpp"
 #include "stacked/crystal.hpp"
 #include "symmetry/symmetrize_field4d.hpp"
 
@@ -123,6 +125,15 @@ struct Crystal::Saved_state
     std::vector<mdarray<std::complex<double>, 3>> occ_local;
     std::vector<mdarray<std::complex<double>, 3>> occ_nonlocal;
     std::vector<K> kpoints;
+    std::unique_ptr<Compact_mixer> mixer;
+};
+
+struct Crystal::Past_point
+{
+    Geometry geometry;
+    /* components of the density multiplied by the volume, without the density of free atoms */
+    std::vector<std::vector<std::complex<double>>> f;
+    std::vector<std::vector<std::complex<double>>> density_matrix;
 };
 
 /* ---------------------------------------------- checks of the input ---------------------------------------------- */
@@ -238,7 +249,8 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
         auto& type = ctx__.unit_cell().atom_type(iat);
         size_t nbf = type.mt_basis_size();
         nproj += nbf * type.num_atoms();
-        if (type.augment()) {
+        /* on the host sums with the augmentation charges are computed without this matrix, see Augmentation_sum */
+        if (type.augment() && ctx__.processing_unit() != device_t::CPU) {
             size_t q = nbf * (nbf + 1) / 2 * ng * sizeof(double) * 2;
             bytes += q;
             largest = std::max(largest, q);
@@ -248,11 +260,10 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
     for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
         size_t ngk = kset__.get<double>(ik)->num_gkvec();
         size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        /* wave-functions exist twice: in SIRIUS and packed for the device */
-        bytes +=
-                ngk * 16 *
-                        (2 * nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
-                ngk * 100;
+        /* Wave-functions are on the host only for forces, stress and a new basis: then twice, in SIRIUS and packed for the
+         * device. Not all crystals do this at the same time. */
+        bytes += ngk * 16 * (nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
+                 ngk * 100;
     }
     /* temporary arrays of the augmentation, forces and stress */
     bytes += largest * nmag;
@@ -282,6 +293,13 @@ Crystal::Crystal(Job job__)
                 result_["prerelax"].erase("original");
             }
         }
+        if (job_.input.contains("relax_start") && job_.input["relax_start"].is_object()) {
+            auto const& in                   = job_.input["relax_start"];
+            relax_start_.mixer_history       = in.value("mixer_history", false);
+            relax_start_.extrapolate_density = in.value("extrapolate_density", false);
+            relax_start_.saved_density       = in.value("saved_density", false);
+        }
+        job_.input.erase("relax_start");
         job_.input.erase("relax_hint");
         job_.input.erase("prerelax");
     }
@@ -371,6 +389,9 @@ Crystal::run_host()
             }
             case phase_t::end_of_scf: {
                 end_of_scf();
+                if (bands_ && !failed_) {
+                    bands_->release_host_wave_functions();
+                }
                 break;
             }
             case phase_t::rebuild: {
@@ -426,6 +447,8 @@ Crystal::create_context()
 
     comm_ = std::make_unique<mpi::Communicator>(mpi::Communicator::self().duplicate());
     ctx_  = std::make_unique<Simulation_context>(in, *comm_);
+    /* the engine makes them on the device; for all atoms they are as large as the wave-functions */
+    ctx_->store_beta_projectors(false);
 
     auto& inp = ctx_->cfg().parameters();
     if (inp.gamma_point() && !(inp.ngridk()[0] * inp.ngridk()[1] * inp.ngridk()[2] == 1)) {
@@ -527,7 +550,7 @@ Crystal::setup()
                        {"host_GB", host_bytes_ * 1e-9}};
 
     dft_->density().initial_density();
-    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true, true);
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     bands_->prepare_starting_functions();
     prepare_hamiltonian();
@@ -559,10 +582,14 @@ Crystal::restart_tolerance() const
 }
 
 void
-Crystal::begin_scf(double solver_tol__)
+Crystal::begin_scf(double solver_tol__, std::unique_ptr<Compact_mixer> mixer__, std::vector<int> const& gvec_map__)
 {
     auto& density = dft_->density();
-    density.mixer_init(ctx_->cfg().mixer());
+    /* then SCF steps use only plane-wave coefficients of the output density and of the potential */
+    pw_only_ = dft_->potential().pw_only() && density.mixer_restart(std::move(mixer__), gvec_map__);
+    if (!pw_only_) {
+        pw_only_ = density.mixer_init(ctx_->cfg().mixer(), dft_->potential().pw_only());
+    }
     if (!rho1_) {
         rho1_ = std::make_unique<Density>(*ctx_);
     }
@@ -616,7 +643,6 @@ Crystal::occupancies()
         }
     }
     ne_diff_ = kset_->find_band_occupancies<double>();
-    dft_->density().zero_valence();
     next(stage_t::density, phase_t::potential);
 }
 
@@ -630,12 +656,12 @@ Crystal::potential()
     {
         Timer t(*this, "density_host");
         bands_->finish_valence(density);
-        density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry());
+        density.generate_from_smooth_valence(*kset_, ctx_->use_symmetry(), pw_only_);
     }
     {
         Timer t(*this, "mixer");
-        e1_ = energy_potential(density, potential);
-        copy(density, *rho1_);
+        e1_ = energy_potential(density, potential, pw_only_);
+        copy(density, *rho1_, pw_only_);
         rms_ = density.mix();
     }
 
@@ -648,11 +674,11 @@ Crystal::potential()
 
     {
         Timer t(*this, "potential");
-        potential.generate(density, ctx_->use_symmetry(), true);
+        potential.generate(density, ctx_->use_symmetry(), true, true);
     }
     Timer t(*this, "hamiltonian");
     if (ctx_->cfg().parameters().use_scf_correction()) {
-        double e2 = energy_potential(*rho1_, potential);
+        double e2 = energy_potential(*rho1_, potential, pw_only_);
         dft_->scf_correction_energy(e2 - e1_);
     }
     double etot = dft_->total_energy();
@@ -771,6 +797,16 @@ Crystal::end_of_scf()
         }
     }
 
+    if (bands_ && with_forces && with_stress) {
+        /* the largest part of both for big cells: done together */
+        Timer t(*this, "forces");
+        mdarray<double, 2> f, s;
+        if (bands_->nonlocal_forces_stress(dft_->potential(), f, s)) {
+            dft_->forces().nonlocal_sum(std::move(f));
+            dft_->stress().nonlocal_sum(std::move(s));
+        }
+    }
+
     double fsum{0}, ssum{0};
     if (with_stress && (job_.task != job_task_t::relax_atoms)) {
         Timer t(*this, "stress");
@@ -863,8 +899,30 @@ Crystal::end_of_scf()
         h["stress"] = ssum;
         h["volume"] = uc.omega();
     }
+    if (ctx_->num_mag_dims() == 1 && !ctx_->full_potential()) {
+        h["magnetisation"] = uc.omega() * dft_->density().component(1).rg().f_pw_local(0).real();
+    }
     history_.push_back(h);
     num_relax_steps_++;
+
+    if (scf_converged_) {
+        /* If a later point fails, for example the last SCF loop in the basis of the relaxed cell, then this one is the
+         * result of the relaxation. */
+        auto& p      = last_good_point_;
+        p            = h;
+        p["relaxed"] = relaxed;
+        p["step"]    = num_relax_steps_;
+        for (int i : {0, 1, 2}) {
+            for (int j : {0, 1, 2}) {
+                p["lattice_vectors"][i][j] = uc.lattice_vectors()(j, i);
+            }
+        }
+        for (int ia = 0; ia < na; ia++) {
+            auto r             = uc.atom(ia).position();
+            p["positions"][ia] = {r[0], r[1], r[2]};
+            p["atoms"][ia]     = uc.atom(ia).type().label();
+        }
+    }
 
     if (!scf_converged_) {
         /* forces are wrong, there is no reason to go on */
@@ -895,6 +953,10 @@ Crystal::end_of_scf()
         same_gradient_ = false;
         loose_         = false;
         if (single_) {
+            /* the density of these methods has parts which are not saved */
+            if (relax_start_.saved_density && !ctx_->full_potential() && !ctx_->meta_gga()) {
+                save_state();
+            }
             next(stage_t::host, phase_t::rebuild);
             return;
         }
@@ -1043,6 +1105,131 @@ Crystal::same_basis() const
     return same_sphere(2 * ctx_->gk_cutoff(), {0, 0, 0}) && same_sphere(ctx_->pw_cutoff(), {0, 0, 0});
 }
 
+void
+Crystal::save_past_point()
+{
+    if (ctx_->full_potential()) {
+        return;
+    }
+    auto& density      = dft_->density();
+    double const omega = ctx_->unit_cell().omega();
+    auto atoms         = atomic_density(*ctx_);
+    Past_point p;
+    p.geometry = geometry();
+    for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
+        std::vector<std::complex<double>> f(ctx_->gvec().count());
+        for (size_t ig = 0; ig < f.size(); ig++) {
+            f[ig] = omega * (density.component(j).rg().f_pw_local(ig) - (j == 0 ? atoms(ig) : 0.0));
+        }
+        p.f.push_back(std::move(f));
+    }
+    for (int ia = 0; ia < ctx_->unit_cell().num_atoms(); ia++) {
+        auto& dm = density.density_matrix(ia);
+        p.density_matrix.emplace_back(dm.at(memory_t::host), dm.at(memory_t::host) + dm.size());
+    }
+    past_.push_back(std::move(p));
+    /* two differences are enough: the optimizer needs few steps and the response is almost linear */
+    if (past_.size() > 3) {
+        past_.pop_front();
+    }
+}
+
+void
+Crystal::extrapolate_density()
+{
+    int const n = static_cast<int>(past_.size()) - 1;
+    if (n < 1) {
+        return;
+    }
+    int const na = ctx_->unit_cell().num_atoms();
+    /* change of the geometry as displacements of atoms and strain, both as lengths */
+    auto difference = [&](Geometry const& a, Geometry const& b) {
+        std::vector<double> d;
+        auto e         = dot(b.lattice, inverse(a.lattice));
+        double const w = std::cbrt(ctx_->unit_cell().omega()) * std::sqrt(static_cast<double>(na));
+        for (int x : {0, 1, 2}) {
+            for (int y : {0, 1, 2}) {
+                d.push_back(0.5 * w * (e(x, y) - (x == y)));
+            }
+        }
+        for (int ia = 0; ia < na; ia++) {
+            auto v = dot(a.lattice, b.positions[ia] - a.positions[ia]);
+            d.insert(d.end(), {v[0], v[1], v[2]});
+        }
+        return d;
+    };
+    auto product = [](std::vector<double> const& a, std::vector<double> const& b) {
+        return std::inner_product(a.begin(), a.end(), b.begin(), 0.0);
+    };
+
+    /* the new displacement as a sum of the previous ones: orthogonalize them, the last one first */
+    auto d = difference(past_[n].geometry, geometry());
+    std::vector<std::vector<double>> q;
+    /* q[i] = sum_k t[i][k] (point k+1 - point k) */
+    std::vector<std::vector<double>> t;
+    std::vector<double> c(n, 0);
+    for (int k = n - 1; k >= 0; k--) {
+        auto v            = difference(past_[k].geometry, past_[k + 1].geometry);
+        double const len0 = std::sqrt(product(v, v));
+        std::vector<double> tk(n, 0);
+        tk[k] = 1;
+        for (size_t i = 0; i < q.size(); i++) {
+            double s = product(q[i], v);
+            for (size_t x = 0; x < v.size(); x++) {
+                v[x] -= s * q[i][x];
+            }
+            for (int m = 0; m < n; m++) {
+                tk[m] -= s * t[i][m];
+            }
+        }
+        double const len = std::sqrt(product(v, v));
+        /* almost the same direction tells nothing new */
+        if (len < 0.1 * len0 || len < 1e-8) {
+            continue;
+        }
+        for (auto& e : v) {
+            e /= len;
+        }
+        for (auto& e : tk) {
+            e /= len;
+        }
+        double const s = product(v, d);
+        for (int m = 0; m < n; m++) {
+            c[m] += s * tk[m];
+        }
+        q.push_back(std::move(v));
+        t.push_back(std::move(tk));
+    }
+    for (double e : c) {
+        /* far from the known points */
+        if (std::abs(e) > 3) {
+            return;
+        }
+    }
+
+    auto& density      = dft_->density();
+    double const omega = ctx_->unit_cell().omega();
+    for (int k = 0; k < n; k++) {
+        if (c[k] == 0) {
+            continue;
+        }
+        auto const& p0 = past_[k];
+        auto const& p1 = past_[k + 1];
+        for (int j = 0; j < ctx_->num_mag_dims() + 1; j++) {
+            for (size_t ig = 0; ig < p0.f[j].size(); ig++) {
+                density.component(j).rg().f_pw_local(ig) += c[k] / omega * (p1.f[j][ig] - p0.f[j][ig]);
+            }
+        }
+        for (int ia = 0; ia < na; ia++) {
+            auto* dm = density.density_matrix(ia).at(memory_t::host);
+            for (size_t i = 0; i < p0.density_matrix[ia].size(); i++) {
+                dm[i] += c[k] * (p1.density_matrix[ia][i] - p0.density_matrix[ia][i]);
+            }
+        }
+    }
+    density.generate_paw_density();
+}
+
 /// Go to the next geometry, keep the basis and the k-points.
 void
 Crystal::move(Geometry const& g__)
@@ -1058,6 +1245,9 @@ Crystal::move(Geometry const& g__)
         atoms0 = atomic_density(*ctx_);
     }
 
+    if (!single_ && relax_start_.extrapolate_density) {
+        save_past_point();
+    }
     set_geometry(g__);
     uc.set_lattice_vectors(g__.lattice);
     for (int ia = 0; ia < uc.num_atoms(); ia++) {
@@ -1085,6 +1275,7 @@ Crystal::move(Geometry const& g__)
             }
         }
     }
+    extrapolate_density();
     density.rho().rg().f_pw_local(0) = uc.num_electrons() / uc.omega();
     density.fft_transform(1);
 
@@ -1102,10 +1293,10 @@ Crystal::move(Geometry const& g__)
         return;
     }
 
-    dft_->potential().generate(density, ctx_->use_symmetry(), true);
+    dft_->potential().generate(density, ctx_->use_symmetry(), true, true);
     bands_->prepare_geometry();
     prepare_hamiltonian();
-    begin_scf(restart_tolerance());
+    begin_scf(restart_tolerance(), relax_start_.mixer_history ? density.release_mixer() : nullptr);
     next(stage_t::move, phase_t::occupancies);
 }
 
@@ -1117,6 +1308,9 @@ Crystal::save_state()
     auto& density = dft_->density();
     saved_        = std::make_unique<Saved_state>();
     saved_->omega = ctx_->unit_cell().omega();
+    if (relax_start_.mixer_history) {
+        saved_->mixer = density.release_mixer();
+    }
     int ng        = ctx_->gvec().count();
     for (int ig = 0; ig < ng; ig++) {
         saved_->gvec.push_back(ctx_->gvec().gvec(gvec_index_t::local(ig)));
@@ -1210,6 +1404,28 @@ class Gvec_lookup
 };
 
 } // namespace
+
+/// For each G-vector its position i in another list as i + 1, as -(i + 1) if the opposite vector is there, otherwise 0.
+static std::vector<int>
+gvec_map(fft::Gvec const& gvec__, std::vector<r3::vector<int>> const& from__)
+{
+    std::vector<int> result(gvec__.count(), 0);
+    Gvec_lookup lookup(gvec__);
+    for (int i = 0; i < static_cast<int>(from__.size()); i++) {
+        int ig = lookup(from__[i]);
+        if (ig >= 0) {
+            result[ig] = i + 1;
+        }
+        if (gvec__.reduced()) {
+            /* another half of the sphere can be stored in the new set */
+            ig = lookup(from__[i] * (-1));
+            if (ig >= 0 && !result[ig]) {
+                result[ig] = -(i + 1);
+            }
+        }
+    }
+    return result;
+}
 
 void
 Crystal::restore_density()
@@ -1328,7 +1544,18 @@ Crystal::rebuild()
     new_basis_ = true;
 
     if (single_) {
-        dft_->initial_state();
+        if (saved_) {
+            restore_density();
+            dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+            restore_wave_functions();
+            saved_.reset();
+            if (!wf_from_saved_) {
+                Hamiltonian0<double> H0(dft_->potential());
+                sirius::initialize_subspace(*kset_, H0);
+            }
+        } else {
+            dft_->initial_state();
+        }
         single_scf();
         return;
     }
@@ -1337,17 +1564,35 @@ Crystal::rebuild()
 
     restore_density();
     restore_wave_functions();
+    auto mixer = std::move(saved_->mixer);
+    std::vector<int> map;
+    if (mixer || !past_.empty()) {
+        map = gvec_map(ctx_->gvec(), saved_->gvec);
+    }
     saved_.reset();
+    for (auto& p : past_) {
+        for (auto& f : p.f) {
+            std::vector<std::complex<double>> f1(map.size(), 0);
+            for (size_t ig = 0; ig < map.size(); ig++) {
+                if (map[ig]) {
+                    auto z = f[std::abs(map[ig]) - 1];
+                    f1[ig] = map[ig] > 0 ? z : std::conj(z);
+                }
+            }
+            f = std::move(f1);
+        }
+    }
 
-    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true);
+    dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true, true);
     bands_ = std::make_unique<Crystal_bands>(*ctx_, *kset_);
     if (wf_from_saved_) {
         bands_->prepare_wave_functions();
+        bands_->release_host_wave_functions();
     } else {
         bands_->prepare_starting_functions();
     }
     prepare_hamiltonian();
-    begin_scf(restart_tolerance());
+    begin_scf(restart_tolerance(), std::move(mixer), map);
     next(stage_t::open, phase_t::occupancies);
 }
 
@@ -1413,6 +1658,12 @@ Crystal::finish()
         optimizer_.reset();
         saved_.reset();
         destroy_context();
+    }
+    if (result_["status"] != "ok" && !last_good_point_.is_null()) {
+        result_["last_good_point"] = last_good_point_;
+        if (!result_.contains("relaxation")) {
+            result_["relaxation"] = history_;
+        }
     }
     result_["num_scf_steps"] = num_scf_steps_;
     timers_["total"]         = std::chrono::duration<double>(clock_t::now() - start_).count();

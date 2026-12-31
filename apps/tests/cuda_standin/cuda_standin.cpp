@@ -8,12 +8,14 @@
 
 /* TEST ONLY. Stand-in for a header of the CUDA toolkit, see README.md in this folder. */
 
+#include <atomic>
 #include <complex>
 #include <cstdio>
 #include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <sys/mman.h>
 
@@ -30,14 +32,28 @@ zheevd_(char const* jobz, char const* uplo, int const* n, complex_t* a, int cons
 
 namespace cuda_standin {
 
+struct Stream;
+
 struct Event
 {
-    bool done{true};
+    /* how many times it was recorded and how many of these records are done */
+    int64_t recorded{0};
+    int64_t done{0};
+    Stream* stream{nullptr};
 };
 
 struct Stream
 {
     std::deque<std::function<void()>> queue;
+    /* the thread which has used it last */
+    std::thread::id user;
+
+    void
+    push(std::function<void()> f__)
+    {
+        queue.push_back(std::move(f__));
+        user = std::this_thread::get_id();
+    }
 };
 
 namespace {
@@ -46,7 +62,8 @@ std::recursive_mutex mutex;
 std::map<uintptr_t, size_t> device_memory;
 std::map<uintptr_t, size_t> pinned_memory;
 size_t device_used{0};
-cudaError_t last_error{cudaSuccess};
+/* one for each host thread, as in the real runtime */
+thread_local cudaError_t last_error{cudaSuccess};
 /* wrong use of the device: stays, like the errors of the real one which stop all later work */
 cudaError_t device_error{cudaSuccess};
 int running{0};
@@ -155,11 +172,12 @@ failed(cudaError_t err__)
 }
 
 /// Memory, plans and work areas must not be released while queued work may still use them.
+/** Streams of other threads have nothing to do with it: each backend uses only its own memory. */
 void
 check_idle(char const* what__)
 {
     for (auto* e : streams) {
-        if (!e->queue.empty()) {
+        if (!e->queue.empty() && e->user == std::this_thread::get_id()) {
             fail(cudaErrorInvalidValue, std::string(what__) + " while work is queued");
         }
     }
@@ -179,7 +197,7 @@ void
 enqueue(cudaStream_t stream__, std::function<void()> f__)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    stream__->queue.push_back(std::move(f__));
+    stream__->push(std::move(f__));
     random_progress(stream__);
 }
 
@@ -416,7 +434,7 @@ cudaMemcpyAsync(void* dst, void const* src, size_t bytes, cudaMemcpyKind kind, c
     if (pinned && !to_device) {
         std::memset(dst, 0xff, bytes);
     }
-    stream->queue.push_back([=]() {
+    stream->push([=]() {
         if (to_device && pinned && small) {
             scan_for_host_pointers(src, bytes, "data sent to the device");
         }
@@ -441,7 +459,7 @@ cudaMemsetAsync(void* ptr, int value, size_t bytes, cudaStream_t stream)
         fail(cudaErrorInvalidValue, "memset with wrong pointer");
         return cudaErrorInvalidValue;
     }
-    stream->queue.push_back([=]() { std::memset(ptr, value, bytes); });
+    stream->push([=]() { std::memset(ptr, value, bytes); });
     return cudaSuccess;
 }
 
@@ -486,15 +504,13 @@ cudaEventDestroy(cudaEvent_t event)
     return cudaSuccess;
 }
 
-static std::map<cudaEvent_t, cudaStream_t> event_stream;
-
 cudaError_t
 cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
 {
     STANDIN_LOCK;
-    event->done         = false;
-    event_stream[event] = stream;
-    stream->queue.push_back([event]() { event->done = true; });
+    event->stream      = stream;
+    int64_t const mark = ++event->recorded;
+    stream->push([event, mark]() { event->done = mark; });
     return cudaSuccess;
 }
 
@@ -503,17 +519,30 @@ cudaEventQuery(cudaEvent_t event)
 {
     STANDIN_LOCK;
     /* the real one also leaves this code for cudaGetLastError() */
-    return event->done ? cudaSuccess : failed(cudaErrorNotReady);
+    return event->done == event->recorded ? cudaSuccess : failed(cudaErrorNotReady);
 }
 
 cudaError_t
 cudaEventSynchronize(cudaEvent_t event)
 {
     STANDIN_LOCK;
-    if (!event->done) {
-        run_until(event_stream.at(event), [&]() { return event->done; });
+    if (event->done < event->recorded) {
+        run_until(event->stream, [&]() { return event->done == event->recorded; });
     }
     return result();
+}
+
+cudaError_t
+cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned)
+{
+    STANDIN_LOCK;
+    /* the last record before this call counts, later ones do not matter */
+    cudaStream_t const other = event->stream;
+    int64_t const mark       = event->recorded;
+    if (event->done < mark) {
+        stream->push([=]() { run_until(other, [&]() { return event->done >= mark; }); });
+    }
+    return cudaSuccess;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -553,26 +582,28 @@ matrix_bytes(int64_t m, int64_t n, int64_t ld)
     return m && n ? (ld * (n - 1) + m) * sizeof(cuDoubleComplex) : 0;
 }
 
-/// Two blocks of one large matrix may lie between each other if they have different rows.
-bool
-blocks_overlap(cuDoubleComplex const* a, int64_t ma, int64_t na, int64_t lda, cuDoubleComplex const* b, int64_t mb,
-               int64_t nb, int64_t ldb)
-{
-    if (!overlap(a, matrix_bytes(ma, na, lda), b, matrix_bytes(mb, nb, ldb))) {
-        return false;
-    }
-    if (lda == ldb) {
-        /* first row of a, counted from the first row of b */
-        int64_t const row = (((a - b) % lda) + lda) % lda;
-        return !(row >= mb && row + ma <= lda);
-    }
-    return true;
-}
-
 complex_t const*
 c(cuDoubleComplex const* p)
 {
     return reinterpret_cast<complex_t const*>(p);
+}
+
+/// True if two matrices have a common element. Blocks of the same array can have different rows of the same columns.
+bool
+common_element(cuDoubleComplex const* a__, int m__, int n__, int lda__, cuDoubleComplex const* b__, int k__, int l__,
+               int ldb__)
+{
+    if (!overlap(a__, matrix_bytes(m__, n__, lda__), b__, matrix_bytes(k__, l__, ldb__))) {
+        return false;
+    }
+    auto const d       = static_cast<int64_t>(reinterpret_cast<intptr_t>(a__) - reinterpret_cast<intptr_t>(b__));
+    int64_t const size = sizeof(cuDoubleComplex);
+    if (lda__ != ldb__ || d % size) {
+        return true;
+    }
+    /* first row of a, counted from the first row of b */
+    int64_t const row = ((d / size) % lda__ + lda__) % lda__;
+    return row < k__ || row + m__ > lda__;
 }
 
 bool
@@ -594,8 +625,10 @@ do_gemm(cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, complex
         fail(cudaErrorInvalidValue, "gemm: pointer is not on the device");
         return;
     }
-    if (blocks_overlap(c__, m, n, ldc, a__, oa == CUBLAS_OP_N ? m : k, oa == CUBLAS_OP_N ? k : m, lda) ||
-        blocks_overlap(c__, m, n, ldc, b__, ob == CUBLAS_OP_N ? k : n, ob == CUBLAS_OP_N ? n : k, ldb)) {
+    bool const na = oa == CUBLAS_OP_N;
+    bool const nb = ob == CUBLAS_OP_N;
+    if (common_element(c__, m, n, ldc, a__, na ? m : k, na ? k : m, lda) ||
+        common_element(c__, m, n, ldc, b__, nb ? k : n, nb ? n : k, ldb)) {
         fail(cudaErrorInvalidValue, "gemm: the result overlaps with a factor");
         return;
     }
@@ -926,7 +959,7 @@ do_eig(cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int6
     }
     int const every     = static_cast<int>(env(batched ? "CUDA_STANDIN_SYEV_FAIL" : "CUDA_STANDIN_SYEVD_FAIL", 0));
     bool const disorder = env("CUDA_STANDIN_SYEV_DISORDER", 0) != 0;
-    static int64_t num_calls{0};
+    static std::atomic<int64_t> num_calls{0};
     int64_t const call = ++num_calls;
     /* the host work space belongs to this call until it is done: a mark tells if somebody else has used it */
     if (host_bytes) {
