@@ -82,7 +82,7 @@ Options:
   --stacks=N            stacks which are in work on the device at the same time (default 2); each has its own thread and
                         its own part of the device memory; one for the rest of the run after a crystal which needs more
   --open_stack=yes|no   crystals enter and leave a stack before each step of the band solver and not only when all of
-                        them are finished; the results are the same (default no)
+                        them are finished; the results are the same (default yes)
   --max_active=N        most crystals on the device at once, all stacks together (default 512)
   --min_stack=X         compute bands when this part of the active crystals is ready (default 0.25)
   --max_wait=S          but do not let the device wait longer than S seconds while host threads are idle (default 1)
