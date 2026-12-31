@@ -8,17 +8,11 @@ import shutil
 from spack_repo.builtin.build_systems.cmake import CMakePackage, generator
 from spack_repo.builtin.build_systems.compiler import CompilerPackage
 from spack_repo.builtin.build_systems.rocm import ROCmLibrary
-from spack_repo.builtin.packages.llvm.package import (
-    LlvmDetection,
-    get_gcc_rpath_flag,
-    inject_gcc_runtime,
-)
+from spack_repo.builtin.packages.llvm.package import LlvmDetection
 
 from spack.package import *
 
 
-# Copy from spack-packages (commit in config.yaml) with https://github.com/spack/spack-packages/pull/8713. Without zstd, the
-# compressed kernels of rocblas +tensile can't be loaded. Remove it when the pinned commit has this change.
 class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
     """Toolkit for the construction of highly optimized compilers,
     optimizers, and run-time environments."""
@@ -55,7 +49,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
         (None, "https://github.com/ROCm/llvm-project/archive/refs/tags/therock-{1}.{2}.tar.gz"),
     ]
 
-    version("10.2.0", sha256="a1955ec80de8cb48dc6302a88b57e50d6af944e0715afc794d266c7660e321a6")
     version("10.1.0", sha256="db317aadb90366b61af0fd93b0ccf3cefe70a18e4e37c23744d968ea6f900654")
     version("10.0.0", sha256="92dcfe3d2e1ca52b460c7f168d8d74e47cd17370fa8bdffb919174115f94ab0f")
     version("7.14.0", sha256="db365c1f0ab500eeee04a990d29d79a6bb667874f8069f7b69920ca62c352d2f")
@@ -115,16 +108,17 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
     provides("libllvm@20", when="@7.0:7.1")
     provides("libllvm@22", when="@7.2")
     provides("libllvm@23", when="@7.13:")
-    provides("libllvm@24", when="@10.1:")
 
     depends_on("c", type="build")
     depends_on("cxx", type="build")
 
     depends_on("cmake@3.13.4:", type="build")
     depends_on("cmake@:3", type="build", when="@:7.1")
-    depends_on("python", type="build")
+    depends_on("python@3.12.15", type="build")
     depends_on("z3", type="link")
     depends_on("zlib-api", type="link")
+    # zstd for compressed offload bundles, see the
+    # LLVM_ENABLE_ZSTD comment in cmake_args
     depends_on("zstd", type="link")
     depends_on("ncurses+termlib", type="link")
     depends_on("libxml2", type="link")
@@ -135,7 +129,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
     depends_on("libelf", when="@7.1:")
     depends_on("xxd", when="@7.1:")
     depends_on("py-pyaml", when="@7.13:")
-    depends_on("googletest", when="@10.2:")
 
     # This flavour of LLVM doesn't work on MacOS, so we should ensure that it
     # isn't used to satisfy any of the libllvm dependencies on the Darwin
@@ -263,7 +256,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
         ("7.14", "8cadf0d5c0f53f334b7b940a78619d1746c913b26ae719e2a09e20a6f7128330"),
         ("10.0", "f30517ed6d9e18cde104eb487f173e62fed0175083a9498ca383f8136a9f4eec"),
         ("10.1", "31dc4296cb15c3eada729743731d236ee4a52e4a2a301b9da9075b94c012be19"),
-        ("10.2", "8559e088a7ac9f9c28399c714f6c18afc5fdd443f1da0ba209c6aa195196afb1"),
     ]:
         resource(
             name="rocm-systems",
@@ -300,7 +292,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
         ("7.14.0", "4015a331f5ffd6fc5c6fa7b03e08fb4a692491d7"),
         ("10.0.0", "5c50cbd25a40f8b60e44a2ccc2f1ba3c9e0d0299"),
         ("10.1.0", "575b6512579ebde466ed3dfc04e413439d14d95d"),
-        ("10.2.0", "575b6512579ebde466ed3dfc04e413439d14d95d"),
     ]:
         resource(
             name="spirv-headers",
@@ -315,7 +306,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
         ("7.14", "dda1d2bf71c73b840b1a51f44f1bce6884ac0cd3aeee9269800cba533b92c2ee"),
         ("10.0", "1c9c8caf29b60c75422736b31f0d0527a25a9da6d8d8b28e6491a44b4761a224"),
         ("10.1", "35cbde9f605d0b50dedea4d6915eb19df4c0174a0cb6c0da21c2499c9c684b59"),
-        ("10.2", "9e16add8d00e85cfed85b3f49f7a0e0859a955098e13c75df98eba1c25773b87"),
     ]:
         resource(
             name="spirv-llvm-translator",
@@ -359,9 +349,13 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
         args = [
             self.define("LLVM_ENABLE_Z3_SOLVER", "OFF"),
             self.define("LLVM_ENABLE_ZLIB", "ON"),
-            # https://github.com/ROCm/rocm-libraries/issues/6085
-            self.define("LLVM_ENABLE_ZSTD", "FORCE_ON"),
             self.define("LLVM_ENABLE_BINDINGS", "OFF"),  # prevent OCaml build errors
+            # Without zstd, clang-offload-bundler --compress falls back to zlib,
+            # and those bundles fail to decompress on this stack
+            # (Z_DATA_ERROR, https://github.com/ROCm/rocm-libraries/issues/6085).
+            # comgr also needs zstd to read zstd-compressed bundles
+            # (https://github.com/eth-cscs/alps-uenv/issues/387).
+            self.define("LLVM_ENABLE_ZSTD", "FORCE_ON"),
             self.define("CLANG_DEFAULT_LINKER", "lld"),
             self.define("LIBCXXABI_INSTALL_STATIC_LIBRARY", "OFF"),
             self.define("LLVM_ENABLE_RTTI", "ON"),
@@ -495,20 +489,15 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
             external_projects = ["spirv-llvm-translator"]
             if self.spec.satisfies("+rocm-device-libs"):
                 external_projects.insert(0, "rocm-device-libs")
-            if self.spec.satisfies("@10.2:"):
-                external_projects.append("sqtt-marker")
-                args.append(
-                    self.define(
-                        "LLVM_EXTERNAL_SQTT_MARKER_SOURCE_DIR",
-                        os.path.join(self.stage.source_path, "amd/sqtt-marker"),
-                    )
-                )
             args.extend(
                 [
                     self.define("LIBOMP_COPY_EXPORTS", "OFF"),
                     self.define("LLVM_EXTERNAL_SPIRV_LLVM_TRANSLATOR_SOURCE_DIR", spirv_dir),
                     self.define("LLVM_EXTERNAL_PROJECTS", ";".join(external_projects)),
                     self.define("LLVM_RUNTIME_TARGETS", "default;amdgcn-amd-amdhsa"),
+                    self.define(
+                        "RUNTIMES_amdgcn-amd-amdhsa_LLVM_ENABLE_PER_TARGET_RUNTIME_DIR", "ON"
+                    ),
                     self.define(
                         "RUNTIMES_amdgcn-amd-amdhsa_LLVM_ENABLE_RUNTIMES",
                         "compiler-rt;libc;libcxx;libcxxabi;flang-rt;openmp",
@@ -517,18 +506,8 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
                     self.define("RUNTIMES_amdgcn-amd-amdhsa_FLANG_RT_LIBCXX_PROVIDER", "llvm"),
                 ]
             )
-            if self.spec.satisfies("@7.13:10.1"):
-                args.append(
-                    self.define(
-                        "RUNTIMES_amdgcn-amd-amdhsa_LLVM_ENABLE_PER_TARGET_RUNTIME_DIR", "ON"
-                    )
-                )
-            if self.spec.satisfies("@10.2:"):
-                compiler_rt_cache_name = "AMDGPU.cmake"
-            else:
-                compiler_rt_cache_name = "GPU.cmake"
             compiler_rt_cache = os.path.join(
-                self.stage.source_path, "compiler-rt", "cmake", "caches", compiler_rt_cache_name
+                self.stage.source_path, "compiler-rt/cmake/caches/GPU.cmake"
             )
             libcxx_cache = os.path.join(self.stage.source_path, "libcxx/cmake/caches/AMDGPU.cmake")
             if os.path.isfile(compiler_rt_cache) and os.path.isfile(libcxx_cache):
@@ -557,13 +536,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
                 ]
             )
 
-        if self.spec.satisfies("%gcc-runtime"):
-            rpath = f"-Wl,-rpath,{self.spec['gcc-runtime'].prefix.lib}"
-            runtime_cmake_args.extend(
-                self.define(f"CMAKE_{kind}_LINKER_FLAGS", rpath)
-                for kind in ("EXE", "SHARED", "MODULE")
-            )
-
         args.append(self.define("RUNTIMES_CMAKE_ARGS", runtime_cmake_args))
         return args
 
@@ -577,10 +549,6 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
     # ROCm 7.13 and later no longer report roc-<version> in --version output.
     # Fall back to /opt/rocm-<ver>/ or /opt/rocm/core-<ver>/
     path_version_regex = r"/opt/rocm(?:/core)?-(\d+\.\d+(?:\.\d+)?)"
-
-    @classmethod
-    def runtime_constraints(cls, *, spec, pkg):
-        inject_gcc_runtime(spec=spec, pkg=pkg)
 
     @classmethod
     def determine_version(cls, exe):
@@ -655,13 +623,9 @@ class LlvmAmdgpu(ROCmLibrary, CMakePackage, LlvmDetection, CompilerPackage):
             cfg_files.append("flang.cfg")
         gcc_install_dir_flag = get_gcc_install_dir_flag(self.spec, self.compiler)
         if gcc_install_dir_flag:
-            gcc_rpath_flag = get_gcc_rpath_flag(self.spec) if self.spec.satisfies("@7:") else None
             for cfg in cfg_files:
                 with open(os.path.join(self.prefix.bin, cfg), "w") as f:
                     print(gcc_install_dir_flag, file=f)
-                    # rpath the GCC runtime libraries, like gcc's own specs file does
-                    if gcc_rpath_flag:
-                        print(gcc_rpath_flag, file=f)
                     # make sure LLVM prefers binutils prefix over system default
                     if self.spec.satisfies("^binutils"):
                         print(f"-B{self.spec['binutils'].prefix.bin}", file=f)
