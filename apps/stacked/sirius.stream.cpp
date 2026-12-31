@@ -15,6 +15,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <csignal>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -74,8 +76,8 @@ Options:
   --task=NAME           default task: energy (default), relax_atoms, relax_cell
   --backend=NAME        cpu, cuda or auto (default: auto)
   --threads=N           number of host threads (default: all cores available to the process)
-  --omp_threads=N       cores for the host work of one crystal (default 1); 0: more than one, at most 16, if there are
-                        fewer crystals on the device than host threads
+  --omp_threads=N       cores for the host work of one crystal; 0 (default): cores which have nothing else to do help
+                        with large crystals, at most 16 for one of them; small crystals always have one
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
                         (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
@@ -652,9 +654,21 @@ compute(Options const& o__, std::set<std::string> const& only__)
             return false;
         };
 
+        /* number of crystals, seconds of host work and the same times threads, by the largest number of atoms */
+        std::map<int, std::array<double, 3>> host_work;
+
         auto done = [&](Crystal const& c__) {
             auto const& r = c__.result();
             append_result(o__.output, r);
+            if (r.contains("size") && r.contains("host")) {
+                int const na = r["size"]["atoms"].get<int>();
+                int const c  = na <= 8 ? 8 : na <= 16 ? 16 : na <= 23 ? 23 : na <= 60 ? 60 : 0;
+                double t     = r["host"]["seconds"].get<double>();
+                auto& w      = host_work[c ? c : std::numeric_limits<int>::max()];
+                w[0] += 1;
+                w[1] += t;
+                w[2] += t * r["host"]["threads"].get<double>();
+            }
             auto status = r["status"].get<std::string>();
             num_ok += status == "ok";
             num_not_converged += status == "not_converged";
@@ -696,8 +710,22 @@ compute(Options const& o__, std::set<std::string> const& only__)
             auto c = Radial_table_cache::counters();
             std::cout << std::fixed << std::setprecision(1) << (stop_requested ? "stopped" : "finished") << ": "
                       << num_ok << " ok, " << num_not_converged << " not converged, " << num_failed << " failed in "
-                      << s.wall << " s, " << (num_ok + num_not_converged) * 3600 / s.wall << " crystals per hour\n"
-                      << "largest number of crystals at once " << s.max_active;
+                      << s.wall << " s, " << (num_ok + num_not_converged) * 3600 / s.wall << " crystals per hour\n";
+            if (!host_work.empty()) {
+                std::cout << "host work, threads for each crystal (seconds for each crystal), by the number of atoms:";
+                for (auto const& e : host_work) {
+                    auto const& w = e.second;
+                    std::cout << (e.first == host_work.begin()->first ? " " : ", ");
+                    if (e.first == std::numeric_limits<int>::max()) {
+                        std::cout << "more";
+                    } else {
+                        std::cout << "up to " << e.first;
+                    }
+                    std::cout << ": " << w[2] / std::max(w[1], 1e-10) << " (" << w[1] / w[0] << ")";
+                }
+                std::cout << "\n";
+            }
+            std::cout << "largest number of crystals at once " << s.max_active;
             if (s.num_band_calls) {
                 double n = s.num_band_calls;
                 std::cout << ", average stack " << s.num_band_problems / n << " band problems ("
@@ -921,9 +949,28 @@ keep_memory()
     return true;
 }
 
+/// OpenMP threads without work must sleep at once and not spin: the next crystal of another worker needs their cores.
+/** The library reads its environment before main(), therefore the program starts itself again. */
+void
+let_threads_sleep(char** argv__)
+{
+    for (auto name : {"OMP_WAIT_POLICY", "GOMP_SPINCOUNT", "KMP_BLOCKTIME"}) {
+        if (std::getenv(name)) {
+            return;
+        }
+    }
+    std::error_code ec;
+    auto const path = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && setenv("OMP_WAIT_POLICY", "passive", 1) == 0) {
+        execv(path.c_str(), argv__);
+    }
+    /* without this the results are the same */
+}
+
 int
 main(int argn, char** argv)
 {
+    let_threads_sleep(argv);
     auto o               = parse_options(argn, argv);
     o.stream.trim_memory = !keep_memory();
     try {

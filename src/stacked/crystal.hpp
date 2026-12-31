@@ -197,6 +197,11 @@ class Crystal
 
     Device_memory device_memory_;
     Host_memory host_memory_;
+    /* points of the fine real-space grid, estimated from the input */
+    double num_grid_points_{0};
+    /* seconds of host work, and the same multiplied with the number of threads */
+    double host_seconds_{0};
+    double host_thread_seconds_{0};
 
     std::map<std::string, double> timers_;
     std::map<std::string, int> counters_;
@@ -305,6 +310,14 @@ class Crystal
     {
         return job_.id;
     }
+
+    /// Number of threads up to which the host work of this crystal gets faster; known from the start.
+    int
+    useful_host_threads() const;
+
+    /// Count the time of host work and the number of threads which did it.
+    void
+    count_host_threads(int num_threads__, double seconds__);
 
     /// Next piece of host work.
     void
