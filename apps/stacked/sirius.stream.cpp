@@ -79,9 +79,9 @@ Options:
   --stack=yes|no|auto   do the band and density stages of all ready crystals together in one thread
                         (default auto: yes for a GPU, no for the CPU; always yes for a GPU and several threads)
   --device_threads=N    threads of this one thread if the backend is the CPU (default 1)
-  --stacks=N            stacks which are in work on the device at the same time (default 1); each has its own thread and
-                        its own part of the device memory
-  --max_active=N        most crystals on the device at once, all stacks together (default 256)
+  --stacks=N            stacks which are in work on the device at the same time (default 2); each has its own thread and
+                        its own part of the device memory; one for the rest of the run after a crystal which needs more
+  --max_active=N        most crystals on the device at once, all stacks together (default 512)
   --min_stack=X         compute bands when this part of the active crystals is ready (default 0.25)
   --max_wait=S          but do not let the device wait longer than S seconds while host threads are idle (default 1)
   --device_memory=GB    limit of the device memory (default: all that is free)
@@ -712,6 +712,10 @@ compute(Options const& o__, std::set<std::string> const& only__)
                           << d.num_waits / n << ", copies " << d.num_copies / n << ", MB to device "
                           << d.bytes_to_device / n / 1e6 << ", MB to host " << d.bytes_to_host / n / 1e6
                           << "; peak memory " << d.bytes_peak / 1e9 << " GB";
+                if (s.united > 0) {
+                    std::cout << std::setprecision(1) << "\none stack after " << s.united
+                              << " s: a crystal needed more than its part of the device memory";
+                }
             }
             /* something was wrong, also if all crystals are fine in the end */
             if (s.num_repeated) {

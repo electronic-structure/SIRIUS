@@ -43,10 +43,13 @@ struct Stream_options
     stack_t stack{stack_t::automatic};
     /// Number of stacks which are in work at the same time.
     /** Each has its own thread, its own backend and an equal share of the device memory, and a crystal stays with one of
-     *  them. The device works on one stack while the threads of the others prepare launches. */
-    int num_stacks{1};
-    /// Upper limit for the number of crystals on the device.
-    int max_active{256};
+     *  them. The device works on one stack while the threads of the others prepare launches. A crystal which needs more
+     *  than such a share waits until the device is empty, then there is one stack for the rest of the run.
+     *  Two were 22% faster than one on a GH200 (512 crystals of 1 to 5 atoms, 72 host threads). */
+    int num_stacks{2};
+    /// Upper limit for the number of crystals on the device; the memory of the device or of the host can be the limit before.
+    /** On a GH200 512 were 18% faster than 256 with one stack; 1024 were 3% faster than 512 with two stacks. */
+    int max_active{512};
     /// Limit of the device memory in bytes, 0: what the backend reports as available.
     size_t device_memory{0};
     /// Limit of the (estimated) host memory, 0: 80% of the memory of the NUMA nodes of this process.
@@ -111,6 +114,8 @@ struct Stream_stats
     int max_band_problems{0};
     /* number of device threads; their seconds without and with work */
     int num_stacks{0};
+    /* seconds after the start when a single stack got the whole device for a large crystal, 0: this was not necessary */
+    double united{0};
     double device_idle{0};
     double device_busy{0};
     double wall{0};

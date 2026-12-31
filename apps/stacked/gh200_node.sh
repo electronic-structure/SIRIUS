@@ -29,7 +29,7 @@ Environment variables: SIRIUS_SCF, SIRIUS_STREAM, LAUNCH and GH200_* as in the t
   GH200_FIRST_RUN       0: without the two scripts, module 0 is not used in the first part (default: 1)
   SIRIUS_STACKED_DUMP   folder for matrices of eigen-value problems which have failed (default: not saved)
   GH200_STREAM_OPTIONS  more options for sirius.stream in the long runs and in the comparison, for example
-                        \"--stacks=2 --max_active=512\" (default: none)
+                        \"--stacks=3 --max_active=1024\" (default: none)
   GH200_PART_MINUTES    time for each run of gh200_compare.sh in the first part (default: 15)
   GH200_LARGE           script for modules 2 and 3, called as SCRIPT LOG with GH200_PART=1 or 2 (default:
                         gh200_large.sh next to this script, if it is there; none: without)

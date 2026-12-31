@@ -164,8 +164,9 @@ class Stream
     {
         int index{0};
         std::unique_ptr<Backend> backend;
-        /* copy after the last stage, for the other threads */
+        /* copy after the last stage, for the other threads; it includes the work of earlier backends */
         Backend_stats stats;
+        Backend_stats earlier;
         std::condition_variable cv;
         size_t limit{0};
         /* what active crystals store on the device, and work space which they could use */
@@ -184,6 +185,16 @@ class Stream
     std::vector<std::unique_ptr<Lane>> lanes_;
     /* true if there are device threads */
     std::atomic<bool> stack_{false};
+    /* the first ones of the list are in use: all, or a single one after unite() */
+    int num_lanes_{0};
+    /* a crystal needs more than the part of one lane: no other one enters, the device is given to one lane when it is
+       empty */
+    bool uniting_{false};
+    /* largest memory on the device, all lanes together, before unite() */
+    size_t earlier_peak_{0};
+    /* seconds of work and of waiting for the device in it, mean value of the lanes which were there */
+    double mean_busy_{0};
+    double mean_waiting_{0};
 
     std::mutex mutex_;
     std::mutex mutex_done_;
@@ -365,10 +376,10 @@ class Stream
     Lane*
     find_lane_locked(Device_memory const& m__) const
     {
-        int const n    = static_cast<int>(lanes_.size());
-        int const most = (options_.max_active + n - 1) / n;
+        int const most = (options_.max_active + num_lanes_ - 1) / num_lanes_;
         Lane* best{nullptr};
-        for (auto& l : lanes_) {
+        for (int i = 0; i < num_lanes_; i++) {
+            auto& l = lanes_[i];
             if ((!best || l->num_active < best->num_active) &&
                 (l->num_active == 0 || (l->num_active < most && device_memory_left_locked(*l, m__)))) {
                 best = l.get();
@@ -381,6 +392,9 @@ class Stream
     void
     admit_locked()
     {
+        if (uniting_) {
+            return;
+        }
         std::vector<Item*> list;
         for (auto& e : items_) {
             if (!e.active && !e.in_work && e.stage == stage_t::open) {
@@ -392,12 +406,14 @@ class Stream
             auto m   = e->crystal->device_memory();
             size_t d = m.stored() + shared_work_bytes(0, m.work, m.largest_work);
             if (d > lanes_[0]->limit) {
+                if (num_lanes_ > 1 && d <= lanes_[0]->limit * num_lanes_) {
+                    uniting_ = true;
+                    notify_devices();
+                    return;
+                }
                 std::stringstream s;
                 s << "crystal needs " << (d >> 20) << " MB on the device, the limit is " << (lanes_[0]->limit >> 20)
                   << " MB";
-                if (lanes_.size() > 1) {
-                    s << " for each of " << lanes_.size() << " stacks";
-                }
                 cancel(*e, s.str());
                 continue;
             }
@@ -514,8 +530,8 @@ class Stream
         int num_ready = ready[stage_t::open] + ready[stage_t::move] + ready[stage_t::bands];
         /* these will come if we wait */
         int num_more = coming[stage_t::bands] + coming[stage_t::density] + ready[stage_t::density] + num_long;
-        if (num_active_ < options_.max_active) {
-            num_more += coming[stage_t::open] + num_new / static_cast<int>(lanes_.size());
+        if (num_active_ < options_.max_active && !uniting_) {
+            num_more += coming[stage_t::open] + num_new / num_lanes_;
         }
         if (num_ready && (late || num_ready >= options_.min_stack * (num_ready + num_more))) {
             for (auto s : {stage_t::open, stage_t::move}) {
@@ -807,6 +823,7 @@ class Stream
         for (auto& l : lanes_) {
             add(d, l->stats);
         }
+        d.bytes_peak = std::max(d.bytes_peak, earlier_peak_);
         double host{0};
         for (auto& p : stats_.phase) {
             host += p.host_busy;
@@ -815,7 +832,7 @@ class Stream
                     "device thread busy %.2f s, waits for the device %.2f s, host threads busy %.2f s, device memory "
                     "%.2f GB, largest %.2f GB, host memory %.2f GB, largest %.2f GB\n",
                     seconds_since(start_), num_active_, num_waiting_locked(), num_finished_,
-                    static_cast<long long>(stats_.num_band_crystals), stats_.device_busy, d.seconds_waiting, host,
+                    static_cast<long long>(stats_.num_band_crystals), mean_busy_, mean_waiting_, host,
                     d.bytes_allocated * 1e-9, d.bytes_peak * 1e-9, process_memory("VmRSS:"), process_memory("VmHWM:"));
         std::fflush(stdout);
     }
@@ -824,7 +841,6 @@ class Stream
     void
     device(Lane& lane__)
     {
-        auto& backend = *lane__.backend;
         omp_set_num_threads(options_.num_device_threads);
         rt_graph::Timer timer(1);
         thread_rtgraph_timer()    = &timer;
@@ -833,11 +849,12 @@ class Stream
         rte::warning_stream() = &warnings;
 
         /* do not count the start of the backend */
-        backend.reset_stats();
+        lane__.backend->reset_stats();
         auto last_progress = clock_t::now();
         while (true) {
             std::vector<Item*> list;
             stage_t stage{stage_t::done};
+            bool alone{false};
             auto t0 = clock_t::now();
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -846,6 +863,13 @@ class Stream
                     if (finished_locked()) {
                         notify_all();
                         break;
+                    }
+                    if (uniting_ && num_active_ == 0) {
+                        /* the last one stays, the others leave */
+                        alone = lane__.index == 0 && num_lanes_ == 1;
+                        if (alone || (lane__.index > 0 && lane__.index == num_lanes_ - 1)) {
+                            break;
+                        }
                     }
                     stage = pick_device_locked(lane__, std::chrono::duration<double>(clock_t::now() - t0).count());
                     if (stage != stage_t::done) {
@@ -863,9 +887,14 @@ class Stream
                     last = clock_t::now();
                 }
             }
+            if (alone) {
+                unite(lane__);
+                continue;
+            }
             if (list.empty()) {
                 break;
             }
+            auto& backend        = *lane__.backend;
             t0                   = clock_t::now();
             double const waiting = backend.stats().seconds_waiting;
             std::sort(list.begin(), list.end(), [](Item* a, Item* b) { return a->order < b->order; });
@@ -904,7 +933,10 @@ class Stream
                 stats_.device_busy += seconds;
                 count_locked(&Stream_phase::device_busy, seconds);
                 count_locked(&Stream_phase::device_waiting, backend.stats().seconds_waiting - waiting);
-                lane__.stats = backend.stats();
+                mean_busy_ += seconds / num_lanes_;
+                mean_waiting_ += (backend.stats().seconds_waiting - waiting) / num_lanes_;
+                lane__.stats = lane__.earlier;
+                add(lane__.stats, backend.stats());
                 stats_.stage_seconds[to_string(stage)] += seconds;
                 stats_.num_calls++;
                 stats_.num_stacked += crystals.size();
@@ -926,8 +958,53 @@ class Stream
             print_progress();
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        add(stats_.device, backend.stats());
+        lane__.stats = lane__.earlier;
+        add(lane__.stats, lane__.backend->stats());
+        add(stats_.device, lane__.stats);
         lane__.backend.reset();
+        if (uniting_ && lane__.index > 0) {
+            num_lanes_--;
+            notify_devices();
+        }
+    }
+
+    size_t
+    lane_limit(Backend const& backend__, int num_lanes__) const
+    {
+        if (options_.device_memory) {
+            return options_.device_memory / num_lanes__;
+        }
+        /* the CPU backend has no memory of its own */
+        return backend__.available() / (backend__.name() == "cpu" ? num_lanes__ : 1);
+    }
+
+    /// Give the whole memory of the device to one lane; the threads of the others have ended.
+    /** From now on there is a single stack: a list with one crystal of this size has often more of them. */
+    void
+    unite(Lane& lane__)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            add(lane__.earlier, lane__.backend->stats());
+            earlier_peak_ = lane__.earlier.bytes_peak + stats_.device.bytes_peak;
+            for (auto& l : lanes_) {
+                l->stats.bytes_peak = 0;
+            }
+            stats_.device.bytes_peak       = 0;
+            lane__.earlier.bytes_peak      = 0;
+            lane__.earlier.bytes_allocated = 0;
+            lane__.stats                   = lane__.earlier;
+        }
+        lane__.backend.reset();
+        auto backend = make_backend(options_.backend);
+        backend->reset_stats();
+        std::lock_guard<std::mutex> lock(mutex_);
+        lane__.limit   = lane_limit(*backend, 1);
+        lane__.backend = std::move(backend);
+        stats_.united  = seconds_since(start_);
+        uniting_       = false;
+        admit_locked();
+        notify_all();
     }
 
     static void
@@ -1009,11 +1086,7 @@ class Stream
                         stack_ = false;
                         break;
                     }
-                    /* the CPU backend has no memory of its own */
-                    l->limit = l->backend->available() / (l->backend->name() == "cpu" ? lanes_.size() : 1);
-                    if (options_.device_memory) {
-                        l->limit = options_.device_memory / lanes_.size();
-                    }
+                    l->limit = lane_limit(*l->backend, static_cast<int>(lanes_.size()));
                 }
             });
         }
@@ -1027,6 +1100,7 @@ class Stream
         for (int i = 0; i < static_cast<int>(lanes_.size()); i++) {
             lanes_[i]->index = i;
         }
+        num_lanes_ = static_cast<int>(lanes_.size());
         std::vector<std::thread> threads;
         if (stack_ && !error_) {
             stats_.num_stacks = static_cast<int>(lanes_.size());
@@ -1043,7 +1117,8 @@ class Stream
         if (error_) {
             std::rethrow_exception(error_);
         }
-        stats_.wall = seconds_since(t0);
+        stats_.wall              = seconds_since(t0);
+        stats_.device.bytes_peak = std::max(stats_.device.bytes_peak, earlier_peak_);
         stats_.phase[phase_].seconds += seconds_since(phase_start_);
         return stats_;
     }

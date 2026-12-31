@@ -306,21 +306,24 @@ PY
     # a stopped run prints its summary too, the rates in it are what counts. The long list is never finished: up to 1024
     # crystals are in work at once and the speed is only known after they have been replaced by new ones.
     stop_is_good=1
-    # host threads, --max_active, --min_stack, --stacks. The first one is the same as in the runs before the free memory was
-    # kept: host seconds per crystal and page faults tell what this has changed. The others look for the best setting.
-    first_way=72,256,0.5,1
-    for way in $first_way 72,512,0.25,1 72,512,0.25,2 72,512,0.125,2 72,1024,0.25,2; do
+    # host threads, --max_active, --min_stack, --stacks. The first one has the default values of the program and does not
+    # give them as options. The others look for a better setting.
+    first_way=72,512,0.25,2
+    for way in $first_way 72,512,0.25,3 72,1024,0.25,2 72,1024,0.25,3; do
         IFS=, read -r threads active min_stack stacks <<< "$way"
         if [ $threads -gt "$cores" ]; then
             say "runs with $threads host threads are skipped: only $cores cores"
             continue
         fi
         more=()
+        if [ "$way" != "$first_way" ]; then
+            more=(--max_active=$active --min_stack=$min_stack --stacks=$stacks)
+        fi
         if [ $active = 1024 ]; then
             # they need more memory of the host than one module has, about 0.13 GB each. A quarter of what is free is enough;
             # the total of a GH200 contains the memory of the GPUs.
             free=$(awk '/^MemAvailable/ {print int($2 / 4194304)}' /proc/meminfo)
-            more=(--host_memory="${free:-90}")
+            more+=(--host_memory="${free:-90}")
         fi
         for n in 64 8192; do
             [ $n = 64 ] && [ "$way" != "$first_way" ] && continue
@@ -333,7 +336,7 @@ PY
             name="stream $n, active $active, min_stack $min_stack, stacks $stacks"
             say "$threads host threads"
             run "$name" "$seconds" "$stream" --input="$work/copies_$n.jsonl" --output="$work/copies_$n.out.jsonl" \
-                --backend=cuda --threads=$threads --max_active=$active --min_stack=$min_stack --stacks=$stacks --quiet \
+                --backend=cuda --threads=$threads --quiet \
                 "${more[@]}" "${options[@]}"
             kill $smi 2> /dev/null
             wait $smi 2> /dev/null
@@ -385,7 +388,7 @@ fi
 seconds=$(($(left) - 30))
 if [ $seconds -ge 30 ]; then
     title "counters of the GPU"
-    LAUNCH="$LAUNCH" python3 "$root/apps/stacked/gh200_counters.py" "$test_bin" "$work" $((seconds < 120 ? seconds : 120)) \
+    LAUNCH="$LAUNCH" python3 "$root/apps/stacked/gh200_counters.py" "$test_bin" "$work" $((seconds < 300 ? seconds : 300)) \
         2>&1 | clean | tee -a "$log"
 fi
 
