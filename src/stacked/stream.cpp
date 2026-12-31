@@ -150,7 +150,9 @@ class Stream
         stage_t stage{stage_t::host};
         Device_memory memory;
         /* known after the setup */
-        size_t host_bytes{0};
+        Host_memory host;
+        /* memory for wave-functions on the host, which is promised to this crystal */
+        size_t host_extra{0};
         /* the item belongs to a worker or to the device thread at the moment */
         bool in_work{false};
         int64_t order{0};
@@ -203,8 +205,12 @@ class Stream
     size_t resident_{0};
     double last_resident_{-1};
     clock_t::time_point start_;
-    /* largest crystal so far */
+    /* largest crystal so far, and largest memory for wave-functions */
     size_t host_largest_{0};
+    size_t host_largest_extra_{0};
+    /* sum over all crystals of known size, and memory of the process without crystals */
+    size_t host_sum_{0};
+    size_t host_base_{0};
     /* number of crystals of known size so far */
     int num_known_{0};
     int64_t counter_{0};
@@ -288,6 +294,13 @@ class Stream
         notify_devices();
     }
 
+    /// True if a worker can take this crystal now.
+    bool
+    ready_for_host_locked(Item const& e__)
+    {
+        return !e__.in_work && for_host(e__) && may_fetch_locked(e__);
+    }
+
     /// Wake up as many workers as there is work for: each one which looks for work needs the mutex.
     void
     notify_workers_locked()
@@ -297,7 +310,7 @@ class Stream
         }
         int n = want_job_locked() ? 1 : 0;
         for (auto& e : items_) {
-            n += !e.in_work && for_host(e);
+            n += ready_for_host_locked(e);
         }
         for (int i = 0; i < std::min(n, num_idle_); i++) {
             cv_host_.notify_one();
@@ -440,14 +453,14 @@ class Stream
 
     /// Number of OpenMP threads for the next work of a worker.
     int
-    num_omp_threads_locked() const
+    num_omp_threads_locked()
     {
         if (options_.omp_threads) {
             return options_.omp_threads;
         }
         int num_ready{1};
         for (auto& e : items_) {
-            num_ready += !e.in_work && for_host(e);
+            num_ready += ready_for_host_locked(e);
         }
         /* a fair part for each crystal; more than 16 threads do not make the work of one crystal faster */
         int const part = options_.num_workers / std::max(1, num_active_);
@@ -467,7 +480,7 @@ class Stream
                 continue;
             }
             auto rank = [](Item const& i) { return std::make_tuple(!i.active, i.coming != stage_t::density, i.queue); };
-            if (!best || rank(e) < rank(*best)) {
+            if ((!best || rank(e) < rank(*best)) && may_fetch_locked(e)) {
                 best = &e;
             }
         }
@@ -528,35 +541,62 @@ class Stream
         return stage_t::done;
     }
 
+    /// Host memory of all crystals and of num_new__ more, without wave-functions which can come later.
+    /** The size of a crystal is known only after its setup: until then it is taken as large as the average of those before,
+     *  one of them as the largest. While only a few are known each could need 1/8 of the memory. */
+    size_t
+    host_used_locked(int num_new__)
+    {
+        size_t used        = host_base_;
+        size_t num_unknown = num_reading_ + num_new__;
+        for (auto& e : items_) {
+            used += e.host.stored + e.host_extra;
+            num_unknown += e.host.stored == 0;
+        }
+        /* small arrays and free memory which was not given back are only there */
+        double const now = seconds_since(start_);
+        if (now > last_resident_ + 0.5) {
+            last_resident_ = now;
+            resident_      = resident_memory();
+        }
+        if (num_known_ < 16) {
+            return std::max(used + num_unknown * std::max(host_largest_, host_limit_ / 8), resident_);
+        }
+        return std::max(used, resident_) +
+               (num_unknown ? host_largest_ + (num_unknown - 1) * (host_sum_ / num_known_) : 0);
+    }
+
     /// True if the host has memory for one more crystal.
-    /** All crystals which were read are counted. The size of a crystal is known only after its setup: until then it is
-     *  taken as large as the largest one, and as 1/8 of the memory while only a few are known. The estimate of a crystal
-     *  can be three times too large. When there are enough of them it is corrected with the memory of the process; what is
-     *  there is counted with a quarter more, as young crystals still grow. */
+    /** Wave-functions come to the host at the end of SCF. Crystals which were started together also want this together: there
+     *  is always room for some of them, the others wait, see may_fetch_locked(). */
     bool
     host_memory_left_locked()
     {
-        size_t unknown = num_known_ < 16 ? std::max(host_largest_, host_limit_ / 8) : host_largest_;
-        size_t known{0};
-        int num_unknown = num_reading_ + 1;
-        int num_items{0};
+        size_t extra{0};
+        size_t all{0};
         for (auto& e : items_) {
-            known += e.host_bytes;
-            num_unknown += e.host_bytes == 0;
-            num_items += e.host_bytes != 0;
+            extra += e.host_extra;
+            all += e.host.wave_functions;
         }
-        size_t used = known + num_unknown * unknown;
-        if (used > host_limit_ && num_items >= 16) {
-            double const now = seconds_since(start_);
-            if (now > last_resident_ + 0.5) {
-                last_resident_ = now;
-                resident_      = resident_memory();
-            }
-            double const scale = std::min(1.0, 1.25 * resident_ / known);
-            /* the largest one is not typical if there are many */
-            used = static_cast<size_t>(scale * (known + num_unknown * (known / num_items)));
+        size_t const room = std::max(host_largest_extra_, all / 4);
+        return host_used_locked(1) + room - std::min(room, extra) <= host_limit_ ||
+               (items_.empty() && num_reading_ == 0);
+    }
+
+    /// True if there is host memory for the wave-functions of this crystal, or if no other crystal will give some back.
+    bool
+    may_fetch_locked(Item const& e__)
+    {
+        size_t const size = e__.crystal->host_wave_functions();
+        if (e__.host_extra || !size || stop_) {
+            return true;
         }
-        return used <= host_limit_ || (items_.empty() && num_reading_ == 0);
+        bool others{false};
+        for (auto& e : items_) {
+            /* those which wait for memory of the device could wait for this crystal */
+            others = others || (e.host_extra && (e.in_work || e.stage != stage_t::open || e.active));
+        }
+        return !others || host_used_locked(0) + size <= host_limit_;
     }
 
     /// True if it is worth to prepare one more crystal.
@@ -604,9 +644,19 @@ class Stream
             e->coming  = e->crystal->coming_stage();
             e->queue   = counter_++;
             /* the stage is over, nobody else changes the crystal now */
-            num_known_ += (e->host_bytes == 0 && e->crystal->host_bytes() != 0);
-            e->host_bytes = e->crystal->host_bytes();
-            host_largest_ = std::max(host_largest_, e->host_bytes);
+            bool const known = e->host.stored != 0;
+            e->host          = e->crystal->host_memory();
+            if (!known && e->host.stored) {
+                num_known_++;
+                host_sum_ += e->host.stored + e->host.wave_functions;
+            }
+            host_largest_       = std::max(host_largest_, e->host.stored + e->host.wave_functions);
+            host_largest_extra_ = std::max(host_largest_extra_, e->host.wave_functions);
+            /* not needed any more, or starting functions which are there now */
+            size_t const extra = e->crystal->host_wave_functions();
+            if (!extra || e->stage == stage_t::open) {
+                e->host_extra = extra;
+            }
             /* the wave-functions are gone from the device */
             if (!e->crystal->has_bands() && e->stage != stage_t::open) {
                 release_locked(*e);
@@ -621,7 +671,7 @@ class Stream
         update_phase_locked();
         size_t bytes{0};
         for (auto& e : items_) {
-            bytes += e.host_bytes;
+            bytes += e.host.stored + e.host_extra;
         }
         stats_.host_estimate = std::max(stats_.host_estimate, bytes);
         notify_workers_locked();
@@ -645,11 +695,21 @@ class Stream
         if (now < last + 2 || !last_trim_.compare_exchange_strong(last, now)) {
             return;
         }
+        size_t const resident = resident_memory();
         /* before it keeps new crystals out */
-        if (resident_memory() > host_limit_ / 4 * 3) {
+        if (resident > host_limit_ / 4 * 3) {
+            size_t used = host_base_;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& e : items_) {
+                    used += e.host.stored + e.host_extra;
+                }
+            }
             malloc_trim(size_t(64) << 20);
-            last_trim_ = seconds_since(start_) + 10;
+            /* soon again only if there was much to give back */
+            last_trim_ = seconds_since(start_) + (resident > used + host_limit_ / 8 ? 0 : 10);
             std::lock_guard<std::mutex> lock(mutex_);
+            last_resident_ = -1;
             stats_.num_trims++;
         }
     }
@@ -722,8 +782,9 @@ class Stream
                     num_idle_--;
                 }
                 if (item) {
-                    item->in_work = true;
-                    num_threads   = num_omp_threads_locked();
+                    item->in_work    = true;
+                    item->host_extra = item->crystal->host_wave_functions();
+                    num_threads      = num_omp_threads_locked();
                     num_cores_used_ += num_threads;
                 }
                 /* there can be more */
@@ -1027,6 +1088,7 @@ class Stream
         for (int i = 0; i < static_cast<int>(lanes_.size()); i++) {
             lanes_[i]->index = i;
         }
+        host_base_ = resident_memory();
         std::vector<std::thread> threads;
         if (stack_ && !error_) {
             stats_.num_stacks = static_cast<int>(lanes_.size());

@@ -234,8 +234,8 @@ check_input(nlohmann::json const& input__)
     return "";
 }
 
-size_t
-estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
+Host_memory
+estimate_host_memory(Simulation_context const& ctx__, K_point_set const& kset__, bool single__)
 {
     size_t nr   = ctx__.spfft<double>().local_slice_size();
     size_t ng   = ctx__.gvec().count();
@@ -257,18 +257,33 @@ estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__)
         }
         bytes += 3 * type.num_atoms() * ng * 16 / 10;
     }
-    for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
-        size_t ngk = kset__.get<double>(ik)->num_gkvec();
-        size_t nwf = ctx__.num_bands() * ctx__.num_spins();
-        /* Wave-functions are on the host only for forces, stress and a new basis: then twice, in SIRIUS and packed for the
-         * device. Not all crystals do this at the same time. */
-        bytes += ngk * 16 * (nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
-                 ngk * 100;
-    }
     /* temporary arrays of the augmentation, forces and stress */
     bytes += largest * nmag;
+
+    size_t num_gk{0};
+    for (int ik = 0; ik < kset__.num_kpoints(); ik++) {
+        num_gk += kset__.get<double>(ik)->num_gkvec();
+    }
+    Host_memory r;
+    if (single__) {
+        size_t nwf = ctx__.num_bands() * ctx__.num_spins();
+        bytes += num_gk * 16 *
+                         (nwf + nproj + ctx__.unit_cell().num_atoms() + ctx__.unit_cell().num_ps_atomic_wf().first) +
+                 num_gk * 100;
+    } else {
+        auto m = Crystal_bands::device_memory(ctx__, kset__);
+        /* measured: projectors of each atom type and phases of the atoms, tables of the k-points */
+        r.stored         = m.projectors + num_gk * 300;
+        r.wave_functions = m.wave_functions;
+        if (ctx__.hubbard_correction()) {
+            /* the occupation matrix needs them in each iteration */
+            r.stored += r.wave_functions;
+            r.wave_functions = 0;
+        }
+    }
     /* measured: tables, small arrays and what the memory pool keeps */
-    return bytes + bytes / 2 + (size_t(30) << 20);
+    r.stored += bytes + bytes / 2 + (size_t(30) << 20);
+    return r;
 }
 
 /* ------------------------------------------------- state machine ------------------------------------------------- */
@@ -328,10 +343,23 @@ Crystal::coming_stage() const
         case phase_t::potential: {
             return stage_t::bands;
         }
+        case phase_t::fetch: {
+            return stage_t::fetch;
+        }
         default: {
             return stage_t::done;
         }
     }
+}
+
+size_t
+Crystal::host_wave_functions() const
+{
+    bool const there = phase_ == phase_t::fetch || phase_ == phase_t::end_of_scf || phase_ == phase_t::rebuild ||
+                       stage_ == stage_t::open;
+    /* a new basis needs the old and the new ones; the starting functions of a new crystal are less */
+    bool const twice = job_.task != job_task_t::energy && (stage_ != stage_t::open || num_relax_steps_);
+    return there && !failed_ ? host_memory_.wave_functions * (twice ? 2 : 1) : 0;
 }
 
 int
@@ -387,6 +415,11 @@ Crystal::run_host()
             }
             case phase_t::potential: {
                 potential();
+                break;
+            }
+            case phase_t::fetch: {
+                bands_->prepare_fetch();
+                next(stage_t::fetch, phase_t::end_of_scf);
                 break;
             }
             case phase_t::end_of_scf: {
@@ -522,9 +555,9 @@ Crystal::setup()
     max_iter_    = p.num_dft_iter();
     density_tol_ = p.density_tol();
     energy_tol_  = p.energy_tol();
-    host_bytes_  = estimate_host_bytes(*ctx_, *kset_);
 
-    auto reason = Crystal_bands::unsupported(*ctx_);
+    auto reason  = Crystal_bands::unsupported(*ctx_);
+    host_memory_ = estimate_host_memory(*ctx_, *kset_, !reason.empty());
     if (!reason.empty()) {
         single_                  = true;
         result_["engine"]        = "single";
@@ -549,7 +582,8 @@ Crystal::setup()
                        {"plane_waves", num_pw / kset_->num_kpoints()},
                        {"device_stored_GB", device_memory_.stored() * 1e-9},
                        {"device_work_GB", device_memory_.work * 1e-9},
-                       {"host_GB", host_bytes_ * 1e-9}};
+                       {"host_GB", host_memory_.stored * 1e-9},
+                       {"host_wave_functions_GB", host_memory_.wave_functions * 1e-9}};
 
     dft_->density().initial_density();
     dft_->potential().generate(dft_->density(), ctx_->use_symmetry(), true, true);
@@ -714,8 +748,7 @@ Crystal::potential()
               << de << " (target " << scf_energy_tol_ << ")";
             result_["reason"] = s.str();
         }
-        bands_->prepare_fetch();
-        next(stage_t::fetch, phase_t::end_of_scf);
+        next(stage_t::host, phase_t::fetch);
         return;
     }
     prepare_hamiltonian();
@@ -1576,7 +1609,7 @@ Crystal::rebuild()
         return;
     }
     device_memory_ = Crystal_bands::device_memory(*ctx_, *kset_);
-    host_bytes_    = estimate_host_bytes(*ctx_, *kset_);
+    host_memory_   = estimate_host_memory(*ctx_, *kset_, false);
 
     restore_density();
     restore_wave_functions();

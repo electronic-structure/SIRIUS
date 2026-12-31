@@ -86,6 +86,13 @@ struct Crystal_bands::Impl
         /* coupling matrices for each spin step; the first pass writes to all rows, the second one adds */
         std::array<std::vector<Block>, 2> pass1;
         std::array<std::vector<Block>, 2> pass2;
+
+        /// Array of the k-point set for one spin, only for wave-functions with one component: ngk times number of bands.
+        complex_t*
+        host_wave_functions(int ispn__) const
+        {
+            return kp->spinor_wave_functions().at(memory_t::host, 0, wf::spin_index(ispn__), wf::band_index(0));
+        }
     };
     std::vector<K_data> k;
 

@@ -751,17 +751,37 @@ Crystal_bands::set_potential(Hamiltonian0<double> const& H0__)
 void
 Crystal_bands::prepare_fetch()
 {
-    auto& c  = *impl_;
-    int last = static_cast<int>(c.k.size()) - 1;
-    c.psi_host.resize(c.psi_offset(last, c.num_spin_steps));
+    auto& c = *impl_;
+    if (c.num_sc != 1) {
+        c.psi_host.resize(c.psi_offset(static_cast<int>(c.k.size()) - 1, c.num_spin_steps));
+        return;
+    }
+    /* the thread of the device must not wait for the system, which gives the memory when it is written */
+    for (auto& e : c.k) {
+        for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
+            auto dst = e.host_wave_functions(ispn);
+            std::fill(dst, dst + static_cast<size_t>(e.ngk) * c.num_bands, complex_t(0));
+        }
+    }
 }
 
 void
 Crystal_bands::fetch_wave_functions()
 {
-    this->prepare_fetch();
-    impl_->psi.download(impl_->psi_host.data());
-    impl_->fetched = true;
+    auto& c = *impl_;
+    if (c.num_sc != 1) {
+        this->prepare_fetch();
+        c.psi.download(c.psi_host.data());
+        c.fetched = true;
+        return;
+    }
+    /* same order in both arrays, no second copy on the host is needed */
+    for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
+        for (int ispn = 0; ispn < c.num_spin_steps; ispn++) {
+            c.backend->copy_to_host(c.k[ik].host_wave_functions(ispn), c.psi_ptr(ik, ispn),
+                                    static_cast<size_t>(c.k[ik].ngk) * c.num_bands * sizeof(complex_t));
+        }
+    }
 }
 
 void
@@ -833,8 +853,8 @@ Crystal_bands::wave_functions_to_device()
 void
 Crystal_bands::prepare_wave_functions()
 {
-    this->prepare_fetch();
-    auto& c   = *impl_;
+    auto& c = *impl_;
+    c.psi_host.resize(c.psi_offset(static_cast<int>(c.k.size()) - 1, c.num_spin_steps));
     auto& buf = c.psi_host;
     for (int ik = 0; ik < static_cast<int>(c.k.size()); ik++) {
         auto& wf = c.k[ik].kp->spinor_wave_functions();

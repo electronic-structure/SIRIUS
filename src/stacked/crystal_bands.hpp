@@ -118,16 +118,16 @@ class Crystal_bands
     /// Take wave-functions from the k-point set.
     void
     prepare_wave_functions();
-    /// Allocate host memory for fetch_wave_functions().
+    /// Get host memory for fetch_wave_functions().
     void
     prepare_fetch();
     void
     fetch_wave_functions();
-    /// Write fetched wave-functions into the k-point set; does nothing if they were not fetched.
+    /// Second part of fetch_wave_functions(), write them into the k-point set if they are not there yet.
     void
     unpack_wave_functions();
     /// The wave-functions of the k-point set are not needed any more: give their memory back.
-    /** They are written again by unpack_wave_functions(). Without this they would double the host memory of a crystal with
+    /** They are written again by fetch_wave_functions(). Without this they would double the host memory of a crystal with
      *  many k-points. */
     void
     release_host_wave_functions();

@@ -58,10 +58,14 @@ in a batch, `--hard_cases` checks little memory, NaNs, dependent functions and a
 - Free memory of the host is kept and given back only if it becomes short (three quarters of the limit). The limit is 80%
   of the memory of the NUMA nodes of the program, one crystal of 1 to 5 atoms takes 0.05 to 0.2 GB. If there are more
   crystals than memory, fewer of them are in work at once: see "host memory" in the summary.
+- Wave-functions are on the host only at the start of a crystal and for forces, stress and a new basis. With hundreds of
+  k-points they are as large as everything else (7 atoms, 640 k-points and spins: 1.9 GB all the time, 1.8 GB for them), and
+  crystals which were started together want them together. There is always room for a quarter of the crystals, the others
+  wait on the device until memory is given back.
 - Large crystals (24 to 60 atoms) have 10 to 130 k-points: one of them already fills a stack. Several must still be in work,
   because the device would wait for the host part of a single one. Estimates, not yet measured on a GPU: the device is the
   limit and not the host, `--stacks=2` helps if only 4 to 16 crystals fit, and one crystal takes about 5 to 20 GB on the
-  host and 1 to 18 GB on the device. Host copies of the wave-functions exist only for forces, stress and a new basis.
+  host and 1 to 18 GB on the device.
   `--omp_threads=0` gives idle cores to the crystals in work.
 - The summary splits the time of the device thread: "idle" means that no crystal was ready (more host threads or more
   active crystals help), "waiting for the device" that the device is the limit, "own work" is lost for both.

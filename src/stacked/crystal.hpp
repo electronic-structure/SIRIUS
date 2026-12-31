@@ -67,6 +67,19 @@ enum class stage_t
 std::string
 to_string(stage_t stage__);
 
+/// Estimate of the host memory of a crystal in bytes.
+struct Host_memory
+{
+    /* all the time */
+    size_t stored{0};
+    /* only at the start, for forces, stress and a new basis: with many k-points this is more than everything else */
+    size_t wave_functions{0};
+};
+
+/// Host memory of a simulation context; single__: for a crystal which the stacked engine does not support.
+Host_memory
+estimate_host_memory(Simulation_context const& ctx__, K_point_set const& kset__, bool single__);
+
 /// Physics and tolerances of the SCF loop are those of DFT_ground_state::find().
 /** The object is a state machine. It never blocks and never calls the device from run_host(). All errors are caught:
  *  they end up in the result of this crystal. */
@@ -80,6 +93,7 @@ class Crystal
         setup,
         occupancies,
         potential,
+        fetch,
         end_of_scf,
         rebuild,
         finish
@@ -176,7 +190,7 @@ class Crystal
     nlohmann::json last_good_point_;
 
     Device_memory device_memory_;
-    size_t host_bytes_{0};
+    Host_memory host_memory_;
 
     std::map<std::string, double> timers_;
     std::map<std::string, int> counters_;
@@ -306,12 +320,16 @@ class Crystal
         return device_memory_;
     }
 
-    /// Estimate of host memory.
-    size_t
-    host_bytes() const
+    /// Estimate of the host memory, zero before the setup.
+    Host_memory const&
+    host_memory() const
     {
-        return host_bytes_;
+        return host_memory_;
     }
+
+    /// Host memory which is needed for wave-functions now or in the next stage, zero in the SCF iterations.
+    size_t
+    host_wave_functions() const;
 
     /// The last geometry of a relaxation, can be used to continue later. Null for other tasks.
     nlohmann::json
@@ -327,10 +345,6 @@ class Crystal
 /// Check everything that can be checked before the calculation; returns an empty string or a readable reason.
 std::string
 check_input(nlohmann::json const& input__);
-
-/// Rough host memory of a simulation context in bytes.
-size_t
-estimate_host_bytes(Simulation_context const& ctx__, K_point_set const& kset__);
 
 } // namespace sirius::stacked
 
