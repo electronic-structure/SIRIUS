@@ -2117,8 +2117,10 @@ Density::density_matrix_aux(typename atom_index_t::global ia__) const
             auto idx12 = packed_index(xi1, xi2);
             switch (ctx_.num_mag_dims()) {
                 case 3: {
-                    dm(idx12, 2) = 2 * std::real(this->density_matrix(ia__)(xi2, xi1, 2));
-                    dm(idx12, 3) = -2 * std::imag(this->density_matrix(ia__)(xi2, xi1, 2));
+                    /* the up-down block is not symmetric in xi1, xi2 with spin-orbit coupling: take both elements */
+                    auto const z = this->density_matrix(ia__)(xi2, xi1, 2) + this->density_matrix(ia__)(xi1, xi2, 2);
+                    dm(idx12, 2) = std::real(z);
+                    dm(idx12, 3) = -std::imag(z);
                 }
                 case 1: {
                     dm(idx12, 0) = std::real(this->density_matrix(ia__)(xi2, xi1, 0) +
