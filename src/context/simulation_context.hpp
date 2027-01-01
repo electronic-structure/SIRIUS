@@ -255,7 +255,9 @@ class Simulation_context : public Simulation_parameters
     /// Initial lattice vectors.
     r3::matrix<double> lattice_vectors0_;
 
-    /// List of real-space point indices for each of the atoms.
+    /// List of real-space grid points around each of the atoms.
+    /** For each atom: pairs of the local index of the FFT grid point and its distance to the atom (in a.u.).
+     *  See init_atoms_to_grid_idx(). */
     std::vector<std::vector<std::pair<int, double>>> atoms_to_grid_idx_;
 
     /// Step function in real-space and reciprocal domains.
@@ -321,6 +323,18 @@ class Simulation_context : public Simulation_parameters
     init_comm();
 
     /// Find a list of real-space grid points around each atom.
+    /** For each atom, find the points of the fine FFT grid (only those stored on this MPI rank) inside a sphere around
+     *  the atom, including the periodic images of the sphere. The radii are those of Unit_cell::find_mt_radii(1, true):
+     *  the spheres don't overlap and are limited by control.rmt_max. To avoid a loop over the whole grid, only the
+     *  points in a box around the sphere are tested. The box has to contain the sphere for any shape of the unit cell.
+     *
+     *  The list is only created for magnetic calculations. It is used to
+     *   - set the initial magnetisation of the pseudopotential method, unless settings.smooth_initial_mag is set,
+     *     see Density::initial_density()
+     *   - integrate the magnetisation around each atom, see Density::compute_atomic_mag_mom()
+     *
+     *  \param [in] R__  Not used.
+     */
     void
     init_atoms_to_grid_idx(double R__);
 
@@ -370,6 +384,7 @@ class Simulation_context : public Simulation_parameters
     void
     update();
 
+    /// Return the pairs {local index of the grid point, distance to the atom} of a given atom.
     auto const&
     atoms_to_grid_idx_map(int ia__) const
     {

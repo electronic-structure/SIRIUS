@@ -1392,8 +1392,10 @@ Simulation_context::init_atoms_to_grid_idx(double R__)
 {
     PROFILE("sirius::Simulation_context::init_atoms_to_grid_idx");
 
+    /* radius of the sphere for each atom type */
     auto Rmt = unit_cell().find_mt_radii(1, true);
 
+    /* largest radius; the same search box is used for all atoms */
     double R{0};
     for (auto e : Rmt) {
         R = std::max(e, R);
@@ -1403,16 +1405,26 @@ Simulation_context::init_atoms_to_grid_idx(double R__)
 
     atoms_to_grid_idx_.resize(unit_cell().num_atoms());
 
+    /* grid spacing in fractional coordinates */
     r3::vector<double> delta(1.0 / spfft<double>().dim_x(), 1.0 / spfft<double>().dim_y(),
                              1.0 / spfft<double>().dim_z());
 
+    /* part of the grid which is stored on this rank: full x and y dimensions and a slab in z */
     const int z_off = spfft<double>().local_z_offset();
     r3::vector<int> grid_beg(0, 0, z_off);
     r3::vector<int> grid_end(spfft<double>().dim_x(), spfft<double>().dim_y(),
                              z_off + spfft<double>().local_z_length());
+    /* corners of a cube around the atom which encloses the sphere, in Cartesian coordinates */
     std::vector<r3::vector<double>> verts_cart{{-R, -R, -R}, {R, -R, -R}, {-R, R, -R}, {R, R, -R},
                                                {-R, -R, R},  {R, -R, R},  {-R, R, R},  {R, R, R}};
 
+    /* Range of grid indices [first, second) along each lattice vector which contains the sphere around pos, limited to
+     * the local part of the grid.
+     *
+     * The cube is convex and the transformation to fractional coordinates is linear, so the extent of the cube along a
+     * lattice vector is given by the smallest and the largest fractional coordinate of its 8 corners. If the lattice
+     * vectors are orthogonal, and aligned with the Cartesian axes, the corners have only two different coordinates,
+     * each of them 4 times. In a general cell all 8 can be different, and only the last one is the upper bound. */
     auto bounds_box = [&](r3::vector<double> pos) {
         std::vector<r3::vector<double>> verts;
 
@@ -1426,8 +1438,9 @@ Simulation_context::init_atoms_to_grid_idx(double R__)
         for (int x : {0, 1, 2}) {
             std::sort(verts.begin(), verts.end(),
                       [x](r3::vector<double>& a, r3::vector<double>& b) { return a[x] < b[x]; });
-            bounds_ind.first[x]  = std::max(static_cast<int>(verts[0][x] / delta[x]) - 1, grid_beg[x]);
-            bounds_ind.second[x] = std::min(static_cast<int>(verts[5][x] / delta[x]) + 1, grid_end[x]);
+            /* the cast rounds towards zero: -1 is needed for negative coordinates, +1 because the end is exclusive */
+            bounds_ind.first[x]  = std::max(static_cast<int>(verts.front()[x] / delta[x]) - 1, grid_beg[x]);
+            bounds_ind.second[x] = std::min(static_cast<int>(verts.back()[x] / delta[x]) + 1, grid_end[x]);
         }
 
         return bounds_ind;
@@ -1438,6 +1451,7 @@ Simulation_context::init_atoms_to_grid_idx(double R__)
 
         std::vector<std::pair<int, double>> atom_to_ind_map;
 
+        /* the sphere can cross the boundary of the unit cell: add the parts of the neighbouring periodic images */
         for (int t0 = -1; t0 <= 1; t0++) {
             for (int t1 = -1; t1 <= 1; t1++) {
                 for (int t2 = -1; t2 <= 1; t2++) {
@@ -1446,6 +1460,7 @@ Simulation_context::init_atoms_to_grid_idx(double R__)
                     /* find the small box around this atom */
                     auto box = bounds_box(pos);
 
+                    /* keep the points of the box which are inside the sphere */
                     for (int j0 = box.first[0]; j0 < box.second[0]; j0++) {
                         for (int j1 = box.first[1]; j1 < box.second[1]; j1++) {
                             for (int j2 = box.first[2]; j2 < box.second[2]; j2++) {
