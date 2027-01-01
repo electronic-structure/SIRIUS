@@ -18,6 +18,7 @@
   * [Developing and debugging SIRIUS](#developing-and-debugging-sirius)
   * [Manual installation](#manual-installation)
   * [Installation on Piz Daint](#installation-on-piz-daint)
+* [Converting UPF pseudopotentials to JSON](#converting-upf-pseudopotentials-to-json)
 * [Accelerating DFT codes](#accelerating-dft-codes)
   * [Quantum ESPRESSO](#quantum-espresso)
   * [CP2K](#cp2k)
@@ -133,6 +134,7 @@ and optionally any of the additional libraries:
  * [s-dftd3](https://github.com/dftd3/simple-dftd3)
  * [dftd4](https://github.com/dftd4/dftd4)
  * [libvdwxc](https://libvdwxc.gitlab.io/libvdwxc)
+ * [pugixml](https://pugixml.org/) - reading of UPF v2 pseudopotentials
 
 \* Only required when `SIRIUS_BUILD_APPS=On` and your compiler does not support `std::filesystem` or `std::experimental::filesystem`.
 
@@ -176,6 +178,36 @@ By default example applications are built. This can be turned off via `-DSIRIUS_
 ### Installation on Piz Daint
 Please refer to the [SIRIUS wiki page](https://github.com/electronic-structure/SIRIUS/wiki/Build-on-Piz-Daint) and
 [CSCS User portal](https://user.cscs.ch/computing/applications/sirius/) for detailed instructions.
+
+## Converting UPF pseudopotentials to JSON
+SIRIUS reads pseudopotentials in its own JSON format. Files in the
+[UPF format](https://www.quantum-espresso.org/pseudopotentials/unified-pseudopotential-format) (v1 and v2) can be converted
+with the `upf2json` command from the [upf_to_json](https://github.com/simonpintarelli/upf_to_json) package. Install it from
+[PyPI](https://pypi.org/project/upf_to_json/) with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+
+```bash
+uv tool install upf_to_json
+```
+
+Convert a pseudopotential:
+
+```bash
+upf2json convert Si.UPF Si.json
+```
+
+Then refer to the JSON files in the `unit_cell` section of `sirius.json`:
+
+```json
+"unit_cell": {
+    "atom_types": ["Si"],
+    "atom_files": {"Si": "Si.json"}
+}
+```
+
+> [!NOTE]
+> UPF v2 files can be used without conversion if SIRIUS is built with [pugixml](https://pugixml.org/) support, which is off
+> by default. Enable it with `-DSIRIUS_USE_PUGIXML=On` in CMake or `+pugixml` in Spack, and set the `.upf` file directly in
+> `atom_files`. UPF v1 files always have to be converted.
 
 ## Accelerating DFT codes
 
