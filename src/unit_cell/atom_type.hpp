@@ -224,6 +224,12 @@ class Atom_type
     /** The number of wave functions is equal to the number of beta-projectors. */
     mdarray<double, 2> ae_paw_wfs_array_;
 
+    /// Small component of the all-electron wave functions of the PAW method; empty if the file doesn't contain it.
+    std::vector<std::vector<double>> ae_paw_wfs_rel_;
+
+    /// Small component of the all-electron wave functions packed in a single array; zero if not available.
+    mdarray<double, 2> ae_paw_wfs_rel_array_;
+
     /// List of pseudo wave functions of the PAW method.
     std::vector<std::vector<double>> ps_paw_wfs_;
 
@@ -647,6 +653,13 @@ class Atom_type
         ae_paw_wfs_.push_back(f__);
     }
 
+    /// Add small component of the all-electron PAW wave-function.
+    inline void
+    add_ae_paw_wf_rel(std::vector<double> f__)
+    {
+        ae_paw_wfs_rel_.push_back(f__);
+    }
+
     /// Get all-electron PAW wave-function.
     inline std::vector<double> const&
     ae_paw_wf(int i__) const
@@ -683,6 +696,13 @@ class Atom_type
     ae_paw_wfs_array() const
     {
         return ae_paw_wfs_array_;
+    }
+
+    /// Small component of the all-electron PAW wave functions.
+    inline auto const&
+    ae_paw_wfs_rel_array() const
+    {
+        return ae_paw_wfs_rel_array_;
     }
 
     inline auto const&

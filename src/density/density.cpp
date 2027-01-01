@@ -625,6 +625,7 @@ Density::generate_paw_density(paw_atom_index_t::local ialoc__)
     auto& grid = atom_type.radial_grid();
 
     auto& paw_ae_wfs = atom_type.ae_paw_wfs_array();
+    auto& paw_ae_rel = atom_type.ae_paw_wfs_rel_array();
     auto& paw_ps_wfs = atom_type.ps_paw_wfs_array();
 
     auto dm = this->density_matrix_aux(atom_index_t::global(ia));
@@ -661,8 +662,12 @@ Density::generate_paw_density(paw_atom_index_t::local ialoc__)
 
                         /* calculate unified density/magnetization
                          * dm_ij * GauntCoef * ( phi_i phi_j  +  Q_ij) */
-                        ae_dens(lm3coef.lm3, ir) +=
-                                dm(idx, imagn) * inv_r2 * lm3coef.coef * paw_ae_wfs(ir, irb1) * paw_ae_wfs(ir, irb2);
+                        double ae = paw_ae_wfs(ir, irb1) * paw_ae_wfs(ir, irb2);
+                        /* the small component contributes to the charge; its magnetisation is neglected */
+                        if (imagn == 0) {
+                            ae += paw_ae_rel(ir, irb1) * paw_ae_rel(ir, irb2);
+                        }
+                        ae_dens(lm3coef.lm3, ir) += dm(idx, imagn) * inv_r2 * lm3coef.coef * ae;
                         ps_dens(lm3coef.lm3, ir) += dm(idx, imagn) * inv_r2 * lm3coef.coef *
                                                     (paw_ps_wfs(ir, irb1) * paw_ps_wfs(ir, irb2) +
                                                      atom_type.q_radial_function(irb1, irb2, l_by_lm[lm3coef.lm3])(ir));
