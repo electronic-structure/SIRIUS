@@ -70,9 +70,12 @@ Potential::generate_PAW_effective_potential(Density const& density)
     paw_potential_->sync();
     std::vector<Spheric_function_set<double, paw_atom_index_t>*> ae_comp;
     std::vector<Spheric_function_set<double, paw_atom_index_t>*> ps_comp;
+    /* the magnetic field is stored in the order z, x, y; symmetrization of a vector expects x, y, z */
+    auto const components =
+            (ctx_.num_mag_dims() == 3) ? std::vector<int>({0, 2, 3, 1}) : std::vector<int>({0, 1});
     for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
-        ae_comp.push_back(&paw_potential_->ae_component(j));
-        ps_comp.push_back(&paw_potential_->ps_component(j));
+        ae_comp.push_back(&paw_potential_->ae_component(components[j]));
+        ps_comp.push_back(&paw_potential_->ps_component(components[j]));
     }
     sirius::symmetrize_mt_function(unit_cell_, ctx_.rotm_rlm(), ctx_.mpi_grid_mt_sym(), ctx_.num_mag_dims(), ae_comp);
     sirius::symmetrize_mt_function(unit_cell_, ctx_.rotm_rlm(), ctx_.mpi_grid_mt_sym(), ctx_.num_mag_dims(), ps_comp);
