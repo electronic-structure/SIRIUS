@@ -362,6 +362,21 @@ config_t::settings_t::smooth_initial_mag(bool smooth_initial_mag__)
 }
 
 auto
+config_t::settings_t::initial_paw_occupancy() const -> bool
+{
+    return dict_.at("/settings/initial_paw_occupancy"_json_pointer).get<bool>();
+}
+
+void
+config_t::settings_t::initial_paw_occupancy(bool initial_paw_occupancy__)
+{
+    if (dict_.contains("locked")) {
+        throw std::runtime_error(locked_msg);
+    }
+    dict_["/settings/initial_paw_occupancy"_json_pointer] = initial_paw_occupancy__;
+}
+
+auto
 config_t::settings_t::real_occupation_matrix() const -> bool
 {
     return dict_.at("/settings/real_occupation_matrix"_json_pointer).get<bool>();

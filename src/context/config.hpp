@@ -133,6 +133,9 @@ class config_t
         /// Use more expensive but more accurate way to compute initial magnetisation in PP-PW case.
         bool smooth_initial_mag() const;
         void smooth_initial_mag(bool smooth_initial_mag__);
+        /// Start the on-site density matrix of PAW atoms from the occupancies of the free atom instead of zero.
+        bool initial_paw_occupancy() const;
+        void initial_paw_occupancy(bool initial_paw_occupancy__);
         /// Force occupation matrix of DFT+U+V method to be strictly real.
         bool real_occupation_matrix() const;
         void real_occupation_matrix(bool real_occupation_matrix__);

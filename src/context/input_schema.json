@@ -148,6 +148,11 @@
                     "default": false,
                     "title": "Use more expensive but more accurate way to compute initial magnetisation in PP-PW case."
                 },
+                "initial_paw_occupancy": {
+                    "type": "boolean",
+                    "default": true,
+                    "title": "Start the on-site density matrix of PAW atoms from the occupancies of the free atom instead of zero."
+                },
                 "real_occupation_matrix": {
                     "type": "boolean",
                     "default": false,

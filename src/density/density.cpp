@@ -304,6 +304,9 @@ Density::initial_density()
     } else {
         initial_density_pseudo();
 
+        if (ctx_.cfg().settings().initial_paw_occupancy()) {
+            initial_density_matrix_paw();
+        }
         generate_paw_density();
 
         if (occupation_matrix_) {
@@ -318,6 +321,65 @@ Density::initial_density()
         if (ctx_.use_symmetry()) {
             symmetrize_field4d(*kinetic_density_);
             kinetic_density_->fft_transform(1);
+        }
+    }
+}
+
+void
+Density::initial_density_matrix_paw()
+{
+    for (int ia = 0; ia < unit_cell_.num_atoms(); ia++) {
+        auto const& atom = unit_cell_.atom(ia);
+        auto const& type = atom.type();
+        auto const& occ  = type.paw_wf_occ();
+        int const nrf    = type.indexr().size();
+        if (!type.is_paw() || static_cast<int>(occ.size()) < nrf) {
+            continue;
+        }
+        auto const moment = atom.vector_field();
+        double const mlen = (ctx_.num_mag_dims() == 1) ? std::abs(moment[2]) : moment.length();
+
+        /* the moment goes to the open shells, those with the largest angular momentum first */
+        std::vector<double> m(nrf, 0);
+        if (ctx_.num_mag_dims() && mlen > 1e-10) {
+            double left = mlen;
+            for (int l = type.indexr().lmax(); l >= 0; l--) {
+                for (int irb = 0; irb < nrf; irb++) {
+                    if (type.indexr(irb).am.l() == l) {
+                        double n = std::max(occ[irb], 0.0);
+                        /* number of electrons in a full shell: 2j+1 with spin-orbit coupling, otherwise 2(2l+1) */
+                        int const nmax = type.indexr(irb).am.subshell_size() * (type.spin_orbit_coupling() ? 1 : 2);
+                        m[irb]         = std::min(left, std::max(0.0, std::min(n, nmax - n)));
+                        left -= m[irb];
+                    }
+                }
+            }
+        }
+
+        /* number of basis functions of each radial function */
+        std::vector<int> nb(nrf, 0);
+        for (int xi = 0; xi < type.indexb().size(); xi++) {
+            nb[type.indexb(xi).idxrf]++;
+        }
+
+        auto& dm = density_matrix(ia);
+        for (int xi = 0; xi < type.indexb().size(); xi++) {
+            int const irb  = type.indexb(xi).idxrf;
+            double const w = 1.0 / nb[irb];
+            double const n = std::max(occ[irb], 0.0) * w;
+            if (ctx_.num_mag_dims() == 0) {
+                dm(xi, xi, 0) = n;
+                continue;
+            }
+            r3::vector<double> mv;
+            if (mlen > 1e-10) {
+                mv = moment * (m[irb] * w / mlen);
+            }
+            dm(xi, xi, 0) = 0.5 * (n + mv[2]);
+            dm(xi, xi, 1) = 0.5 * (n - mv[2]);
+            if (ctx_.num_mag_dims() == 3) {
+                dm(xi, xi, 2) = std::complex<double>(0.5 * mv[0], -0.5 * mv[1]);
+            }
         }
     }
 }
@@ -2055,8 +2117,10 @@ Density::density_matrix_aux(typename atom_index_t::global ia__) const
             auto idx12 = packed_index(xi1, xi2);
             switch (ctx_.num_mag_dims()) {
                 case 3: {
-                    dm(idx12, 2) = 2 * std::real(this->density_matrix(ia__)(xi2, xi1, 2));
-                    dm(idx12, 3) = -2 * std::imag(this->density_matrix(ia__)(xi2, xi1, 2));
+                    /* the up-down block is not symmetric in xi1, xi2 with spin-orbit coupling: take both elements */
+                    auto const z = this->density_matrix(ia__)(xi2, xi1, 2) + this->density_matrix(ia__)(xi1, xi2, 2);
+                    dm(idx12, 2) = std::real(z);
+                    dm(idx12, 3) = -std::imag(z);
                 }
                 case 1: {
                     dm(idx12, 0) = std::real(this->density_matrix(ia__)(xi2, xi1, 0) +

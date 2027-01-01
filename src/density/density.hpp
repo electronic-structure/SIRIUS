@@ -349,6 +349,10 @@ class Density : public Field4D
     void
     initial_density();
 
+    /// Set the density matrix of PAW atoms from the occupancies of the free atom and the starting magnetisation.
+    void
+    initial_density_matrix_paw();
+
     void
     initial_density_pseudo();
 

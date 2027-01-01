@@ -72,9 +72,24 @@ rotation_matrix_su2(r3::matrix<double> R__)
     double y = std::sqrt(std::max(0.0, 1.0 - mat(0, 0) + mat(1, 1) - mat(2, 2))) / 2.0;
     double z = std::sqrt(std::max(0.0, 1.0 - mat(0, 0) - mat(1, 1) + mat(2, 2))) / 2.0;
 
-    x = std::copysign(x, mat(2, 1) - mat(1, 2));
-    y = std::copysign(y, mat(0, 2) - mat(2, 0));
-    z = std::copysign(z, mat(1, 0) - mat(0, 1));
+    if (w > 1e-6) {
+        x = std::copysign(x, mat(2, 1) - mat(1, 2));
+        y = std::copysign(y, mat(0, 2) - mat(2, 0));
+        z = std::copysign(z, mat(1, 0) - mat(0, 1));
+    } else {
+        /* rotation by Pi around u: the antisymmetric part of R is zero and R = 2 u u^T - 1; take the signs of the
+           components relative to the largest one */
+        if (x >= y && x >= z) {
+            y = std::copysign(y, mat(0, 1) + mat(1, 0));
+            z = std::copysign(z, mat(0, 2) + mat(2, 0));
+        } else if (y >= z) {
+            x = std::copysign(x, mat(0, 1) + mat(1, 0));
+            z = std::copysign(z, mat(1, 2) + mat(2, 1));
+        } else {
+            x = std::copysign(x, mat(0, 2) + mat(2, 0));
+            y = std::copysign(y, mat(1, 2) + mat(2, 1));
+        }
+    }
 
     su2mat(0, 0) = std::complex<double>(w, -z);
     su2mat(1, 1) = std::complex<double>(w, z);
