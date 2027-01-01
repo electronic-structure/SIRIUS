@@ -150,7 +150,7 @@
                 },
                 "initial_paw_occupancy": {
                     "type": "boolean",
-                    "default": false,
+                    "default": true,
                     "title": "Start the on-site density matrix of PAW atoms from the occupancies of the free atom instead of zero."
                 },
                 "real_occupation_matrix": {
