@@ -71,8 +71,7 @@ Potential::generate_PAW_effective_potential(Density const& density)
     std::vector<Spheric_function_set<double, paw_atom_index_t>*> ae_comp;
     std::vector<Spheric_function_set<double, paw_atom_index_t>*> ps_comp;
     /* the magnetic field is stored in the order z, x, y; symmetrization of a vector expects x, y, z */
-    auto const components =
-            (ctx_.num_mag_dims() == 3) ? std::vector<int>({0, 2, 3, 1}) : std::vector<int>({0, 1});
+    auto const components = (ctx_.num_mag_dims() == 3) ? std::vector<int>({0, 2, 3, 1}) : std::vector<int>({0, 1});
     for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
         ae_comp.push_back(&paw_potential_->ae_component(components[j]));
         ps_comp.push_back(&paw_potential_->ps_component(components[j]));

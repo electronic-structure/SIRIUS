@@ -30,7 +30,7 @@ apply_symmetry_to_density_matrix(mdarray<std::complex<double>, 3> const& dm_ia__
     /* loop over radial functions */
     for (auto e1 : indexr) {
         /* angular momentum of radial function */
-        auto am1     = e1.am;
+        auto am1 = e1.am;
         /* the basis index has 2l+1 functions for each radial function, also when it belongs to a given j */
         auto ss1     = 2 * am1.l() + 1;
         auto offset1 = indexb__.index_of(e1.idxrf);
