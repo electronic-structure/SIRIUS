@@ -538,6 +538,26 @@ Unit_cell::add_atom_type(const std::string label__, const std::string file_name_
     return *atom_types_.back();
 }
 
+r3::vector<double>
+Unit_cell::magnetization_axis() const
+{
+    r3::vector<double> axis;
+    for (int ia = 0; ia < num_atoms(); ia++) {
+        auto const v   = atom(ia).vector_field();
+        auto const len = v.length();
+        if (len < 1e-8) {
+            continue;
+        }
+        auto const u = v * (1.0 / len);
+        if (axis.length() == 0) {
+            axis = u;
+        } else if (std::abs(std::abs(dot(axis, u)) - 1) > 1e-8) {
+            return r3::vector<double>();
+        }
+    }
+    return axis;
+}
+
 void
 Unit_cell::add_atom(const std::string label, r3::vector<double> position, r3::vector<double> vector_field)
 {

@@ -151,7 +151,7 @@ Potential::generate_PAW_effective_potential(Density const& density)
 double
 xc_mt_paw(std::vector<XC_functional> const& xc_func__, int lmax__, int num_mag_dims__, SHT const& sht__,
           Radial_grid<double> const& rgrid__, std::vector<Flm const*> rho__, std::vector<double> const& rho_core__,
-          std::vector<Flm>& vxc__, Flm& exclm__, bool use_lapl__)
+          std::vector<Flm>& vxc__, Flm& exclm__, bool use_lapl__, r3::vector<double> axis__)
 {
     int lmmax = sf::lmmax(lmax__);
 
@@ -188,7 +188,7 @@ xc_mt_paw(std::vector<XC_functional> const& xc_func__, int lmax__, int num_mag_d
         vxc.push_back(&vxc__[j]);
     }
 
-    sirius::xc_mt(rgrid__, sht__, xc_func__, num_mag_dims__, rho, vxc, &exclm__, use_lapl__);
+    sirius::xc_mt(rgrid__, sht__, xc_func__, num_mag_dims__, rho, vxc, &exclm__, use_lapl__, axis__);
     return inner(exclm__, rho0);
 }
 
@@ -230,14 +230,18 @@ Potential::calc_PAW_local_potential(typename atom_index_t::global ia__, std::vec
     }
 
     if (!ctx_.cb().external_xc_) {
+        /* components of the magnetisation are stored in the order z, x, y */
+        auto const u    = unit_cell_.magnetization_axis();
+        auto const axis = r3::vector<double>(u[2], u[0], u[1]);
+
         sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, ae_density__, ae_core, vxc,
-                          (*paw_ae_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl());
+                          (*paw_ae_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl(), axis);
         for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
             paw_potential_->ae_component(i)[ia__] += vxc[i];
         }
 
         sirius::xc_mt_paw(xc_func_, l_max, ctx_.num_mag_dims(), *sht_, rgrid, ps_density__, ps_core, vxc,
-                          (*paw_ps_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl());
+                          (*paw_ps_exc_)[ia__], ctx_.cfg().settings().xc_use_lapl(), axis);
         for (int i = 0; i < ctx_.num_mag_dims() + 1; i++) {
             paw_potential_->ps_component(i)[ia__] += vxc[i];
         }

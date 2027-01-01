@@ -30,7 +30,8 @@ check_xc_potential(Density const& rho__);
 
 double
 xc_mt(Radial_grid<double> const& rgrid__, SHT const& sht__, std::vector<XC_functional> const& xc_func__,
-      int num_mag_dims__, std::vector<Flm const*> rho__, std::vector<Flm*> vxc__, Flm* exc__, bool use_lalp__);
+      int num_mag_dims__, std::vector<Flm const*> rho__, std::vector<Flm*> vxc__, Flm* exc__, bool use_lalp__,
+      r3::vector<double> axis__ = r3::vector<double>());
 
 /* Forward declartaion */
 class LAPW_radial_basis;

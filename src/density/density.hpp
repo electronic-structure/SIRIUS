@@ -68,8 +68,15 @@ namespace sirius {
 class LAPW_radial_basis;
 
 /// Use Kuebler's trick to get rho_up and rho_dn from density and magnetisation.
+/** In the non-collinear case the length of the magnetisation has a kink where the magnetisation goes through zero and
+ *  changes its direction. The gradients of rho_up and rho_dn then jump, which makes the GGA potential irregular.
+ *  If a common axis of the moments is given, the sign of the projection of the magnetisation on this axis is used, and
+ *  a collinear magnetisation gives the same rho_up and rho_dn as in the collinear case.
+ *
+ *  \param [in] axis  Common axis of the moments in the same order of components as mag__, or a zero vector. */
 inline auto
-get_rho_up_dn(int num_mag_dims__, double rho__, r3::vector<double> mag__)
+get_rho_up_dn(int num_mag_dims__, double rho__, r3::vector<double> mag__,
+              r3::vector<double> axis__ = r3::vector<double>())
 {
     if (rho__ < 0.0) {
         return std::array<double, 2>({0, 0});
@@ -85,6 +92,9 @@ get_rho_up_dn(int num_mag_dims__, double rho__, r3::vector<double> mag__)
     } else { /* non-collinear case */
         /* fix numerical noise at high values of magnetization */
         mag = std::min(mag__.length(), rho__);
+        if (dot(mag__, axis__) < 0) {
+            mag = -mag;
+        }
     }
 
     return std::array<double, 2>({0.5 * (rho__ + mag), 0.5 * (rho__ - mag)});
@@ -701,6 +711,10 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
     auto rho_up = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
     auto rho_dn = std::make_unique<Smooth_periodic_function<double>>(ctx.spfft<double>(), ctx.gvec_fft_sptr());
 
+    /* components of the magnetisation are stored in the order z, x, y */
+    auto const u    = ctx.unit_cell().magnetization_axis();
+    auto const axis = r3::vector<double>(u[2], u[0], u[1]);
+
     /* compute "up" and "dn" components and also check for negative values of density */
     double rhomin{0};
     #pragma omp parallel for reduction(min : rhomin)
@@ -716,7 +730,7 @@ get_rho_up_dn(Density const& density__, double add_delta_rho_xc__ = 0.0, double 
         }
         rho *= (1 + add_delta_rho_xc__);
         rhomin   = std::min(rhomin, rho);
-        auto rud = get_rho_up_dn(ctx.num_mag_dims(), rho, m);
+        auto rud = get_rho_up_dn(ctx.num_mag_dims(), rho, m, axis);
 
         rho_up->value(ir) = rud[0];
         rho_dn->value(ir) = rud[1];
