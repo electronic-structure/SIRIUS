@@ -179,22 +179,22 @@ calculate_U_sigma_m(const int l, const double j, const int mj, const int mp, con
             if (m1 < -l) { // convention U^s_{mj,m'} = 0
                 return 0.0;
             } else { // U^s_{mj,mp} =
-                return SHT::rlm_dot_ylm(l, m1, mp);
+                return SHT::rlm_dot_ylm(l, mp, m1);
             }
         } else { // down spin
             if ((m1 + 1) > l) {
                 return 0.0;
             } else {
-                return SHT::rlm_dot_ylm(l, m1 + 1, mp);
+                return SHT::rlm_dot_ylm(l, mp, m1 + 1);
             }
         }
     } else {
         if (std::abs(j - l + 0.5) < 1e-8) {
             int m1 = (mj + 1) >> 1;
             if (sigma == 0) {
-                return SHT::rlm_dot_ylm(l, m1 - 1, mp);
+                return SHT::rlm_dot_ylm(l, mp, m1 - 1);
             } else {
-                return SHT::rlm_dot_ylm(l, m1, mp);
+                return SHT::rlm_dot_ylm(l, mp, m1);
             }
         } else {
             RTE_THROW("Spherical Index function : l and j are not compatible");
