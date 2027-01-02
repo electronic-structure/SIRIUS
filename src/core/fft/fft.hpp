@@ -176,16 +176,16 @@ class Transform
 
         if (comm__.size() == 1) {
             if (type__ == transform_t::c2c) {
-                c2c_.emplace(1, dim_x__, dim_y__, dim_z__, indices, opts);
+                c2c_.emplace(dim_x__, dim_y__, dim_z__, indices, opts);
             } else {
-                r2c_.emplace(1, dim_x__, dim_y__, dim_z__, indices, opts);
+                r2c_.emplace(dim_x__, dim_y__, dim_z__, indices, opts);
             }
         } else {
             auto comm = spfft::mpi::make_communicator(comm__.native());
             if (type__ == transform_t::c2c) {
-                c2c_.emplace(comm, 1, dim_x__, dim_y__, dim_z__, local_z_length__, indices, opts);
+                c2c_.emplace(comm, dim_x__, dim_y__, dim_z__, local_z_length__, indices, opts);
             } else {
-                r2c_.emplace(comm, 1, dim_x__, dim_y__, dim_z__, local_z_length__, indices, opts);
+                r2c_.emplace(comm, dim_x__, dim_y__, dim_z__, local_z_length__, indices, opts);
             }
         }
 
@@ -294,9 +294,9 @@ class Transform
     {
         auto out = this->buffer_ptr(output_location__);
         if (c2c_) {
-            c2c_->backward(input__, out);
+            c2c_->backward(1, input__, out);
         } else {
-            r2c_->backward(input__, reinterpret_cast<T*>(out));
+            r2c_->backward(1, input__, reinterpret_cast<T*>(out));
         }
     }
 
@@ -313,9 +313,9 @@ class Transform
     backward(std::complex<T> const* input__, T* output__)
     {
         if (c2c_) {
-            c2c_->backward(input__, reinterpret_cast<std::complex<T>*>(output__));
+            c2c_->backward(1, input__, reinterpret_cast<std::complex<T>*>(output__));
         } else {
-            r2c_->backward(input__, output__);
+            r2c_->backward(1, input__, output__);
         }
     }
 
@@ -329,9 +329,9 @@ class Transform
     {
         auto in = this->buffer_ptr(input_location__);
         if (c2c_) {
-            c2c_->forward(in, output__, scaling__);
+            c2c_->forward(1, in, output__, scaling__);
         } else {
-            r2c_->forward(reinterpret_cast<T const*>(in), output__, scaling__);
+            r2c_->forward(1, reinterpret_cast<T const*>(in), output__, scaling__);
         }
     }
 
@@ -349,9 +349,9 @@ class Transform
     forward(T const* input__, std::complex<T>* output__, spfft::ScalingType scaling__ = spfft::ScalingType::None)
     {
         if (c2c_) {
-            c2c_->forward(reinterpret_cast<std::complex<T> const*>(input__), output__, scaling__);
+            c2c_->forward(1, reinterpret_cast<std::complex<T> const*>(input__), output__, scaling__);
         } else {
-            r2c_->forward(input__, output__, scaling__);
+            r2c_->forward(1, input__, output__, scaling__);
         }
     }
 
@@ -366,7 +366,7 @@ class Transform
         if (!c2c_) {
             throw std::runtime_error("fft::Transform: complex space-domain input requires a C2C transform");
         }
-        c2c_->forward(input__, output__, scaling__);
+        c2c_->forward(1, input__, output__, scaling__);
     }
 
     /// Fused backward transform, pointwise multiplication by a real field and forward transform.
@@ -382,9 +382,9 @@ class Transform
                               spfft::ScalingType scaling__ = spfft::ScalingType::None)
     {
         if (c2c_) {
-            c2c_->backward_multiply_forward(input__, multiplier__, output__, scaling__);
+            c2c_->backward_multiply_forward(1, input__, multiplier__, output__, scaling__);
         } else {
-            r2c_->backward_multiply_forward(input__, multiplier__, output__, scaling__);
+            r2c_->backward_multiply_forward(1, input__, multiplier__, output__, scaling__);
         }
     }
 
