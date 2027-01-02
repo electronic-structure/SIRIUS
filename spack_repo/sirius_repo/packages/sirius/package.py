@@ -97,7 +97,9 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     depends_on("gsl")
     depends_on("blas")
     depends_on("lapack")
-    depends_on("fftw-api@3")
+    # FFTW was only required by SpFFT 1, libvdwxc still uses it
+    depends_on("fftw-api@3", when="@:7.12")
+    depends_on("fftw-api@3", when="+vdwxc")
     depends_on("libxc@3.0.0:")
     depends_on("libxc@4.0.0:", when="@7.2.0:")
     depends_on("libxc@7.0.0:", when="@7.12.0:")
@@ -125,8 +127,10 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     depends_on("magma", when="+magma")
 
     with when("@7.0.1:"):
-        depends_on("spfft@0.9.13:")
-        depends_on("spfft+single_precision", when="+single_precision")
+        depends_on("spfft@0.9.13:1", when="@:7.12")
+        depends_on("spfft@2:+mpi", when="@7.13:")
+        # single precision is always available since SpFFT 2
+        depends_on("spfft+single_precision", when="@:7.12 +single_precision")
         depends_on("spfft+cuda", when="+cuda")
         depends_on("spfft+rocm", when="+rocm")
         depends_on("spfft+openmp", when="+openmp")
@@ -185,11 +189,11 @@ class Sirius(CMakePackage, CudaPackage, ROCmPackage):
     depends_on("blis threads=openmp", when="+openmp ^[virtuals=blas] blis")
     depends_on(
         "intel-oneapi-mkl threads=openmp",
-        when="+openmp ^[virtuals=blas,lapack,fftw-api] intel-oneapi-mkl",
+        when="+openmp ^[virtuals=blas,lapack] intel-oneapi-mkl",
     )
     depends_on(
         "intel-oneapi-mkl+cluster",
-        when="+scalapack ^[virtuals=blas,lapack,fftw-api] intel-oneapi-mkl",
+        when="+scalapack ^[virtuals=blas,lapack] intel-oneapi-mkl",
     )
 
     # MKLConfig.cmake introduced in 2021.3
