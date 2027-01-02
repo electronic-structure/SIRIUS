@@ -220,14 +220,21 @@ paw_density_function_property()
     };
 
     auto rotate_function = [](double c, double s, PAW_density<double>& x, PAW_density<double>& y) -> void {
+        auto rotate_spheric_function = [c, s](auto& xf, auto& yf) {
+            #pragma omp parallel for schedule(static)
+            for (std::size_t i = 0; i < xf.size(); i++) {
+                auto xi = xf[i];
+                auto yi = yf[i];
+                xf[i]   = xi * c + yi * s;
+                yf[i]   = xi * -s + yi * c;
+            }
+        };
+
         for (auto it : x.unit_cell().spl_num_paw_atoms()) {
             int ia = x.unit_cell().paw_atom_index(it.i);
             for (int j = 0; j < x.unit_cell().parameters().num_mag_dims() + 1; j++) {
-                x.ae_density(j, ia) = x.ae_density(j, ia) * c + s * y.ae_density(j, ia);
-                y.ae_density(j, ia) = y.ae_density(j, ia) * c - s * x.ae_density(j, ia);
-
-                x.ps_density(j, ia) = x.ps_density(j, ia) * c + s * y.ps_density(j, ia);
-                y.ps_density(j, ia) = y.ps_density(j, ia) * c - s * x.ps_density(j, ia);
+                rotate_spheric_function(x.ae_density(j, ia), y.ae_density(j, ia));
+                rotate_spheric_function(x.ps_density(j, ia), y.ps_density(j, ia));
             }
         }
     };
