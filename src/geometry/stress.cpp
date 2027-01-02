@@ -111,10 +111,10 @@ external_xc_stress(Simulation_context& ctx, Density const& density, Potential& p
                     for (int ig = 0; ig < gk.count(); ig++) {
                         work[ig] = std::complex<double>(0, gk.gkvec_cart(ig)[x]) * phi[ig];
                     }
-                    fft.backward(reinterpret_cast<double const*>(work.data()), SPFFT_PU_HOST);
-                    auto ptr = fft.space_domain_data(SPFFT_PU_HOST);
+                    fft.backward(reinterpret_cast<double const*>(work.data()), device_t::CPU);
+                    auto ptr = fft.space_domain_data(device_t::CPU);
                     for (int ir = 0; ir < nr; ir++) {
-                        gradient(ir, x) = fft.type() == SPFFT_TRANS_R2C
+                        gradient(ir, x) = fft.type() == fft::transform_t::r2c
                                                   ? std::complex<double>(ptr[ir], 0)
                                                   : reinterpret_cast<std::complex<double> const*>(ptr)[ir];
                     }

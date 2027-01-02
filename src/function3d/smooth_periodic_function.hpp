@@ -285,14 +285,14 @@ class Smooth_periodic_function
                 if (gvecp_->comm_ortho_fft().size() != 1) {
                     gather_f_pw_fft();
                 }
-                spfft_->backward(reinterpret_cast<real_type<T> const*>(f_pw_fft_.at(memory_t::host)), SPFFT_PU_HOST);
+                spfft_->backward(reinterpret_cast<real_type<T> const*>(f_pw_fft_.at(memory_t::host)), device_t::CPU);
                 fft::spfft_output(*spfft_, frg_ptr);
                 break;
             }
             case -1: {
                 fft::spfft_input(*spfft_, frg_ptr);
-                spfft_->forward(SPFFT_PU_HOST, reinterpret_cast<real_type<T>*>(f_pw_fft_.at(memory_t::host)),
-                                SPFFT_FULL_SCALING);
+                spfft_->forward(device_t::CPU, reinterpret_cast<real_type<T>*>(f_pw_fft_.at(memory_t::host)),
+                                spfft::ScalingType::Full);
                 if (gvecp_->comm_ortho_fft().size() != 1) {
                     int count  = gvecp_->gvec_slab().counts[gvecp_->comm_ortho_fft().rank()];
                     int offset = gvecp_->gvec_slab().offsets[gvecp_->comm_ortho_fft().rank()];
@@ -439,7 +439,7 @@ class Smooth_periodic_vector_function : public std::array<Smooth_periodic_functi
     Smooth_periodic_vector_function<T>&
     operator=(Smooth_periodic_vector_function<T>&& src__) = default;
 
-    spfft::Transform&
+    fft::spfft_transform_type<T>&
     spfft() const
     {
         RTE_ASSERT(spfft_ != nullptr);

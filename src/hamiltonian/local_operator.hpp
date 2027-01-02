@@ -34,9 +34,6 @@ namespace fft {
 class Gvec_fft;
 }
 } // namespace sirius
-namespace spfft {
-class Transform;
-}
 
 #ifdef SIRIUS_GPU
 extern "C" {
@@ -80,6 +77,30 @@ mul_by_veff_complex_complex_gpu_float(int nr__, void const* in__, float pref__, 
 void
 mul_by_veff_complex_complex_gpu_double(int nr__, void const* in__, double pref__, void const* vx__, void const* vy__,
                                        void* out__);
+
+void
+apply_veff_noncollinear_gpu_float(int nr__, void const* v_uu__, void const* v_dd__, void const* bx__,
+                                  void const* by__, void* phi_u__, void* phi_d__);
+
+void
+apply_veff_noncollinear_gpu_double(int nr__, void const* v_uu__, void const* v_dd__, void const* bx__,
+                                   void const* by__, void* phi_u__, void* phi_d__);
+
+void
+apply_veff_vtau_gpu_float(int nr__, int num_components__, void const* veff__, void const* vtau__, void* phi__,
+                          void* tphi__);
+
+void
+apply_veff_vtau_gpu_double(int nr__, int num_components__, void const* veff__, void const* vtau__, void* phi__,
+                           void* tphi__);
+
+void
+add_to_hphi_vtau_pw_gpu_float(int num_gvec__, void const* pw_ekin__, void const* phi__, void const* vtau_phi__,
+                              void const* vphi__, void* hphi__);
+
+void
+add_to_hphi_vtau_pw_gpu_double(int num_gvec__, void const* pw_ekin__, void const* phi__, void const* vtau_phi__,
+                               void const* vphi__, void* hphi__);
 
 } // extern C
 #endif
@@ -127,6 +148,58 @@ mul_by_veff_complex_complex_gpu(int nr__, std::complex<T> const* in__, T pref__,
     }
     if (std::is_same<T, double>::value) {
         mul_by_veff_complex_complex_gpu_double(nr__, in__, pref__, vx__, vy__, out__);
+    }
+#else
+    RTE_THROW("not compiled with GPU support");
+#endif
+}
+
+/// Apply the 2x2 effective potential to a spinor wave-function in real space (see the GPU kernel).
+template <typename T>
+inline void
+apply_veff_noncollinear_gpu(int nr__, T const* v_uu__, T const* v_dd__, T const* bx__, T const* by__,
+                            std::complex<T>* phi_u__, std::complex<T>* phi_d__)
+{
+#ifdef SIRIUS_GPU
+    if (std::is_same<T, float>::value) {
+        apply_veff_noncollinear_gpu_float(nr__, v_uu__, v_dd__, bx__, by__, phi_u__, phi_d__);
+    }
+    if (std::is_same<T, double>::value) {
+        apply_veff_noncollinear_gpu_double(nr__, v_uu__, v_dd__, bx__, by__, phi_u__, phi_d__);
+    }
+#else
+    RTE_THROW("not compiled with GPU support");
+#endif
+}
+
+/// Apply the effective and the kinetic potential to a wave-function in real space (see the GPU kernel).
+template <typename T>
+inline void
+apply_veff_vtau_gpu(int nr__, int num_components__, T const* veff__, T const* vtau__, T* phi__, T* tphi__)
+{
+#ifdef SIRIUS_GPU
+    if (std::is_same<T, float>::value) {
+        apply_veff_vtau_gpu_float(nr__, num_components__, veff__, vtau__, phi__, tphi__);
+    }
+    if (std::is_same<T, double>::value) {
+        apply_veff_vtau_gpu_double(nr__, num_components__, veff__, vtau__, phi__, tphi__);
+    }
+#else
+    RTE_THROW("not compiled with GPU support");
+#endif
+}
+
+template <typename T>
+inline void
+add_to_hphi_vtau_pw_gpu(int num_gvec__, T const* pw_ekin__, std::complex<T> const* phi__,
+                        std::complex<T> const* vtau_phi__, std::complex<T> const* vphi__, std::complex<T>* hphi__)
+{
+#ifdef SIRIUS_GPU
+    if (std::is_same<T, float>::value) {
+        add_to_hphi_vtau_pw_gpu_float(num_gvec__, pw_ekin__, phi__, vtau_phi__, vphi__, hphi__);
+    }
+    if (std::is_same<T, double>::value) {
+        add_to_hphi_vtau_pw_gpu_double(num_gvec__, pw_ekin__, phi__, vtau_phi__, vphi__, hphi__);
     }
 #else
     RTE_THROW("not compiled with GPU support");
@@ -233,11 +306,20 @@ class Local_operator
 
     /// Diagonal spin potentials and, for spinors, the x and y parts of dE_xc/dtau.
     std::array<std::unique_ptr<Smooth_periodic_function<T>>, 4> vtau_vec_;
+    /// Diagonal spin potentials V(r) +/- B_z(r) + 1/4 Laplacian of v_tau(r).
+    /** With T = -1/2 nabla^2, the scalar generalized Kohn-Sham term can be written without gradients:
+     *    -1/2 div(v_tau grad(phi)) = T(1/2 v_tau phi) + 1/2 v_tau (T phi) + 1/4 (nabla^2 v_tau) phi
+     *  The Laplacian is merged with the effective potential, such that the full local operator needs two backward and
+     *  two forward transforms. This is exact on the coarse grid because v_tau is restricted to the coarse G-vectors. */
+    std::array<std::unique_ptr<Smooth_periodic_function<T>>, 2> veff_vtau_vec_;
     /// Zero for LDA/GGA. Used in the PW Davidson diagonal preconditioner.
     std::array<T, 2> vtau0_{};
 
     /// Temporary array to store [V*phi](G)
     mdarray<std::complex<T>, 1> vphi_;
+
+    /// Temporary array to store [T*phi](G) and [1/2*v_tau*phi](G); allocated only if v_tau is present.
+    mdarray<std::complex<T>, 1> vtau_phi_;
 
     /// Temporary array to store psi_{up}(r).
     /** The size of the array is equal to the size of FFT buffer. */

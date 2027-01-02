@@ -121,8 +121,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
                            (!ctx__.cb().external_xc_points_ || ctx__.cfg().iterative_solver().type() == "exact");
     bool unsupported_lapw =
             ctx__.full_potential() &&
-            (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
-             ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || !ctx__.cb().external_xc_points_ ||
+            (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != device_t::CPU ||
+             ctx__.spfft_coarse<double>().processing_unit() != device_t::CPU || !ctx__.cb().external_xc_points_ ||
              ctx__.cfg().control().use_second_variation() || ctx__.cfg().iterative_solver().type() != "exact" ||
              ctx__.valence_relativity() != relativity_t::none);
     bool spinor = ctx__.num_mag_dims() == 3;

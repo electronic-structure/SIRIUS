@@ -33,15 +33,11 @@ test_fft_complex_impl(cmd_args const& args, device_t fft_pu__)
 
     fft::Gvec_fft gvp(gvec, Communicator::world(), Communicator::self());
 
-    fft::spfft_grid_type<T> spfft_grid(fft_grid[0], fft_grid[1], fft_grid[2], gvp.zcol_count(), spl_z.local_size(),
-                                       SPFFT_PU_HOST, -1, Communicator::world().native(), SPFFT_EXCH_DEFAULT);
-
-    const auto fft_type = gvec.reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
+    const auto fft_type = gvec.reduced() ? fft::transform_t::r2c : fft::transform_t::c2c;
 
     auto const& gv = gvp.gvec_array();
-    fft::spfft_transform_type<T> spfft(spfft_grid.create_transform(SPFFT_PU_HOST, fft_type, fft_grid[0], fft_grid[1],
-                                                                   fft_grid[2], spl_z.local_size(), gvp.count(),
-                                                                   SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host)));
+    fft::spfft_transform_type<T> spfft(device_t::CPU, fft_type, fft_grid[0], fft_grid[1], fft_grid[2],
+                                       spl_z.local_size(), gvp.count(), gv.at(memory_t::host), Communicator::world());
 
     mdarray<std::complex<T>, 1> f({gvp.count()});
     for (int ig = 0; ig < gvp.count(); ig++) {
@@ -50,7 +46,7 @@ test_fft_complex_impl(cmd_args const& args, device_t fft_pu__)
     mdarray<std::complex<T>, 1> g({gvp.count()});
 
     spfft.backward(reinterpret_cast<T const*>(&f[0]), spfft.processing_unit());
-    spfft.forward(spfft.processing_unit(), reinterpret_cast<T*>(&g[0]), SPFFT_FULL_SCALING);
+    spfft.forward(spfft.processing_unit(), reinterpret_cast<T*>(&g[0]), spfft::ScalingType::Full);
 
     double diff{0};
     for (int ig = 0; ig < gvp.count(); ig++) {

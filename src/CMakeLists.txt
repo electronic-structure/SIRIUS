@@ -103,7 +103,7 @@ set(_SOURCES
 
   # create library with .cpp, .cu and .f90 sources
 add_library(sirius_cxx "${_SOURCES};${_CUSOURCES};")
-target_compile_features(sirius_cxx PUBLIC cxx_std_17)
+target_compile_features(sirius_cxx PUBLIC cxx_std_20)
 target_compile_features(sirius_cxx PUBLIC c_std_99)
 target_compile_features(sirius_cxx PUBLIC cuda_std_17)
 set_target_properties(sirius_cxx PROPERTIES
@@ -135,6 +135,7 @@ target_link_libraries(sirius_cxx PUBLIC
   $<TARGET_NAME_IF_EXISTS:nlcglib::nlcglib>
   $<TARGET_NAME_IF_EXISTS:kokkos::kokkos>
   SpFFT::spfft
+  SpFFT::mpi
   SPLA::spla
   GSL::gsl
   $<$<BOOL:${SIRIUS_USE_DFTD3}>:s-dftd3::s-dftd3>

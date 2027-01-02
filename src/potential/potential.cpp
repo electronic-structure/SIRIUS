@@ -98,8 +98,8 @@ Potential::Potential(Simulation_context& ctx__)
         int invalid{0};
         std::string error;
         try {
-            if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
-                ctx_.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx_.num_mag_dims() == 3 ||
+            if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft<double>().processing_unit() != device_t::CPU ||
+                ctx_.spfft_coarse<double>().processing_unit() != device_t::CPU || ctx_.num_mag_dims() == 3 ||
                 ctx_.so_correction() || ctx_.cfg().parameters().precision_wf() != "fp64" || ctx_.veff_callback() ||
                 ctx_.cfg().parameters().veff_pw_cutoff() > 0) {
                 RTE_THROW("Libxc meta-GGA SCF currently requires CPU scalar/collinear fp64 orbitals");

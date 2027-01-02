@@ -26,11 +26,9 @@ test_kinetic_density(bool gamma__)
     fft::Gvec_fft gvp(gv, comm, mpi::Communicator::self());
     int const n = 12;
     auto spl_z  = fft::split_z_dimension(n, comm);
-    fft::spfft_grid_type<T> grid(n, n, n, gvp.zcol_count(), spl_z.local_size(), SPFFT_PU_HOST, 1, comm.native(),
-                                 SPFFT_EXCH_DEFAULT);
-    fft::spfft_transform_type<T> transform(grid.create_transform(
-            SPFFT_PU_HOST, gamma__ ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C, n, n, n, spl_z.local_size(), gvp.count(),
-            SPFFT_INDEX_TRIPLETS, gvp.gvec_array().at(memory_t::host)));
+    fft::spfft_transform_type<T> transform(device_t::CPU, gamma__ ? fft::transform_t::r2c : fft::transform_t::c2c, n,
+                                           n, n, spl_z.local_size(), gvp.count(), gvp.gvec_array().at(memory_t::host),
+                                           comm, nullptr, 1);
     wf::Kinetic_density_operator<T> op(transform, gvp);
 
     auto coefficient = [&](r3::vector<int> const& g, int shift) -> std::complex<T> {

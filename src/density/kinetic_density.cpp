@@ -111,7 +111,12 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
         result.emplace_back(ctx_.spfft<double>(), ctx_.gvec_fft_sptr());
     }
     int nr = ctx_.spfft_coarse<T>().local_slice_size();
-    std::vector<T> tau(nr);
+    bool gpu = ctx_.spfft_coarse<T>().processing_unit() == device_t::GPU;
+    /* accumulated on the processing unit of the FFT */
+    mdarray<T, 1> tau({nr}, get_memory_pool(memory_t::host), mdarray_label("tau"));
+    if (gpu && !spinor) {
+        tau.allocate(get_memory_pool(memory_t::device));
+    }
     for (auto it : ks__.spl_num_kpoints()) {
         auto kp = ks__.get<T>(it.i);
         wf::Kinetic_density_operator<T> op(kp->spfft_transform(), *kp->gkvec_fft_sptr());
@@ -139,6 +144,9 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             }
             continue;
         }
+        /* redistributed wave-functions are taken from the host memory */
+        auto wf_mem = (gpu && kp->gkvec_fft_sptr()->comm_ortho_fft().size() == 1) ? memory_t::device : memory_t::host;
+        auto mg     = kp->spinor_wave_functions().memory_guard(wf_mem, wf::copy_to::device);
         for (int ispn = 0; ispn < ctx_.num_spins(); ispn++) {
             int nbnd = kp->num_occupied_bands(ispn);
             if (nbnd == 0) {
@@ -146,14 +154,16 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             }
             wf::Wave_functions_fft<T> psi(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(ispn),
                                           wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
-            if (psi.on_device()) {
-                psi.copy_to(memory_t::host);
-            }
-            std::fill(tau.begin(), tau.end(), T(0));
+            auto psi_mem = psi.on_device() ? memory_t::device : memory_t::host;
+            auto tau_mem = gpu ? memory_t::device : memory_t::host;
+            tau.zero(tau_mem);
             for (int ib = 0; ib < psi.num_wf_local(); ib++) {
                 auto band = psi.spl_num_wf().global_index(ib);
                 T weight  = kp->weight() * kp->band_occupancy(band, ispn) / unit_cell_.omega();
-                op.add_density(weight, psi.at(memory_t::host, 0, wf::band_index(ib)), tau.data());
+                op.add_density(weight, psi.at(psi_mem, 0, wf::band_index(ib)), tau.at(tau_mem), psi_mem);
+            }
+            if (gpu) {
+                tau.copy_to(memory_t::host);
             }
             for (int ir = 0; ir < nr; ir++) {
                 coarse[ispn].value(ir) += tau[ir];

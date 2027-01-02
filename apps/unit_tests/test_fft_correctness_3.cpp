@@ -35,19 +35,14 @@ test_fft_impl(cmd_args const& args, device_t fft_pu__)
     fft::Gvec gvec_r(M, cutoff, Communicator::world(), true);
     fft::Gvec_fft gvp_r(gvec_r, Communicator::world(), Communicator::self());
 
-    fft::spfft_grid_type<T> spfft_grid(fft_grid[0], fft_grid[1], fft_grid[2],
-                                       std::max(gvp.zcol_count(), gvp_r.zcol_count()), spl_z.local_size(),
-                                       SPFFT_PU_HOST, -1, Communicator::world().native(), SPFFT_EXCH_DEFAULT);
-
     auto const& gv = gvp.gvec_array();
-    fft::spfft_transform_type<T> spfft(
-            spfft_grid.create_transform(SPFFT_PU_HOST, SPFFT_TRANS_C2C, fft_grid[0], fft_grid[1], fft_grid[2],
-                                        spl_z.local_size(), gvp.count(), SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host)));
+    fft::spfft_transform_type<T> spfft(device_t::CPU, fft::transform_t::c2c, fft_grid[0], fft_grid[1], fft_grid[2],
+                                       spl_z.local_size(), gvp.count(), gv.at(memory_t::host), Communicator::world());
 
     auto const& gv_r = gvp_r.gvec_array();
-    fft::spfft_transform_type<T> spfft_r(spfft_grid.create_transform(
-            SPFFT_PU_HOST, SPFFT_TRANS_R2C, fft_grid[0], fft_grid[1], fft_grid[2], spl_z.local_size(), gvp_r.count(),
-            SPFFT_INDEX_TRIPLETS, gv_r.at(memory_t::host)));
+    fft::spfft_transform_type<T> spfft_r(device_t::CPU, fft::transform_t::r2c, fft_grid[0], fft_grid[1], fft_grid[2],
+                                         spl_z.local_size(), gvp_r.count(), gv_r.at(memory_t::host),
+                                         Communicator::world());
 
     /* the test is doing the following:
      * 1. create PW coefficients of the real function
@@ -80,7 +75,7 @@ test_fft_impl(cmd_args const& args, device_t fft_pu__)
     fft::spfft_input(spfft, g_rg.at(memory_t::host));
     /* tranform to reciprocal space */
     mdarray<std::complex<T>, 1> g({gvp.count()});
-    spfft.forward(spfft.processing_unit(), reinterpret_cast<T*>(&g[0]), SPFFT_FULL_SCALING);
+    spfft.forward(spfft.processing_unit(), reinterpret_cast<T*>(&g[0]), spfft::ScalingType::Full);
 
     mdarray<std::complex<T>, 1> f_glob({gvec_r.num_gvec()});
     gvp_r.gather_pw_global(&f[0], &f_glob[0]);

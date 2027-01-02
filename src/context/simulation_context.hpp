@@ -199,23 +199,21 @@ class Simulation_context : public Simulation_parameters
     /// Fine-grained FFT for density and potential.
     /** This is the FFT driver to transform periodic functions such as density and potential on the fine-grained
      *  FFT grid. The transformation is parallel. */
-    std::unique_ptr<spfft::Transform> spfft_transform_;
-    /// SpFFT grid object.
-    std::unique_ptr<spfft::Grid> spfft_grid_;
+    std::unique_ptr<fft::Transform<double>> spfft_transform_;
 #if defined(SIRIUS_USE_FP32)
-    std::unique_ptr<spfft::TransformFloat> spfft_transform_float_;
-    std::unique_ptr<spfft::GridFloat> spfft_grid_float_;
+    std::unique_ptr<fft::Transform<float>> spfft_transform_float_;
 #endif
 
     /// Grid descriptor for the coarse-grained FFT transform.
     fft::Grid fft_coarse_grid_;
 
     /// Coarse-grained FFT for application of local potential and density summation.
-    std::unique_ptr<spfft::Transform> spfft_transform_coarse_;
-    std::unique_ptr<spfft::Grid> spfft_grid_coarse_;
+    std::unique_ptr<fft::Transform<double>> spfft_transform_coarse_;
+    /// Space-domain buffer of the coarse-grained FFT, shared with the transforms of the k-points.
+    std::shared_ptr<fft::Space_domain_buffer<double>> spfft_grid_coarse_;
 #if defined(SIRIUS_USE_FP32)
-    std::unique_ptr<spfft::TransformFloat> spfft_transform_coarse_float_;
-    std::unique_ptr<spfft::GridFloat> spfft_grid_coarse_float_;
+    std::unique_ptr<fft::Transform<float>> spfft_transform_coarse_float_;
+    std::shared_ptr<fft::Space_domain_buffer<float>> spfft_grid_coarse_float_;
 #endif
 
     /// G-vectors within the Gmax cutoff.
@@ -478,7 +476,7 @@ class Simulation_context : public Simulation_parameters
     }
 
     /// Communicator of the dense FFT grid.
-    /** This communicator is passed to the spfft::Transform constructor. */
+    /** This communicator is passed to the fft::Transform constructor. */
     auto const&
     comm_fft() const
     {
@@ -493,7 +491,7 @@ class Simulation_context : public Simulation_parameters
     }
 
     /// Communicator of the coarse FFT grid.
-    /** This communicator is passed to the spfft::Transform constructor. */
+    /** This communicator is passed to the fft::Transform constructor. */
     auto const&
     comm_fft_coarse() const
     {
@@ -660,8 +658,9 @@ class Simulation_context : public Simulation_parameters
         cfg().settings().fft_grid_size(fft_grid_size__);
     }
 
+    /// Space-domain buffer of the coarse-grained FFT.
     template <typename T>
-    fft::spfft_grid_type<T>&
+    std::shared_ptr<fft::spfft_grid_type<T>>
     spfft_grid_coarse();
 
     template <typename T>

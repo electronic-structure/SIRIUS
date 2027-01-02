@@ -831,7 +831,7 @@ Hamiltonian0<T>::generate_pw_coefs(Potential const& potential__)
     mdarray<std::complex<T>, 1> fpw_fft({gv_count});
 
     auto get_fft_result = [&](std::complex<T>* ptr) {
-        fft.forward(SPFFT_PU_HOST, reinterpret_cast<T*>(&fpw_fft[0]), SPFFT_FULL_SCALING);
+        fft.forward(device_t::CPU, reinterpret_cast<T*>(&fpw_fft[0]), spfft::ScalingType::Full);
         ctx_.gvec_fft().gather_pw_global(&fpw_fft[0], ptr);
     };
 

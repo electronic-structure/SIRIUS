@@ -38,17 +38,13 @@ test_fft_impl(cmd_args const& args, device_t pu__)
 
     fft::Gvec_fft gvp(gvec, mpi::Communicator::world(), mpi::Communicator::self());
 
-    auto spfft_pu = (pu__ == device_t::CPU) ? SPFFT_PU_HOST : SPFFT_PU_GPU;
+    auto spfft_pu = pu__;
 
-    fft::spfft_grid_type<T> spfft_grid(fft_grid[0], fft_grid[1], fft_grid[2], gvp.zcol_count(), spl_z.local_size(),
-                                       spfft_pu, -1, mpi::Communicator::world().native(), SPFFT_EXCH_DEFAULT);
-
-    const auto fft_type = SPFFT_TRANS_C2C;
+    const auto fft_type = fft::transform_t::c2c;
 
     auto const& gv = gvp.gvec_array();
-    fft::spfft_transform_type<T> spfft(spfft_grid.create_transform(spfft_pu, fft_type, fft_grid[0], fft_grid[1],
-                                                                   fft_grid[2], spl_z.local_size(), gvp.count(),
-                                                                   SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host)));
+    fft::spfft_transform_type<T> spfft(spfft_pu, fft_type, fft_grid[0], fft_grid[1], fft_grid[2], spl_z.local_size(),
+                                       gvp.count(), gv.at(memory_t::host), mpi::Communicator::world());
 
     mdarray<std::complex<T>, 1> f({gvec.num_gvec()});
     if (pu__ == device_t::GPU) {
@@ -72,9 +68,9 @@ test_fft_impl(cmd_args const& args, device_t pu__)
         f[ig] = 1.0;
         /* load local set of PW coefficients */
         gvp.scatter_pw_global(&f[0], &ftmp[0]);
-        spfft.backward(reinterpret_cast<T const*>(&ftmp[0]), SPFFT_PU_HOST);
+        spfft.backward(reinterpret_cast<T const*>(&ftmp[0]), device_t::CPU);
 
-        auto ptr = reinterpret_cast<std::complex<T>*>(spfft.space_domain_data(SPFFT_PU_HOST));
+        auto ptr = reinterpret_cast<std::complex<T>*>(spfft.space_domain_data(device_t::CPU));
 
         double diff{0};
         /* loop over 3D array (real space) */

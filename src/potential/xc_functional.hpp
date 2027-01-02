@@ -19,7 +19,7 @@
 #include "core/r3/r3.hpp"
 #include "xc_functional_base.hpp"
 #include "core/mpi/communicator.hpp"
-#include <spfft/transform.hpp>
+#include "core/fft/fft.hpp"
 #if defined(SIRIUS_USE_VDWXC)
 #include <vdwxc.h>
 #include <vdwxc_mpi.h>
@@ -52,11 +52,11 @@ class XC_functional : public XC_functional_base
     operator=(const XC_functional& src) = delete;
 
     void
-    create_handler(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__);
+    create_handler(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__);
 
   public:
     /* we need the context because libvdwxc asks for lattice vectors and fft parameters */
-    XC_functional(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__,
+    XC_functional(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__,
                   const std::string libxc_name__, const double weight__, int num_spins__);
 
     XC_functional(XC_functional&& src__);
@@ -73,7 +73,7 @@ class XC_functional : public XC_functional_base
     is_vdw() const;
 
     void
-    vdw_update_unit_cell(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__);
+    vdw_update_unit_cell(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__);
 
     int
     kind() const;
@@ -108,7 +108,7 @@ class XC_functional : public XC_functional_base
 // Implementation
 //=============================================================================
 
-inline XC_functional::XC_functional(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__,
+inline XC_functional::XC_functional(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__,
                                     const std::string libxc_name__, const double weight__, int num_spins__)
     : XC_functional_base(libxc_name__, weight__, num_spins__)
 {
@@ -243,7 +243,7 @@ XC_functional::is_vdw() const
 }
 
 inline void
-XC_functional::vdw_update_unit_cell(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__)
+XC_functional::vdw_update_unit_cell(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__)
 {
 #ifdef SIRIUS_USE_VDWXC
     if (is_vdw()) {
@@ -380,7 +380,7 @@ XC_functional::vdw_calculate_stress_gradient(const std::array<double, 9>& stress
 #endif
 
 inline void
-XC_functional::create_handler(spfft::Transform const& fft__, r3::matrix<double> const& lattice_vectors__)
+XC_functional::create_handler(fft::Transform<double> const& fft__, r3::matrix<double> const& lattice_vectors__)
 {
 #if defined(SIRIUS_USE_VDWXC)
     if (num_spins_ == 1) {

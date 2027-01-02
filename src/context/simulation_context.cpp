@@ -34,74 +34,74 @@
 namespace sirius {
 
 template <>
-spfft::Transform&
+fft::Transform<double>&
 Simulation_context::spfft<double>()
 {
     return *spfft_transform_;
 }
 
 template <>
-spfft::Transform const&
+fft::Transform<double> const&
 Simulation_context::spfft<double>() const
 {
     return *spfft_transform_;
 }
 
 template <>
-spfft::Transform&
+fft::Transform<double>&
 Simulation_context::spfft_coarse<double>()
 {
     return *spfft_transform_coarse_;
 }
 
 template <>
-spfft::Transform const&
+fft::Transform<double> const&
 Simulation_context::spfft_coarse<double>() const
 {
     return *spfft_transform_coarse_;
 }
 
 template <>
-spfft::Grid&
+std::shared_ptr<fft::Space_domain_buffer<double>>
 Simulation_context::spfft_grid_coarse<double>()
 {
-    return *spfft_grid_coarse_;
+    return spfft_grid_coarse_;
 }
 
 #if defined(SIRIUS_USE_FP32)
 template <>
-spfft::TransformFloat&
+fft::Transform<float>&
 Simulation_context::spfft<float>()
 {
     return *spfft_transform_float_;
 }
 
 template <>
-spfft::TransformFloat const&
+fft::Transform<float> const&
 Simulation_context::spfft<float>() const
 {
     return *spfft_transform_float_;
 }
 
 template <>
-spfft::TransformFloat&
+fft::Transform<float>&
 Simulation_context::spfft_coarse<float>()
 {
     return *spfft_transform_coarse_float_;
 }
 
 template <>
-spfft::TransformFloat const&
+fft::Transform<float> const&
 Simulation_context::spfft_coarse<float>() const
 {
     return *spfft_transform_coarse_float_;
 }
 
 template <>
-spfft::GridFloat&
+std::shared_ptr<fft::Space_domain_buffer<float>>
 Simulation_context::spfft_grid_coarse<float>()
 {
-    return *spfft_grid_coarse_float_;
+    return spfft_grid_coarse_float_;
 }
 #endif
 
@@ -995,7 +995,7 @@ Simulation_context::update()
     /* get new reciprocal vector */
     auto rlv = unit_cell().reciprocal_lattice_vectors();
 
-    auto spfft_pu = this->processing_unit() == device_t::CPU ? SPFFT_PU_HOST : SPFFT_PU_GPU;
+    auto spfft_pu = this->processing_unit();
 
     /* create a list of G-vectors for corase FFT grid; this is done only once,
        the next time only reciprocal lattice of the G-vectors is updated */
@@ -1008,28 +1008,29 @@ Simulation_context::update()
 
         auto spl_z = fft::split_z_dimension(fft_coarse_grid_[2], comm_fft_coarse());
 
-        /* create spfft buffer for coarse transform */
-        spfft_grid_coarse_ = std::make_unique<spfft::Grid>(
-                fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
-                spl_z.local_size(), spfft_pu, -1, comm_fft_coarse().native(), SPFFT_EXCH_DEFAULT);
+        /* create space-domain buffer for coarse transforms; it is shared with the k-point transforms */
+        size_t buf_size_coarse = static_cast<size_t>(fft_coarse_grid_[0]) * fft_coarse_grid_[1] * spl_z.local_size();
+        spfft_grid_coarse_ =
+                std::make_shared<fft::Space_domain_buffer<double>>(buf_size_coarse, spfft_pu == device_t::GPU);
 #ifdef SIRIUS_USE_FP32
-        spfft_grid_coarse_float_ = std::make_unique<spfft::GridFloat>(
-                fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2], gvec_coarse_fft_->zcol_count(),
-                spl_z.local_size(), spfft_pu, -1, comm_fft_coarse().native(), SPFFT_EXCH_DEFAULT);
+        spfft_grid_coarse_float_ =
+                std::make_shared<fft::Space_domain_buffer<float>>(buf_size_coarse, spfft_pu == device_t::GPU);
 #endif
         /* create spfft transformations */
-        const auto fft_type_coarse = gvec_coarse().reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
+        const auto fft_type_coarse = gvec_coarse().reduced() ? fft::transform_t::r2c : fft::transform_t::c2c;
 
         auto const& gv = gvec_coarse_fft_->gvec_array();
 
         /* create actual transform object */
-        spfft_transform_coarse_.reset(new spfft::Transform(spfft_grid_coarse_->create_transform(
+        spfft_transform_coarse_ = std::make_unique<fft::Transform<double>>(
                 spfft_pu, fft_type_coarse, fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2],
-                spl_z.local_size(), gvec_coarse_fft_->count(), SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host))));
+                spl_z.local_size(), gvec_coarse_fft_->count(), gv.at(memory_t::host), comm_fft_coarse(),
+                spfft_grid_coarse_);
 #ifdef SIRIUS_USE_FP32
-        spfft_transform_coarse_float_.reset(new spfft::TransformFloat(spfft_grid_coarse_float_->create_transform(
+        spfft_transform_coarse_float_ = std::make_unique<fft::Transform<float>>(
                 spfft_pu, fft_type_coarse, fft_coarse_grid_[0], fft_coarse_grid_[1], fft_coarse_grid_[2],
-                spl_z.local_size(), gvec_coarse_fft_->count(), SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host))));
+                spl_z.local_size(), gvec_coarse_fft_->count(), gv.at(memory_t::host), comm_fft_coarse(),
+                spfft_grid_coarse_float_);
 #endif
     } else {
         gvec_coarse_->lattice_vectors(rlv);
@@ -1042,26 +1043,18 @@ Simulation_context::update()
 
         auto spl_z = fft::split_z_dimension(fft_grid_[2], comm_fft());
 
-        /* create spfft buffer for fine-grained transform */
-        spfft_grid_ = std::unique_ptr<spfft::Grid>(
-                new spfft::Grid(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(), spl_z.local_size(),
-                                spfft_pu, -1, comm_fft().native(), SPFFT_EXCH_DEFAULT));
-#if defined(SIRIUS_USE_FP32)
-        spfft_grid_float_ = std::unique_ptr<spfft::GridFloat>(
-                new spfft::GridFloat(fft_grid_[0], fft_grid_[1], fft_grid_[2], gvec_fft_->zcol_count(),
-                                     spl_z.local_size(), spfft_pu, -1, comm_fft().native(), SPFFT_EXCH_DEFAULT));
-#endif
-        const auto fft_type = gvec().reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
+        const auto fft_type = gvec().reduced() ? fft::transform_t::r2c : fft::transform_t::c2c;
 
         auto const& gv = gvec_fft_->gvec_array();
 
-        spfft_transform_.reset(new spfft::Transform(spfft_grid_->create_transform(
+        /* create fine-grained transforms */
+        spfft_transform_ = std::make_unique<fft::Transform<double>>(
                 spfft_pu, fft_type, fft_grid_[0], fft_grid_[1], fft_grid_[2], spl_z.local_size(), gvec_fft_->count(),
-                SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host))));
+                gv.at(memory_t::host), comm_fft());
 #if defined(SIRIUS_USE_FP32)
-        spfft_transform_float_.reset(new spfft::TransformFloat(spfft_grid_float_->create_transform(
+        spfft_transform_float_ = std::make_unique<fft::Transform<float>>(
                 spfft_pu, fft_type, fft_grid_[0], fft_grid_[1], fft_grid_[2], spl_z.local_size(), gvec_fft_->count(),
-                SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host))));
+                gv.at(memory_t::host), comm_fft());
 #endif
 
         /* copy G-vectors to GPU; this is done once because Miller indices of G-vectors

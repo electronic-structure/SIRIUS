@@ -76,24 +76,19 @@ test2()
      * of the FFT buffer */
     auto spl_z = split_z_dimension(dims[2], mpi::Communicator::world());
 
-    /* create SpFFT grid object */
-    spfft_grid_type<double> spfft_grid(dims[0], dims[1], dims[2], gvp.zcol_count(), spl_z.local_size(), SPFFT_PU_HOST,
-                                       -1, mpi::Communicator::world().native(), SPFFT_EXCH_DEFAULT);
-
     auto const& gv = gvp.gvec_array();
     /* create SpFFT transformation object */
-    spfft_transform_type<double> spfft(spfft_grid.create_transform(SPFFT_PU_HOST, SPFFT_TRANS_C2C, dims[0], dims[1],
-                                                                   dims[2], spl_z.local_size(), gvp.count(),
-                                                                   SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host)));
+    spfft_transform_type<double> spfft(device_t::CPU, transform_t::c2c, dims[0], dims[1], dims[2], spl_z.local_size(),
+                                       gvp.count(), gv.at(memory_t::host), mpi::Communicator::world());
 
     /* create data buffer with local number of G-vectors
        and fill with random numbers */
     mdarray<std::complex<double>, 1> f({gvp.count()});
     f = [](int64_t) { return random<std::complex<double>>(); };
     /* transform to real space */
-    spfft.backward(reinterpret_cast<double const*>(&f[0]), SPFFT_PU_HOST);
+    spfft.backward(&f[0], device_t::CPU);
     /* get real space data pointer */
-    auto ptr = reinterpret_cast<std::complex<double>*>(spfft.space_domain_data(SPFFT_PU_HOST));
+    auto ptr = reinterpret_cast<std::complex<double>*>(spfft.space_domain_data(device_t::CPU));
     /* now the fft buffer contains the real space values */
     for (int j0 = 0; j0 < dims[0]; j0++) {
         for (int j1 = 0; j1 < dims[1]; j1++) {

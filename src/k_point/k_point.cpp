@@ -339,14 +339,13 @@ K_point<T>::generate_gkvec(double gk_cutoff__)
     gkvec_partition_ =
             std::make_shared<fft::Gvec_fft>(this->gkvec(), ctx_.comm_fft_coarse(), ctx_.comm_band_ortho_fft_coarse());
 
-    const auto fft_type = gkvec_->reduced() ? SPFFT_TRANS_R2C : SPFFT_TRANS_C2C;
-    const auto spfft_pu = ctx_.processing_unit() == device_t::CPU ? SPFFT_PU_HOST : SPFFT_PU_GPU;
+    const auto fft_type = gkvec_->reduced() ? fft::transform_t::r2c : fft::transform_t::c2c;
     auto const& gv      = gkvec_partition_->gvec_array();
-    /* create transformation */
-    spfft_transform_.reset(new fft::spfft_transform_type<T>(ctx_.spfft_grid_coarse<T>().create_transform(
-            spfft_pu, fft_type, ctx_.fft_coarse_grid()[0], ctx_.fft_coarse_grid()[1], ctx_.fft_coarse_grid()[2],
-            ctx_.spfft_coarse<double>().local_z_length(), gkvec_partition_->count(), SPFFT_INDEX_TRIPLETS,
-            gv.at(memory_t::host))));
+    /* create transformation; the space-domain buffer is shared with the coarse-grained transform */
+    spfft_transform_ = std::make_unique<fft::spfft_transform_type<T>>(
+            ctx_.processing_unit(), fft_type, ctx_.fft_coarse_grid()[0], ctx_.fft_coarse_grid()[1],
+            ctx_.fft_coarse_grid()[2], ctx_.spfft_coarse<double>().local_z_length(), gkvec_partition_->count(),
+            gv.at(memory_t::host), ctx_.comm_fft_coarse(), ctx_.spfft_grid_coarse<T>());
 
     splindex_block_cyclic<> spl_ngk_row(num_gkvec(), n_blocks(num_ranks_row_), block_id(rank_row_),
                                         ctx_.cyclic_block_size());

@@ -75,7 +75,8 @@ struct step_function_t
  */
 inline auto
 init_step_function(Unit_cell const& uc__, fft::Gvec const& gv__, fft::Gvec_fft const& gvec_fft__,
-                   mdarray<std::complex<double>, 2> const& phase_factors_t__, fft::spfft_transform_type<double> spfft__)
+                   mdarray<std::complex<double>, 2> const& phase_factors_t__,
+                   fft::spfft_transform_type<double>& spfft__)
 {
     auto v = make_periodic_function<false>(uc__, gv__, phase_factors_t__, [&](int iat, double g) {
         auto R = uc__.atom_type(iat).mt_radius();
@@ -94,7 +95,7 @@ init_step_function(Unit_cell const& uc__, fft::Gvec const& gv__, fft::Gvec_fft c
 
         std::vector<std::complex<double>> ftmp(gvec_fft__.count());
         gvec_fft__.scatter_pw_global(&theta.pw[0], &ftmp[0]);
-        spfft__.backward(reinterpret_cast<double const*>(ftmp.data()), SPFFT_PU_HOST);
+        spfft__.backward(reinterpret_cast<double const*>(ftmp.data()), device_t::CPU);
         double* theta_ptr = spfft__.local_slice_size() == 0 ? nullptr : &theta.rg[0];
         fft::spfft_output(spfft__, theta_ptr);
     } catch (...) {

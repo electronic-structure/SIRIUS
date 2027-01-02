@@ -39,28 +39,16 @@ test_vector_calculus(cmd_args const& args__)
     auto spl_z = fft::split_z_dimension(fft_grid[2], mpi::Communicator::world());
 
     /* select the device */
-    auto spfft_pu = SPFFT_PU_HOST; //(pu__ == device_t::CPU) ? SPFFT_PU_HOST : SPFFT_PU_GPU;
-
-    /* create SpFFT grid object */
-    int const maxNumThreads{-1};
-    spfft::Grid spfft_grid(fft_grid[0], fft_grid[1], fft_grid[2], gvp->zcol_count(), spl_z.local_size(), spfft_pu,
-                           maxNumThreads, mpi::Communicator::world().native(), SPFFT_EXCH_DEFAULT);
-
-    // fft::spfft_grid_type<f_type> spfft_grid(fft_grid[0], fft_grid[1], fft_grid[2], gvp->zcol_count(),
-    //         spl_z.local_size(), spfft_pu, maxNumThreads, mpi::Communicator::world().native(), SPFFT_EXCH_DEFAULT);
+    auto spfft_pu = device_t::CPU; // pu__;
 
     /* transform type: complex to real */
-    const auto fft_type = SPFFT_TRANS_R2C;
+    const auto fft_type = fft::transform_t::r2c;
 
     /* G-vector triplets in the FFT storage format */
     auto const& gv = gvp->gvec_array();
     /* create the FFT transform object */
-    auto spfft =
-            spfft_grid.create_transform(spfft_pu, fft_type, fft_grid[0], fft_grid[1], fft_grid[2], spl_z.local_size(),
-                                        gvp->count(), SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host));
-    // fft::spfft_transform_type<f_type> spfft(spfft_grid.create_transform(spfft_pu, fft_type, fft_grid[0], fft_grid[1],
-    //                                                                fft_grid[2], spl_z.local_size(), gvp->count(),
-    //                                                                SPFFT_INDEX_TRIPLETS, gv.at(memory_t::host)));
+    fft::Transform<double> spfft(spfft_pu, fft_type, fft_grid[0], fft_grid[1], fft_grid[2], spl_z.local_size(),
+                                 gvp->count(), gv.at(memory_t::host), mpi::Communicator::world());
 
     int num_points = spfft.local_slice_size();
 
@@ -69,12 +57,12 @@ test_vector_calculus(cmd_args const& args__)
     // mdarray<std::complex<double>, 1> gpw({gvp->count()});
     // mdarray<std::complex<double>, 1> grg({num_points});
 
-    // double* fft_buf = spfft.space_domain_data(SPFFT_PU_HOST);
+    // double* fft_buf = spfft.space_domain_data(device_t::CPU);
 
     // for (int iv = 0; iv < 10; iv++) {
     //     fpw.zero();
     //     fpw(iv) = std::complex<double>(1, 0);
-    //     spfft.backward(reinterpret_cast<double const*>(fpw.at(memory_t::host)), SPFFT_PU_HOST);
+    //     spfft.backward(reinterpret_cast<double const*>(fpw.at(memory_t::host)), device_t::CPU);
     //     fft::spfft_output(spfft, frg.at(memory_t::host));
 
     //    double* ptr = reinterpret_cast<double*>(frg.at(memory_t::host));
@@ -93,7 +81,7 @@ test_vector_calculus(cmd_args const& args__)
     //    //        std::cout << "wrong value after spfft_input" << std::endl;
     //    //    }
     //    //}
-    //    spfft.forward(SPFFT_PU_HOST, reinterpret_cast<double*>(gpw.at(memory_t::host)), SPFFT_FULL_SCALING);
+    //    spfft.forward(device_t::CPU, reinterpret_cast<double*>(gpw.at(memory_t::host)), spfft::ScalingType::Full);
 
     //    double d1{0};
     //    for (int ig = 0; ig < gvec.count(); ig++) {
