@@ -362,6 +362,13 @@ rotate(T c__, T s__, Periodic_function<T>& x__, Periodic_function<T>& y__)
             x__.rg().value(i) = xi * c__ + yi * s__;
             y__.rg().value(i) = xi * (-s__) + yi * c__;
         }
+        #pragma omp for schedule(static) nowait
+        for (int ig = 0; ig < x__.rg().gvec().count(); ++ig) {
+            auto xi                 = x__.rg().f_pw_local(ig);
+            auto yi                 = y__.rg().f_pw_local(ig);
+            x__.rg().f_pw_local(ig) = xi * c__ + yi * s__;
+            y__.rg().f_pw_local(ig) = xi * (-s__) + yi * c__;
+        }
         if (x__.ctx().full_potential()) {
             for (auto it : x__.ctx().unit_cell().spl_num_atoms()) {
                 int ia       = it.i;
