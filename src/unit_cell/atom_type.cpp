@@ -189,6 +189,14 @@ Atom_type::init()
         }
         ae_paw_wfs_array_ = mdarray<double, 2>({num_mt_points(), num_beta_radial_functions()});
         ae_paw_wfs_array_.zero();
+        if (!ae_paw_wfs_rel_.empty() && num_beta_radial_functions() != static_cast<int>(ae_paw_wfs_rel_.size())) {
+            RTE_THROW("wrong number of small components of all-electron wave-functions for PAW");
+        }
+        ae_paw_wfs_rel_array_ = mdarray<double, 2>({num_mt_points(), num_beta_radial_functions()});
+        ae_paw_wfs_rel_array_.zero();
+        for (int i = 0; i < static_cast<int>(ae_paw_wfs_rel_.size()); i++) {
+            std::copy(ae_paw_wfs_rel_[i].begin(), ae_paw_wfs_rel_[i].end(), &ae_paw_wfs_rel_array_(0, i));
+        }
         ps_paw_wfs_array_ = mdarray<double, 2>({num_mt_points(), num_beta_radial_functions()});
         ps_paw_wfs_array_.zero();
 
@@ -710,6 +718,16 @@ Atom_type::read_pseudo_paw(nlohmann::json const& parser)
 
         add_ae_paw_wf({wfc.begin(), wfc.begin() + last});
 
+        /* small component of the ae wave function (optional) */
+        if (parser["pseudo_potential"]["paw_data"].contains("ae_wfc_rel")) {
+            auto rel = parser["pseudo_potential"]["paw_data"]["ae_wfc_rel"][i]["radial_function"]
+                               .get<std::vector<double>>();
+            if (rel.size() != wfc.size()) {
+                RTE_THROW("wrong size of ae_wfc_rel functions for atom type " + symbol_);
+            }
+            add_ae_paw_wf_rel({rel.begin(), rel.begin() + last});
+        }
+
         wfc = parser["pseudo_potential"]["paw_data"]["ps_wfc"][i]["radial_function"].get<std::vector<double>>();
 
         if (static_cast<int>(wfc.size()) > num_mt_points()) {
@@ -1088,6 +1106,22 @@ Atom_type::read_pseudo_paw(pugi::xml_node const& upf)
 
         add_ae_paw_wf(std::vector<double>(wfc.begin(), wfc.begin() + cutoff_radius_index));
 
+        /* read small component of the ae wave function (fully relativistic files) */
+        wstr     = "PP_AEWFC_REL." + std::to_string(i + 1);
+        wfc_node = upf.child("PP_FULL_WFC").child(wstr.data());
+        if (wfc_node) {
+            wfc = vec_from_str<double>(wfc_node.child_value());
+            if (static_cast<int>(wfc.size()) > num_mt_points()) {
+                std::stringstream s;
+                s << "wrong size of ae_wfc_rel functions for atom type " << symbol_ << " (label: " << label_ << ")"
+                  << std::endl
+                  << "size of ae_wfc_rel radial functions in the file: " << wfc.size() << std::endl
+                  << "radial grid size: " << num_mt_points();
+                RTE_THROW(s);
+            }
+            add_ae_paw_wf_rel(std::vector<double>(wfc.begin(), wfc.begin() + cutoff_radius_index));
+        }
+
         wstr     = "PP_PSWFC." + std::to_string(i + 1);
         wfc_node = upf.child("PP_FULL_WFC").child(wstr.data());
         wfc      = vec_from_str<double>(wfc_node.child_value());
@@ -1427,6 +1461,14 @@ Atom_type::serialize() const
             auto o               = nlohmann::json::object();
             o["radial_function"] = e;
             paw["ae_wfc"].push_back(o);
+        }
+        if (!ae_paw_wfs_rel_.empty()) {
+            paw["ae_wfc_rel"] = nlohmann::json::array();
+            for (auto& e : ae_paw_wfs_rel_) {
+                auto o               = nlohmann::json::object();
+                o["radial_function"] = e;
+                paw["ae_wfc_rel"].push_back(o);
+            }
         }
         paw["ps_wfc"] = nlohmann::json::array();
         for (auto& e : ps_paw_wfs_) {

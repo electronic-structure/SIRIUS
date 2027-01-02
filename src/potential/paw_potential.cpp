@@ -259,6 +259,7 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
     auto& atom_type = atom.type();
 
     auto& paw_ae_wfs = atom_type.ae_paw_wfs_array();
+    auto& paw_ae_rel = atom_type.ae_paw_wfs_rel_array();
     auto& paw_ps_wfs = atom_type.ps_paw_wfs_array();
 
     /* get lm size for density */
@@ -291,6 +292,10 @@ Potential::calc_PAW_local_Dij(typename atom_index_t::global ia__, mdarray<double
                     /* fill array */
                     for (int irad = 0; irad < rgrid.num_points(); irad++) {
                         double ae_part = paw_ae_wfs(irad, irb1) * paw_ae_wfs(irad, irb2);
+                        /* as in the density, the small component enters the charge only */
+                        if (imagn == 0) {
+                            ae_part += paw_ae_rel(irad, irb1) * paw_ae_rel(irad, irb2);
+                        }
                         double ps_part = paw_ps_wfs(irad, irb1) * paw_ps_wfs(irad, irb2) +
                                          atom_type.q_radial_function(irb1, irb2, l_by_lm[lm3])(irad);
 
