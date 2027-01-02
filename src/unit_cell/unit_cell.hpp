@@ -161,6 +161,12 @@ class Unit_cell
     void
     add_atom(const std::string label, r3::vector<double> position, r3::vector<double> vector_field);
 
+    /// Common axis of the starting magnetic moments (Cartesian x, y, z).
+    /** Return a unit vector if all non-zero starting moments are parallel or antiparallel to each other, and a zero
+     *  vector otherwise, also without starting moments. */
+    r3::vector<double>
+    magnetization_axis() const;
+
     /// Add new atom without vector field to the list of atom types.
     void
     add_atom(const std::string label, r3::vector<double> position)
