@@ -141,6 +141,14 @@ lapw_radial_basis_t::find_enu()
 int
 lapw_radial_basis_t::generate_aw_radial_functions()
 {
+    return generate_aw(radial_functions_, surface_derivatives_);
+}
+
+int
+lapw_radial_basis_t::generate_aw(mdarray<double, 3>& rf, mdarray<double, 2>& sd, radial_response_t* dr,
+                                 std::vector<double> const* dv, decltype(lapw_point_core_t::states) const* dcore,
+                                 enu_directions_t const* directions) const
+{
     int nmtp = atom_type_.num_mt_points();
 
     Radial_solver solver(atom_type_.zn(), spherical_potential_, atom_type_.radial_grid());
@@ -166,16 +174,33 @@ lapw_radial_basis_t::generate_aw_radial_functions()
 
             try {
                 /* integrate radial equation forward and find radial solution */
-                auto result = solver.solve(rel_, rsd.dme, rsd.l, rsd.enu + enu_shift);
-                if (point_core_) {
-                    point_core_->project(rsd.l, atom_type_.radial_grid(), result);
+                radial_solver_result_t result;
+                if (dr) {
+                    auto const& direction = rsd.auto_enu ? directions->at({rsd.n, rsd.l}) : *dv;
+                    auto [f, df] = solver.solve_potential_response(rsd.dme, rsd.l, rsd.enu + enu_shift, direction);
+                    if (point_core_) {
+                        point_core_->project_response(rsd.l, atom_type_.radial_grid(), f, df, *dcore);
+                    }
+                    result = std::move(f);
+                    for (int ir = 0; ir < nmtp; ++ir) {
+                        dr->radial(ir, idxrf, 0) = df.p[ir];
+                        dr->radial(ir, idxrf, 1) = df.rdudr[ir];
+                    }
+                    for (int i : {0, 1, 2}) {
+                        dr->surface(i, idxrf) = df.uderiv[i];
+                    }
+                } else {
+                    result = solver.solve(rel_, rsd.dme, rsd.l, rsd.enu + enu_shift);
+                    if (point_core_) {
+                        point_core_->project(rsd.l, atom_type_.radial_grid(), result);
+                    }
                 }
                 for (int ir = 0; ir < nmtp; ir++) {
-                    radial_functions_(ir, idxrf, 0) = result.p[ir];
-                    radial_functions_(ir, idxrf, 1) = result.rdudr[ir];
+                    rf(ir, idxrf, 0) = result.p[ir];
+                    rf(ir, idxrf, 1) = result.rdudr[ir];
                 }
                 for (int i : {0, 1, 2}) {
-                    surface_derivatives_(i, idxrf) = result.uderiv[i];
+                    sd(i, idxrf) = result.uderiv[i];
                 }
             } catch (std::exception const& e) {
                 r.success = false;
@@ -189,24 +214,39 @@ lapw_radial_basis_t::generate_aw_radial_functions()
                 auto idxrf1 = atom_type_.indexr().index_of(angular_momentum(l), order1);
 
                 for (int ir = 0; ir < nmtp; ir++) {
-                    s(ir) = radial_functions_(ir, idxrf, 0) * radial_functions_(ir, idxrf1, 0);
+                    s(ir) = rf(ir, idxrf, 0) * rf(ir, idxrf1, 0);
                 }
 
                 /* <u_{\nu'}|u_{\nu}> */
                 double ovlp = s.interpolate().integrate(0);
+                if (dr) {
+                    for (int ir = 0; ir < nmtp; ++ir) {
+                        s(ir) = dr->radial(ir, idxrf, 0) * rf(ir, idxrf1, 0) +
+                                rf(ir, idxrf, 0) * dr->radial(ir, idxrf1, 0);
+                    }
+                    double dovlp = s.interpolate().integrate(0);
+                    for (int q : {0, 1}) {
+                        for (int ir = 0; ir < nmtp; ++ir) {
+                            dr->radial(ir, idxrf, q) -= dr->radial(ir, idxrf1, q) * ovlp + rf(ir, idxrf1, q) * dovlp;
+                        }
+                    }
+                    for (int i : {0, 1, 2}) {
+                        dr->surface(i, idxrf) -= dr->surface(i, idxrf1) * ovlp + sd(i, idxrf1) * dovlp;
+                    }
+                }
 
                 for (int ir = 0; ir < nmtp; ir++) {
-                    radial_functions_(ir, idxrf, 0) -= radial_functions_(ir, idxrf1, 0) * ovlp;
-                    radial_functions_(ir, idxrf, 1) -= radial_functions_(ir, idxrf1, 1) * ovlp;
+                    rf(ir, idxrf, 0) -= rf(ir, idxrf1, 0) * ovlp;
+                    rf(ir, idxrf, 1) -= rf(ir, idxrf1, 1) * ovlp;
                 }
                 for (int i : {0, 1, 2}) {
-                    surface_derivatives_(i, idxrf) -= surface_derivatives_(i, idxrf1) * ovlp;
+                    sd(i, idxrf) -= sd(i, idxrf1) * ovlp;
                 }
             }
 
             /* normalize orthogonal function */
             for (int ir = 0; ir < nmtp; ir++) {
-                s(ir) = std::pow(radial_functions_(ir, idxrf, 0), 2);
+                s(ir) = std::pow(rf(ir, idxrf, 0), 2);
             }
             auto norm = s.interpolate().integrate(0);
 
@@ -218,22 +258,37 @@ lapw_radial_basis_t::generate_aw_radial_functions()
                 return r;
             }
 
+            if (dr) {
+                for (int ir = 0; ir < nmtp; ++ir) {
+                    s(ir) = rf(ir, idxrf, 0) * dr->radial(ir, idxrf, 0);
+                }
+                double dlognorm = s.interpolate().integrate(0) / norm;
+                double invnorm  = 1 / std::sqrt(norm);
+                for (int q : {0, 1}) {
+                    for (int ir = 0; ir < nmtp; ++ir) {
+                        dr->radial(ir, idxrf, q) = (dr->radial(ir, idxrf, q) - rf(ir, idxrf, q) * dlognorm) * invnorm;
+                    }
+                }
+                for (int i : {0, 1, 2}) {
+                    dr->surface(i, idxrf) = (dr->surface(i, idxrf) - sd(i, idxrf) * dlognorm) * invnorm;
+                }
+            }
             norm = 1.0 / std::sqrt(norm);
 
             for (int ir = 0; ir < nmtp; ir++) {
-                radial_functions_(ir, idxrf, 0) *= norm;
-                radial_functions_(ir, idxrf, 1) *= norm;
+                rf(ir, idxrf, 0) *= norm;
+                rf(ir, idxrf, 1) *= norm;
             }
             /* aw radial function can't be zero at MT boundary */
-            if (std::abs(radial_functions_(nmtp - 1, idxrf, 0)) < 1e-2) {
+            if (std::abs(rf(nmtp - 1, idxrf, 0)) < 1e-2) {
                 r.success = false;
                 sinfo << "  radial function is zero at the muffin-tin boundary"
-                      << "  value : " << radial_functions_(nmtp - 1, idxrf, 0);
+                      << "  value : " << rf(nmtp - 1, idxrf, 0);
                 r.error = sinfo.str();
                 return r;
             }
             for (int i : {0, 1, 2}) {
-                surface_derivatives_(i, idxrf) *= norm;
+                sd(i, idxrf) *= norm;
             }
         } // order
         r.success = true;
@@ -275,7 +330,10 @@ lapw_radial_basis_t::generate_aw_radial_functions()
             for (int order = 0; order < (int)atom_type_.aw_descriptor(l).size(); order++) {
                 auto idxrf = atom_type_.indexr().index_of(angular_momentum(l), order);
                 for (int ir = 0; ir < nmtp; ir++) {
-                    radial_functions_(ir, idxrf, 0) *= atom_type_.radial_grid().x_inv(ir);
+                    rf(ir, idxrf, 0) *= atom_type_.radial_grid().x_inv(ir);
+                    if (dr) {
+                        dr->radial(ir, idxrf, 0) *= atom_type_.radial_grid().x_inv(ir);
+                    }
                 }
             }
         } else {
@@ -302,6 +360,142 @@ lapw_radial_basis_t::generate_aw_radial_functions()
     return ierr;
 }
 
+// At a band edge the boundary condition F(V-E)=0 fixes dE. Top: u(R)=0, bottom: p'(R)=0.
+lapw_radial_basis_t::enu_directions_t
+lapw_radial_basis_t::enu_directions(std::vector<double> const& dv) const
+{
+    enu_directions_t result;
+    if (enu_search_.empty()) {
+        return result;
+    }
+    auto const& grid = atom_type_.radial_grid();
+    Radial_solver solver(atom_type_.zn(), spherical_potential_, grid);
+    std::vector<double> ones(dv.size(), 1);
+    for (auto const& [nl, band] : enu_search_) {
+        auto edge = [&](double energy, bool top) {
+            auto boundary = [&](auto const& f) { return top ? f.uderiv[0] : f.uderiv[0] + grid.last() * f.uderiv[1]; };
+            auto [f, df]  = solver.solve_potential_response(0, nl.second, energy, dv);
+            auto shift    = solver.solve_potential_response(0, nl.second, energy, ones);
+            double denominator = boundary(shift.second);
+            double de          = boundary(df) / denominator;
+            if (!std::isfinite(de) || !(std::abs(boundary(f) / denominator) < 1e-7)) {
+                RTE_THROW("Invalid radial boundary root for linearization energy response");
+            }
+            return de;
+        };
+        // For a coarse bottom (mode 3) the search bracket shifts with the top.
+        double de = band.auto_enu == 2 ? edge(band.ebot, false) : edge(band.etop, true);
+        if (band.auto_enu == 1) {
+            de = 0.5 * (de + edge(band.ebot, false));
+        }
+        auto& shift = result[nl];
+        shift       = dv;
+        for (double& value : shift) {
+            value -= de;
+        }
+    }
+    return result;
+}
+
+/// Response of the valence basis, including its matching data at the fixed muffin-tin surface.
+lapw_radial_basis_t::radial_response_t
+lapw_radial_basis_t::potential_response(std::vector<double> const& dv,
+                                        decltype(lapw_point_core_t::states) const& dcore) const
+{
+    if (rel_ != relativity_t::none) {
+        RTE_THROW("Radial valence response requires nonrelativistic radial functions");
+    }
+    radial_response_t primal(atom_type_), tangent(atom_type_);
+    auto directions = enu_directions(dv);
+    if (generate_aw(primal.radial, primal.surface, &tangent, &dv, &dcore, &directions)) {
+        RTE_THROW("Failed to generate augmented-wave response");
+    }
+    for (int j = 0; j < atom_type_.num_lo_descriptors(); ++j) {
+        auto dlo = local_orbital_response(j, dv, dcore, directions);
+        auto idx = atom_type_.indexr().index_of(rf_lo_index(j));
+        for (int q : {0, 1}) {
+            for (int ir = 0; ir < atom_type_.num_mt_points(); ++ir) {
+                tangent.radial(ir, idx, q) = dlo(ir, q);
+            }
+        }
+    }
+    return tangent;
+}
+
+using lo_surface_matrix_t = std::array<std::array<double, 3>, 3>;
+
+static int
+solve_lo_matching(lo_surface_matrix_t surface, int n, double* rhs)
+{
+    return la::wrap(la::lib_t::lapack).gesv(n, 1, surface[0].data(), 3, rhs, 3);
+}
+
+/// Directional change of a normalized local orbital at fixed radius.
+mdarray<double, 2>
+lapw_radial_basis_t::local_orbital_response(int idxlo, std::vector<double> const& dv,
+                                            decltype(lapw_point_core_t::states) const& dcore,
+                                            enu_directions_t const& directions) const
+{
+    if (rel_ != relativity_t::none) {
+        RTE_THROW("Local-orbital potential response requires nonrelativistic radial functions");
+    }
+    auto const& grid = atom_type_.radial_grid();
+    auto const& set  = lo_descriptors_.at(idxlo).rsd_set;
+    int n = static_cast<int>(set.size()), nr = grid.num_points();
+    RTE_ASSERT(n >= 1 && n <= 3);
+    Radial_solver solver(atom_type_.zn(), spherical_potential_, grid);
+    std::array<std::pair<radial_solver_result_t, radial_solver_result_t>, 3> radial;
+    lo_surface_matrix_t surface{};
+    for (int j = 0; j < n; ++j) {
+        auto const& rsd       = set[j];
+        auto const& direction = rsd.auto_enu ? directions.at({rsd.n, rsd.l}) : dv;
+        radial[j]             = solver.solve_potential_response(rsd.dme, rsd.l, rsd.enu, direction);
+        auto& [f, df]         = radial[j];
+        if (point_core_) {
+            point_core_->project_response(rsd.l, grid, f, df, dcore);
+        }
+        surface[j] = f.uderiv;
+    }
+    // B b = e for the local orbital, hence B db = -(dB) b for its response.
+    std::array<double, 3> b{}, db{};
+    b[n - 1] = 1;
+    if (solve_lo_matching(surface, n, b.data()) != 0) {
+        RTE_THROW("Singular local-orbital matching matrix");
+    }
+    for (int k = 0; k < n; ++k) {
+        for (int j = 0; j < n; ++j) {
+            db[k] -= radial[j].second.uderiv[k] * b[j];
+        }
+    }
+    if (solve_lo_matching(surface, n, db.data()) != 0) {
+        RTE_THROW("Singular local-orbital matching matrix for response");
+    }
+    mdarray<double, 2> u({nr, 2}), du({nr, 2});
+    u.zero();
+    du.zero();
+    Spline<double> norm2(grid), overlap(grid);
+    for (int i = 0; i < nr; ++i) {
+        for (int j = 0; j < n; ++j) {
+            auto const& [f, df] = radial[j];
+            u(i, 0) += b[j] * f.p[i] * grid.x_inv(i);
+            u(i, 1) += b[j] * f.rdudr[i];
+            du(i, 0) += (db[j] * f.p[i] + b[j] * df.p[i]) * grid.x_inv(i);
+            du(i, 1) += db[j] * f.rdudr[i] + b[j] * df.rdudr[i];
+        }
+        norm2(i)   = u(i, 0) * u(i, 0);
+        overlap(i) = u(i, 0) * du(i, 0);
+    }
+    double n2       = norm2.interpolate().integrate(2);
+    double dlognorm = overlap.interpolate().integrate(2) / n2;
+    double invnorm  = 1 / std::sqrt(n2);
+    for (int q = 0; q < 2; ++q) {
+        for (int i = 0; i < nr; ++i) {
+            du(i, q) = (du(i, q) - u(i, q) * dlognorm) * invnorm;
+        }
+    }
+    return du;
+}
+
 int
 lapw_radial_basis_t::generate_lo_radial_functions()
 {
@@ -316,8 +510,7 @@ lapw_radial_basis_t::generate_lo_radial_functions()
     for (int idxlo = 0; idxlo < atom_type_.num_lo_descriptors(); idxlo++) {
         try {
             Spline<double> s(atom_type_.radial_grid());
-            double a[3][3];
-            double rderiv[3][3];
+            lo_surface_matrix_t rderiv{};
 
             /* number of radial functions */
             int num_rf = static_cast<int>(this->lo_descriptors_[idxlo].rsd_set.size());
@@ -345,14 +538,14 @@ lapw_radial_basis_t::generate_lo_radial_functions()
 
                 for (int i = 0; i < num_rf; i++) {
                     /* matrix of derivatives */
-                    a[irf][i] = rderiv[irf][i] = result.uderiv[i];
+                    rderiv[irf][i] = result.uderiv[i];
                 }
             }
 
             double b[]    = {0, 0, 0};
             b[num_rf - 1] = 1.0;
 
-            int info = la::wrap(la::lib_t::lapack).gesv(num_rf, 1, &a[0][0], 3, b, 3);
+            int info = solve_lo_matching(rderiv, num_rf, b);
 
             if (info) {
                 std::stringstream s;

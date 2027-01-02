@@ -75,9 +75,9 @@ xc_point_set_t::validate(Simulation_context const& ctx__) const
 }
 
 lapw_xc_contractions_t
-Potential::lapw_xc_contractions(Density const& density) const
+Potential::lapw_xc_contractions(Density const& density, lapw_xc_field_adjoint_t const* covectors) const
 {
-    auto const& d = *lapw_xc_;
+    auto const& d = covectors ? *covectors : *lapw_xc_;
     std::array<double, 3> sum{};
     int ns = ctx_.num_spins();
     for (int s = 0; s < ns; s++) {
@@ -272,23 +272,20 @@ add_core_fields(Simulation_context const& ctx, std::vector<r3::vector<double>> c
 }
 
 std::array<std::vector<Smooth_periodic_function<double>>, 2>
-orbital_fields(Simulation_context const& ctx, Density const& density)
+spin_fields(Simulation_context const& ctx, Field4D const& density, Field4D const& kinetic,
+            mdarray<std::complex<double>, 2> const& augmentation = {})
 {
     std::array<std::vector<Smooth_periodic_function<double>>, 2> fields;
     int ns = ctx.num_mag_dims() + 1;
-    mdarray<std::complex<double>, 2> augmentation;
-    if (ctx.unit_cell().augment()) {
-        augmentation = density.generate_rho_aug();
-    }
     for (auto& component : fields) {
         for (int s = 0; s < ns; s++) {
             component.emplace_back(ctx.spfft<double>(), ctx.gvec_fft_sptr());
         }
     }
     for (int ig = 0; ig < ctx.gvec().count(); ig++) {
-        auto n = density.rho().rg().f_pw_local(ig);
-        auto t = density.kinetic_density().scalar().rg().f_pw_local(ig);
-        if (ctx.unit_cell().augment()) {
+        auto n = density.scalar().rg().f_pw_local(ig);
+        auto t = kinetic.scalar().rg().f_pw_local(ig);
+        if (augmentation.size()) {
             n -= augmentation(ig, 0);
         }
         if (!ctx.full_potential() && ctx.gvec().offset() + ig == 0) {
@@ -298,11 +295,11 @@ orbital_fields(Simulation_context const& ctx, Density const& density)
             fields[0][0].f_pw_local(ig) = n;
             fields[1][0].f_pw_local(ig) = t;
         } else if (ns == 2) { // spin-up and spin-down channels
-            auto mz = density.mag(0).rg().f_pw_local(ig);
-            if (ctx.unit_cell().augment()) {
+            auto mz = density.vector(0).rg().f_pw_local(ig);
+            if (augmentation.size()) {
                 mz -= augmentation(ig, 1);
             }
-            auto tz                     = density.kinetic_density().vector(0).rg().f_pw_local(ig);
+            auto tz                     = kinetic.vector(0).rg().f_pw_local(ig);
             fields[0][0].f_pw_local(ig) = 0.5 * (n + mz);
             fields[0][1].f_pw_local(ig) = 0.5 * (n - mz);
             fields[1][0].f_pw_local(ig) = 0.5 * (t + tz);
@@ -312,11 +309,19 @@ orbital_fields(Simulation_context const& ctx, Density const& density)
             fields[1][0].f_pw_local(ig) = t;
             for (int j = 1; j < 4; j++) {
                 fields[0][j].f_pw_local(ig) = density.component(j).rg().f_pw_local(ig);
-                fields[1][j].f_pw_local(ig) = density.kinetic_density().component(j).rg().f_pw_local(ig);
+                fields[1][j].f_pw_local(ig) = kinetic.component(j).rg().f_pw_local(ig);
             }
         }
     }
     return fields;
+}
+
+auto
+orbital_fields(Simulation_context const& ctx, Density const& density)
+{
+    if (ctx.unit_cell().augment())
+        return spin_fields(ctx, density, density.kinetic_density(), density.generate_rho_aug());
+    return spin_fields(ctx, density, density.kinetic_density());
 }
 
 void
@@ -368,6 +373,56 @@ evaluate(Simulation_context const& ctx, xc_callback_input_t const& in, xc_callba
     if (hi - lo > 1e-12 * std::max(1.0, std::max(std::abs(lo), std::abs(hi)))) {
         RTE_THROW("external XC must return the same globally summed energy on every context rank");
     }
+}
+
+xc_geometry_derivatives_t
+pull_back_geometry(Simulation_context const& ctx, xc_point_set_t const& q, xc_point_derivatives_t const& d,
+                   mdarray<double, 2> const& core_atoms, r3::matrix<double> const& lattice)
+{
+    int nat = ctx.unit_cell().num_atoms(), failed{0};
+    xc_geometry_derivatives_t result(nat);
+    try {
+        ctx.cb().external_xc_pullback_(ctx, q, d, result);
+    } catch (std::exception const&) {
+        failed = 1;
+    }
+    failed |= result.atoms.size() != static_cast<size_t>(ctx.unit_cell().num_atoms());
+    std::vector<double> values(result.lattice.begin(), result.lattice.end());
+    for (auto const& atom : result.atoms) {
+        values.insert(values.end(), atom.begin(), atom.end());
+    }
+    for (double x : values) {
+        failed |= !std::isfinite(x);
+    }
+    ctx.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
+    if (failed) {
+        RTE_THROW("external XC quadrature pullback returned invalid geometry derivatives");
+    }
+    auto minimum = values, maximum = values;
+    ctx.comm().allreduce<double, mpi::op_t::min>(minimum.data(), minimum.size());
+    ctx.comm().allreduce<double, mpi::op_t::max>(maximum.data(), maximum.size());
+    for (size_t i = 0; i < values.size(); i++) {
+        if (maximum[i] - minimum[i] > 1e-12 * std::max(1.0, std::abs(minimum[i]))) {
+            RTE_THROW("external XC quadrature pullback must return globally summed derivatives on every rank");
+        }
+    }
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            result.lattice[i + 3 * j] += lattice(i, j);
+            failed |= !std::isfinite(result.lattice[i + 3 * j]);
+        }
+    }
+    for (int ia = 0; ia < nat; ia++) {
+        for (int x = 0; x < 3; x++) {
+            result.atoms[ia][x] += core_atoms(x, ia);
+            failed |= !std::isfinite(result.atoms[ia][x]);
+        }
+    }
+    ctx.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
+    if (failed) {
+        RTE_THROW("external XC geometry returned nonfinite derivatives");
+    }
+    return result;
 }
 
 } // namespace
@@ -529,6 +584,99 @@ Potential::xc_external(Density const& density__)
     kinetic_potential_->fft_transform(-1);
 }
 
+lapw_xc_field_adjoint_t
+Potential::lapw_xc_response(Density const& density, Field4D const* drho, Field4D const* dtau,
+                            xc_geometry_direction_t const* direction) const
+{
+    auto const& cb = ctx_.cb();
+    if (!ctx_.full_potential() || !cb.external_xc_response_ || !cb.external_xc_points_ || bool(drho) != bool(dtau) ||
+        (!drho && !direction) || (direction && !cb.external_xc_quadrature_direction_))
+        RTE_THROW("LAPW XC response requires point fields, their Hessian and a quadrature direction for geometry "
+                  "changes");
+    auto const& q = *cb.external_xc_points_;
+    q.validate(ctx_);
+    int nr = q.coordinates.size(), ns = ctx_.num_spins();
+    std::vector<r3::vector<double>> points(q.coordinates.begin(), q.coordinates.end());
+    LAPW_xc_field_map map(density, points);
+    auto fields = orbital_fields(ctx_, density);
+    auto base   = map.sample(fields[0], fields[1]);
+    xc_point_fields_t delta(nr, ns);
+    delta.rho.zero();
+    delta.gradient.zero();
+    delta.tau.zero();
+    if (drho) {
+        auto df = spin_fields(ctx_, *drho, *dtau);
+        delta   = LAPW_xc_field_map(*drho, *dtau, points).sample(df[0], df[1]);
+    }
+    xc_point_derivatives_t dq(q);
+    LAPW_xc_field_map::motion_t motion;
+    if (direction) {
+        ctx_.comm().collective_call([&] {
+            if (direction->atoms.size() != static_cast<size_t>(unit_cell_.num_atoms()))
+                RTE_THROW("Invalid atom count in point XC geometry direction");
+        });
+        ctx_.comm().collective_call([&] { cb.external_xc_quadrature_direction_(ctx_, q, *direction, dq); });
+        ctx_.comm().collective_call([&] {
+            if (dq.coordinates.size() != q.coordinates.size() || dq.block_centres.size() != q.block_centres.size() ||
+                dq.energy_weights.size() != q.energy_weights.size() ||
+                dq.descriptor_weights.size() != q.descriptor_weights.size())
+                RTE_THROW("XC quadrature direction does not match the point set");
+            motion = map.motion(*direction, dq);
+        });
+        auto moving = map.geometry_response(fields[0], fields[1], motion);
+        for (size_t i = 0; i < delta.rho.size(); ++i) {
+            delta.rho[i] += moving.rho[i];
+            delta.tau[i] += moving.tau[i];
+        }
+        for (size_t i = 0; i < delta.gradient.size(); ++i)
+            delta.gradient[i] += moving.gradient[i];
+    }
+    auto ptr = [](auto& f) { return f.at(memory_t::host); };
+    xc_callback_input_t in{
+            nr, ns, unit_cell_.omega() / ctx_.fft_grid().num_points(), ptr(base.rho), ptr(base.gradient), ptr(base.tau),
+            &q};
+    xc_callback_direction_t d{ptr(delta.rho), ptr(delta.gradient), ptr(delta.tau), direction ? &dq : nullptr};
+    xc_point_fields_t hv(nr, ns);
+    hv.rho.zero();
+    hv.gradient.zero();
+    hv.tau.zero();
+    xc_callback_response_t out{ptr(hv.rho), ptr(hv.gradient), ptr(hv.tau)};
+    ctx_.comm().collective_call([&] {
+        cb.external_xc_response_(ctx_, in, d, out);
+        for (auto const* v : {&hv.rho, &hv.tau})
+            for (size_t i = 0; i < v->size(); ++i)
+                if (!std::isfinite((*v)[i]))
+                    RTE_THROW("Nonfinite point XC Hessian response");
+        for (size_t i = 0; i < hv.gradient.size(); ++i)
+            if (!std::isfinite(hv.gradient[i]))
+                RTE_THROW("Nonfinite point XC gradient response");
+    });
+    auto result = map.adjoint(hv);
+    if (direction) {
+        // d(A^T v) = A^T H d(input) + dA^T v, where A samples physical fields.
+        xc_point_fields_t v(nr, ns);
+        v.rho.zero();
+        v.gradient.zero();
+        v.tau.zero();
+        xc_callback_output_t raw{0, ptr(v.rho), ptr(v.gradient), ptr(v.tau)};
+        evaluate(ctx_, in, raw, cb.external_xc_);
+        auto m = map.adjoint(v, &motion);
+        for (size_t ia = 0; ia < m.local.size(); ++ia)
+            for (int part = 0; part < 2; ++part) {
+                for (int s = 0; s < ns; ++s)
+                    result.local[ia][part][s] += m.local[ia][part][s];
+                for (size_t i = 0; i < m.core[ia][part].size(); ++i)
+                    result.core[ia][part][i] += m.core[ia][part][i];
+            }
+        for (int s = 0; s < ns; ++s)
+            for (int ig = 0; ig < ctx_.gvec().count(); ++ig) {
+                result.rho[s].f_pw_local(ig) += m.rho[s].f_pw_local(ig);
+                result.tau[s].f_pw_local(ig) += m.tau[s].f_pw_local(ig);
+            }
+    }
+    return result;
+}
+
 xc_geometry_derivatives_t
 Potential::external_xc_geometry(Density const& density__) const
 {
@@ -538,9 +686,9 @@ Potential::external_xc_geometry(Density const& density__) const
     if (ctx_.processing_unit() == device_t::GPU) {
         RTE_THROW("GPU external XC does not yet support forces or stress");
     }
-    int failed = ctx_.full_potential() || !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ ||
-                 !ctx_.cb().external_xc_geometry_ || !ctx_.cb().external_xc_pullback_ ||
-                 !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 || add_delta_mag_xc_ != 0;
+    int failed = !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ || !ctx_.cb().external_xc_geometry_ ||
+                 !ctx_.cb().external_xc_pullback_ || !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 ||
+                 add_delta_mag_xc_ != 0;
     ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
     if (failed) {
         RTE_THROW("external XC geometry requires point, field-geometry and quadrature-pullback callbacks");
@@ -551,9 +699,35 @@ Potential::external_xc_geometry(Density const& density__) const
     for (auto const& r : q.coordinates) {
         points.emplace_back(r);
     }
-    Smooth_periodic_function_sampler sampler(ctx_.gvec(), points);
     auto fields = orbital_fields(ctx_, density__);
     int nr = static_cast<int>(points.size()), ns = ctx_.num_spins();
+    if (ctx_.full_potential()) {
+        LAPW_xc_field_map map(density__, points);
+        auto input = map.sample(fields[0], fields[1]);
+        xc_point_fields_t adj(nr, ns);
+        adj.rho.zero();
+        adj.gradient.zero();
+        adj.tau.zero();
+        xc_point_derivatives_t d(q);
+        xc_callback_input_t in{nr,
+                               ns,
+                               unit_cell_.omega() / ctx_.fft_grid().num_points(),
+                               input.rho.at(memory_t::host),
+                               input.gradient.at(memory_t::host),
+                               input.tau.at(memory_t::host),
+                               &q};
+        xc_callback_output_t out{0, adj.rho.at(memory_t::host), adj.gradient.at(memory_t::host),
+                                 adj.tau.at(memory_t::host), &d};
+        evaluate(ctx_, in, out, ctx_.cb().external_xc_geometry_);
+        auto local = map.geometry_adjoint(fields[0], fields[1], adj);
+        for (int p = 0; p < nr; ++p) {
+            for (int x = 0; x < 3; ++x) {
+                d.coordinates[p][x] += local.points[p][x];
+            }
+        }
+        return pull_back_geometry(ctx_, q, d, local.atoms, local.lattice);
+    }
+    Smooth_periodic_function_sampler sampler(ctx_.gvec(), points);
     xc_point_fields_t input(nr, ns);
     auto& [rho, grad, tau] = input;
     xc_point_fields_t derivatives(nr, ns);
@@ -647,49 +821,7 @@ Potential::external_xc_geometry(Density const& density__) const
         ctx_.comm().allreduce(&core_lattice(0, 0), 9);
         lattice += core_lattice;
     }
-    xc_geometry_derivatives_t result(nat);
-    try {
-        ctx_.cb().external_xc_pullback_(ctx_, q, d, result);
-    } catch (std::exception const&) {
-        failed = 1;
-    }
-    failed |= result.atoms.size() != static_cast<size_t>(unit_cell_.num_atoms());
-    std::vector<double> values(result.lattice.begin(), result.lattice.end());
-    for (auto const& atom : result.atoms) {
-        values.insert(values.end(), atom.begin(), atom.end());
-    }
-    for (double x : values) {
-        failed |= !std::isfinite(x);
-    }
-    ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
-    if (failed) {
-        RTE_THROW("external XC quadrature pullback returned invalid geometry derivatives");
-    }
-    auto minimum = values, maximum = values;
-    ctx_.comm().allreduce<double, mpi::op_t::min>(minimum.data(), minimum.size());
-    ctx_.comm().allreduce<double, mpi::op_t::max>(maximum.data(), maximum.size());
-    for (size_t i = 0; i < values.size(); i++) {
-        if (maximum[i] - minimum[i] > 1e-12 * std::max(1.0, std::abs(minimum[i]))) {
-            RTE_THROW("external XC quadrature pullback must return globally summed derivatives on every rank");
-        }
-    }
-    for (int j = 0; j < 3; j++) {
-        for (int i = 0; i < 3; i++) {
-            result.lattice[i + 3 * j] += lattice(i, j);
-            failed |= !std::isfinite(result.lattice[i + 3 * j]);
-        }
-    }
-    for (int ia = 0; ia < nat; ia++) {
-        for (int x = 0; x < 3; x++) {
-            result.atoms[ia][x] += core_atoms(x, ia);
-            failed |= !std::isfinite(result.atoms[ia][x]);
-        }
-    }
-    ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
-    if (failed) {
-        RTE_THROW("external XC geometry returned nonfinite derivatives");
-    }
-    return result;
+    return pull_back_geometry(ctx_, q, d, core_atoms, lattice);
 }
 
 } // namespace sirius

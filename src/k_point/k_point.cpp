@@ -389,7 +389,10 @@ K_point<T>::update()
 {
     PROFILE("sirius::K_point::update");
 
-    gkvec_->lattice_vectors(unit_cell_.reciprocal_lattice_vectors());
+    auto const reciprocal = unit_cell_.reciprocal_lattice_vectors();
+    gkvec_->lattice_vectors(reciprocal);
+    gkvec_row_->lattice_vectors(reciprocal);
+    gkvec_col_->lattice_vectors(reciprocal);
     gkvec_partition_->update_gkvec_cart();
 
     if (ctx_.full_potential()) {

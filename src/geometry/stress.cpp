@@ -16,6 +16,7 @@
 #include "k_point/k_point.hpp"
 #include "non_local_functor.hpp"
 #include "dft/energy.hpp"
+#include "dft/lapw_response.hpp"
 #include "symmetry/symmetrize_stress_tensor.hpp"
 #include "stress.hpp"
 
@@ -198,7 +199,26 @@ r3::matrix<double>
 Stress::calc_stress_total()
 {
     if (ctx_.full_potential() && ctx_.cb().external_xc_) {
-        RTE_THROW("stress is not implemented for FP-LAPW point XC");
+        auto const& cell = ctx_.unit_cell();
+        Hamiltonian0<double> h(potential_, potential_.create_lapw_basis());
+        LAPW_response response(h, kset_);
+        auto xc = potential_.external_xc_geometry(density_);
+        stress_dftd4_.zero();
+        if (ctx_.cfg().parameters().dftd4_correction())
+            stress_dftd4_ = potential_.dftd4_ctx().stress();
+        for (int mu = 0; mu < 3; ++mu)
+            for (int nu = 0; nu < 3; ++nu) {
+                xc_geometry_direction_t direction(cell.num_atoms());
+                for (int j = 0; j < 3; ++j)
+                    direction.lattice[mu + 3 * j] = cell.lattice_vectors()(nu, j);
+                for (int ia = 0; ia < cell.num_atoms(); ++ia)
+                    direction.atoms[ia][mu] = cell.get_cartesian_coordinates(cell.atom(ia).position())[nu];
+                auto sc =
+                        response.geometry_response(density_, direction, ctx_.cb().external_xc_response_tolerance_, 200);
+                stress_total_(mu, nu) = response.free_energy_derivative(density_, direction, sc, xc) / cell.omega() +
+                                        stress_dftd4_(mu, nu);
+            }
+        return stress_total_;
     }
     if (ctx_.meta_gga() && !ctx_.cb().external_xc_) {
         RTE_THROW("meta-GGA cell derivatives are not connected to stress yet");

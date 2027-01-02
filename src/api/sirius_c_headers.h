@@ -3938,6 +3938,112 @@ sirius_set_xc_point_geometry_callbacks(void* const* handler__, void (*field_fptr
                                        void* user_data__, int* error_code__);
 
 /*
+sirius_set_xc_quadrature_direction_callback:
+  doc: >-
+    Register a host quadrature forward derivative after the point XC evaluator
+    and before context initialization. Its C signature is
+    void direction(void* user_data, int nr, int nb, int natom, int fcomm,
+    const int* block_sizes, const double* delta_atoms, const double* delta_lattice,
+    double* delta_coordinates, double* delta_energy_weights,
+    double* delta_descriptor_weights, double* delta_block_centres, int* status).
+    Atom (3,natom) and lattice-column (3,3) directions are replicated Cartesian
+    bohr arrays. They are independent, with no implicit affine atom motion.
+    Outputs have the local point callback's Fortran shapes and start at zero.
+    Differentiate both independent weights at fixed row topology and radial/angular
+    rules. The callback is collective, including empty ranks. Set status nonzero
+    on failure without unwinding across the C ABI. A null pointer disables it.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    fptr:
+      type: func
+      attr: in, required, value
+      doc: C-interoperable host quadrature direction callback.
+    user_data:
+      type: void*
+      attr: in, required, value
+      doc: Caller-owned state retained until context destruction.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+*/
+void
+sirius_set_xc_quadrature_direction_callback(void* const* handler__, void (*fptr__)(), void* user_data__,
+                                            int* error_code__);
+
+/*
+sirius_set_xc_response_tolerance:
+  doc: >-
+    Set the relative residual tolerance of the coupled LAPW response solve
+    before context initialization. Default is 1e-8. The tolerance must be finite,
+    positive, less than one and identical on every context rank. Choose it
+    consistently with the numerical precision of the host XC Hessian evaluator.
+    It does not change the SCF or XC evaluation tolerances.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    tolerance:
+      type: double
+      attr: in, required
+      doc: Relative rho/tau response residual tolerance.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+*/
+void
+sirius_set_xc_response_tolerance(void* const* handler__, double const* tolerance__, int* error_code__);
+
+/*
+sirius_set_xc_point_hessian_callback:
+  doc: >-
+    Register a joint field and quadrature XC Hessian-vector evaluator after the
+    point XC callback and before context initialization. Its C signature is
+    void response(void* user_data, int nr, int ns, int nb, int fcomm,
+    const double* coordinates, const double* energy_weights,
+    const double* descriptor_weights, const int* block_sizes,
+    const double* block_centres, const double* rho, const double* gradient,
+    const double* tau, const double* delta_rho, const double* delta_gradient,
+    const double* delta_tau, const double* delta_coordinates,
+    const double* delta_energy_weights, const double* delta_descriptor_weights,
+    const double* delta_block_centres, double* delta_vrho,
+    double* delta_vgradient, double* delta_vtau, double* delta_dcoordinates,
+    double* delta_denergy_weights, double* delta_ddescriptor_weights,
+    double* delta_dblock_centres, int* status).
+    Arrays have the point callback's Fortran shapes. Return the Hessian of the
+    entire discrete energy applied to these independent directions, including
+    mixed field/geometry and nonlocal terms. All output covectors are raw,
+    without field sampling, gradient adjoints, forces or stress factors.
+    The call is collective, including empty ranks. Outputs start at zero.
+    Set status nonzero on failure without unwinding across the C ABI.
+    A null pointer disables the response.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    fptr:
+      type: func
+      attr: in, required, value
+      doc: C-interoperable joint XC Hessian-vector evaluator.
+    user_data:
+      type: void*
+      attr: in, required, value
+      doc: Caller-owned state retained until context destruction.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+*/
+void
+sirius_set_xc_point_hessian_callback(void* const* handler__, void (*fptr__)(), void* user_data__, int* error_code__);
+
+/*
 sirius_get_xc_geometry_derivatives:
   doc: >-
     Evaluate explicit XC atom and cell energy derivatives for the current fields.

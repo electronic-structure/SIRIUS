@@ -33,6 +33,7 @@ core_radial_problem(Atom_type const& type, std::vector<double> const& vs)
 struct lapw_point_core_t
 {
     std::map<int, std::vector<radial_core_state_t>> states;
+    std::map<int, std::vector<double>> occupations;
     std::vector<double> rho, tau, energies;
     double leakage{0}, eigenvalue_sum{0};
 
@@ -83,6 +84,7 @@ struct lapw_point_core_t
                 for (int ir = 0; ir < type.num_mt_points(); ++ir) {
                     tau[ir] += occupation * state.tau[ir];
                 }
+                occupations[l].push_back(occupation);
                 states[l].push_back(std::move(state));
             }
         }
@@ -91,9 +93,60 @@ struct lapw_point_core_t
                             Spline<double>(type.radial_grid(), rho).integrate(2));
     }
 
+    /// Directional derivatives in the same shell order and phase as the occupied orbitals.
+    auto
+    orbital_response(Atom_type const& type, std::vector<double> const& vs, std::array<std::vector<double>, 2> xc,
+                     std::vector<double> dvs, std::array<std::vector<double>, 2> dxc) const
+    {
+        decltype(states) result;
+        if (states.empty()) {
+            return result;
+        }
+        if (dvs.size() != static_cast<size_t>(type.num_mt_points()) || vs.size() != dvs.size()) {
+            RTE_THROW("invalid occupied-core potential direction");
+        }
+        auto [grid, v] = core_radial_problem(type, vs);
+        // The free-atom tail follows the potential shift at the muffin-tin boundary.
+        double boundary_shift = dvs.back();
+        dvs.resize(grid.num_points(), boundary_shift);
+        for (int i = 0; i < 2; ++i) {
+            if (xc[i].size() != vs.size() || dxc[i].size() != vs.size()) {
+                RTE_THROW("invalid occupied-core XC fields");
+            }
+            xc[i].resize(grid.num_points(), 0.0);
+            dxc[i].resize(grid.num_points(), 0.0);
+        }
+        for (auto const& [l, occupied] : states) {
+            Radial_core_solver solver(grid, l, type.zn(), v, 0, type.mt_radius(), {},
+                                      type.parameters().core_relativity());
+            auto response = solver.solve_response(static_cast<int>(occupied.size()), xc[0], xc[1], dvs, dxc[0], dxc[1],
+                                                  &occupied);
+            for (auto& shell : response) {
+                result[l].push_back(std::move(shell.derivative));
+            }
+        }
+        return result;
+    }
+
     /// Remove occupied core components without changing the boundary matching of the AW/LO functions.
     void
     project(int l, Radial_grid<double> const& grid, radial_solver_result_t& f) const
+    {
+        project_impl(l, grid, f, nullptr, nullptr);
+    }
+
+    /// Project the valence function and differentiate its orthogonality to the moving core subspace.
+    void
+    project_response(int l, Radial_grid<double> const& grid, radial_solver_result_t& f, radial_solver_result_t& df,
+                     decltype(states) const& dcore) const
+    {
+        project_impl(l, grid, f, &df, &dcore);
+    }
+
+  private:
+    void
+    project_impl(int l, Radial_grid<double> const& grid, radial_solver_result_t& f, radial_solver_result_t* df,
+                 decltype(states) const* dcore) const
     {
         auto it = states.find(l);
         if (it == states.end()) {
@@ -121,15 +174,43 @@ struct lapw_point_core_t
                 overlap(i, j) = overlap(j, i) = p.interpolate().integrate(1);
             }
         }
-        if (la::wrap(la::lib_t::lapack).gesv(n, 1, overlap.at(memory_t::host), n, alpha.data(), n)) {
+        auto* matrix = overlap.at(memory_t::host);
+        std::vector<double> metric;
+        if (df) {
+            metric.assign(matrix, matrix + n * n);
+        }
+        if (la::wrap(la::lib_t::lapack).gesv(n, 1, matrix, n, alpha.data(), n)) {
             RTE_THROW("singular occupied core projection");
         }
-        for (int j = 0; j < n; ++j) {
-            for (int k = 0; k < nr; ++k) {
-                f.p[k] -= alpha[j] * grid[k] * w[k] * c[j].value[k];
-                f.rdudr[k] -= alpha[j] * grid[k] * (dw[k] * c[j].value[k] + w[k] * c[j].derivative[k]);
+        auto subtract = [&](radial_solver_result_t& dst, auto const& orbitals, std::vector<double> const& coeff) {
+            for (int j = 0; j < n; ++j) {
+                for (int k = 0; k < nr; ++k) {
+                    dst.p[k] -= coeff[j] * grid[k] * w[k] * orbitals[j].value[k];
+                    dst.rdudr[k] -=
+                            coeff[j] * grid[k] * (dw[k] * orbitals[j].value[k] + w[k] * orbitals[j].derivative[k]);
+                }
             }
+        };
+        subtract(f, c, alpha);
+        if (!df) {
+            return;
         }
+        auto const& dc = dcore->at(l);
+        if (dc.size() != c.size()) {
+            RTE_THROW("incompatible occupied-core response");
+        }
+        subtract(*df, dc, alpha);
+        // Differentiate <core | projected valence> = 0 to obtain the change of coefficients.
+        for (int i = 0; i < n; ++i) {
+            for (int k = 0; k < nr; ++k) {
+                p(k) = dc[i].value[k] * f.p[k] + c[i].value[k] * df->p[k];
+            }
+            alpha[i] = p.interpolate().integrate(1);
+        }
+        if (la::wrap(la::lib_t::lapack).gesv(n, 1, metric.data(), n, alpha.data(), n)) {
+            RTE_THROW("singular occupied core projection");
+        }
+        subtract(*df, c, alpha);
     }
 };
 
